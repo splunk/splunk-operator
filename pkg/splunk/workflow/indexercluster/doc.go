@@ -14,7 +14,15 @@
 // limitations under the License.
 
 /*
-Package indexercluster implements multi-step indexer cluster workflows: peer
-decommission, rebalance wait, and scale-down sequencing.
+Package indexercluster implements multi-step IndexerCluster workflows: peer
+decommission, rebalance wait, scale-down sequencing, and secret synchronization.
+
+This is intentionally a domain-specific workflow package. It accepts the
+IndexerCluster API type and owns only the state transitions and Splunk API
+operations required by the pod-manager contract; reconcile/indexercluster owns
+Kubernetes object application, status persistence, and request orchestration.
+
+// TODO: Once all CRs have migrated from enterprise, revisit this boundary and
+// make the workflow CR-agnostic if needed.
 */
 package indexercluster
