@@ -20,15 +20,17 @@ import (
 	"fmt"
 	"strings"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
-	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	orderedmap "github.com/wk8/go-ordered-map/v2"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
+
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
+	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 )
 
 // AppVolumeMntName is the volume name for splunk containers to store apps temporarily.
@@ -39,10 +41,16 @@ func prepareConfigMap(name, namespace string, data map[string]string) *corev1.Co
 }
 
 // SetupInitContainer adds the SmartStore symlink initializer to a pod template.
-func SetupInitContainer(podTemplateSpec *corev1.PodTemplateSpec, image, imagePullPolicy, command string, etcEphemeral bool) {
-	volumeName := fmt.Sprintf(splcommon.SplunkMountNamePrefix, splcommon.EtcVolumeStorage)
-	if !etcEphemeral {
-		volumeName = fmt.Sprintf(splcommon.PvcNamePrefix, splcommon.EtcVolumeStorage)
+func SetupInitContainer(podTemplateSpec *corev1.PodTemplateSpec, image, imagePullPolicy, command string, spec *enterpriseApi.CommonSplunkSpec) {
+	mount := corev1.VolumeMount{MountPath: "/opt/splk/etc"}
+	switch {
+	case spec.StorageLayout == enterpriseApi.StorageLayoutSingle:
+		mount.Name = fmt.Sprintf(splcommon.PvcNamePrefix, splcommon.SingleVolumeStorage)
+		mount.SubPath = splcommon.EtcVolumeStorage
+	case spec.EtcVolumeStorageConfig.EphemeralStorage:
+		mount.Name = fmt.Sprintf(splcommon.SplunkMountNamePrefix, splcommon.EtcVolumeStorage)
+	default:
+		mount.Name = fmt.Sprintf(splcommon.PvcNamePrefix, splcommon.EtcVolumeStorage)
 	}
 	runAsUser := int64(41812)
 	runAsNonRoot := true
@@ -50,7 +58,7 @@ func SetupInitContainer(podTemplateSpec *corev1.PodTemplateSpec, image, imagePul
 	podTemplateSpec.Spec.InitContainers = append(podTemplateSpec.Spec.InitContainers, corev1.Container{
 		Image: image, ImagePullPolicy: corev1.PullPolicy(imagePullPolicy), Name: "init",
 		Command:         []string{"bash", "-c", command},
-		VolumeMounts:    []corev1.VolumeMount{{Name: volumeName, MountPath: "/opt/splk/etc"}},
+		VolumeMounts:    []corev1.VolumeMount{mount},
 		Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0.25"), corev1.ResourceMemory: resource.MustParse("128Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("512Mi")}},
 		SecurityContext: &corev1.SecurityContext{RunAsUser: &runAsUser, RunAsNonRoot: &runAsNonRoot, AllowPrivilegeEscalation: boolPtr(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"NET_BIND_SERVICE"}}, Privileged: &privileged, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 	})
@@ -130,13 +138,38 @@ func GetSplunkLabels(instanceIdentifier string, instanceType splcommon.InstanceT
 	return labels
 }
 
+// singleVolumeStorageSettings parses and defaults the shared PVC settings.
+func singleVolumeStorageSettings(config *enterpriseApi.SingleVolumeStorageConfig) (*string, resource.Quantity, error) {
+	if config == nil {
+		return nil, resource.MustParse(splcommon.DefaultSingleVolumeStorageCapacity), nil
+	}
+
+	capacity, err := splcommon.ParseResourceQuantity(ptr.Deref(config.StorageCapacity, ""), splcommon.DefaultSingleVolumeStorageCapacity)
+	if err != nil {
+		return nil, resource.Quantity{}, fmt.Errorf("singleVolumeStorageConfig.storageCapacity: %w", err)
+	}
+
+	class := ptr.Deref(config.StorageClassName, "")
+	if class != "" {
+		return &class, capacity, nil
+	}
+
+	return nil, capacity, nil
+}
+
 // GetSplunkVolumeClaims returns a standard collection of Kubernetes volume claims.
 func GetSplunkVolumeClaims(cr splcommon.MetaObject, spec *enterpriseApi.CommonSplunkSpec, labels map[string]string, volumeType string, adminManagedPV bool) (corev1.PersistentVolumeClaim, error) {
 	var storageCapacity resource.Quantity
 	var err error
 	var storageClassName string
+	var singleStorageClass *string
 
 	switch volumeType {
+	case splcommon.SingleVolumeStorage:
+		singleStorageClass, storageCapacity, err = singleVolumeStorageSettings(spec.SingleVolumeStorageConfig)
+		if err != nil {
+			return corev1.PersistentVolumeClaim{}, err
+		}
 	case splcommon.EtcVolumeStorage:
 		storageCapacity, err = splcommon.ParseResourceQuantity(spec.EtcVolumeStorageConfig.StorageCapacity, splcommon.DefaultEtcVolumeStorageCapacity)
 		if err != nil {
@@ -158,7 +191,8 @@ func GetSplunkVolumeClaims(cr splcommon.MetaObject, spec *enterpriseApi.CommonSp
 			Labels:    labels,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{"ReadWriteOnce"},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{"ReadWriteOnce"},
+			StorageClassName: singleStorageClass,
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceStorage: storageCapacity},
 			},
@@ -354,6 +388,15 @@ func AddPVCVolumes(cr splcommon.MetaObject, spec *enterpriseApi.CommonSplunkSpec
 		return err
 	}
 	statefulSet.Spec.VolumeClaimTemplates = append(statefulSet.Spec.VolumeClaimTemplates, volumeClaimTemplate)
+	if volumeType == splcommon.SingleVolumeStorage {
+		container := &statefulSet.Spec.Template.Spec.Containers[0]
+		for _, subPath := range []string{splcommon.EtcVolumeStorage, splcommon.VarVolumeStorage} {
+			container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+				Name: volumeClaimTemplate.Name, MountPath: fmt.Sprintf(splcommon.SplunkMountDirecPrefix, subPath), SubPath: subPath,
+			})
+		}
+		return nil
+	}
 	statefulSet.Spec.Template.Spec.Containers[0].VolumeMounts = append(statefulSet.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 		Name: volumeClaimTemplate.GetName(), MountPath: fmt.Sprintf(splcommon.SplunkMountDirecPrefix, volumeType),
 	})

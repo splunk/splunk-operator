@@ -19,14 +19,17 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestGetSplunkService(t *testing.T) {
@@ -102,7 +105,7 @@ func TestGetClusterMasterExtraEnv(t *testing.T) {
 		},
 	}
 	result := splcommon.CompareEnvs(got, want)
-	//if differ then CompareEnvs returns true
+	// if differ then CompareEnvs returns true
 	if result == true {
 		t.Errorf("getClusterMasterExtraEnv(\"%s\") = %s; want %s", splcommon.SplunkClusterManager, got, want)
 	}
@@ -183,4 +186,112 @@ func TestRemoveDuplicateEnvVars(t *testing.T) {
 	})
 
 	assert.Equal(t, []corev1.EnvVar{{Name: "A", Value: "first"}, {Name: "B", Value: "value"}}, got)
+}
+
+func TestAddSinglePVCVolumesAdminManaged(t *testing.T) {
+	cr := &enterpriseApi.Standalone{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stack1",
+			Namespace: "test",
+			Annotations: map[string]string{
+				"enterprise.splunk.com/admin-managed-pv": "true",
+			},
+		},
+		Spec: enterpriseApi.StandaloneSpec{
+			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
+				StorageLayout:             enterpriseApi.StorageLayoutSingle,
+				SingleVolumeStorageConfig: &enterpriseApi.SingleVolumeStorageConfig{StorageClassName: new("fast")},
+			},
+		},
+	}
+
+	labels := resources.GetSplunkLabels(cr.Name, splcommon.SplunkStandalone, "")
+	sts := &appsv1.StatefulSet{
+		Spec: appsv1.StatefulSetSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "splunk"}},
+				},
+			},
+		},
+	}
+	require.NoError(t, resources.AddPVCVolumes(cr, &cr.Spec.CommonSplunkSpec, sts, labels, "splunk"))
+	require.Len(t, sts.Spec.VolumeClaimTemplates, 1)
+
+	claim := sts.Spec.VolumeClaimTemplates[0]
+	assert.Equal(t, "pvc-splunk", claim.Name)
+	assert.Equal(t, labels, claim.Labels)
+	require.NotNil(t, claim.Spec.StorageClassName)
+	assert.Equal(t, "fast", *claim.Spec.StorageClassName)
+	require.NotNil(t, claim.Spec.Selector)
+	assert.Equal(t, map[string]string{
+		"app.kubernetes.io/name":     labels["app.kubernetes.io/name"],
+		"app.kubernetes.io/instance": labels["app.kubernetes.io/instance"],
+	}, claim.Spec.Selector.MatchLabels)
+	assert.True(t, resource.MustParse("110Gi").Equal(claim.Spec.Resources.Requests[corev1.ResourceStorage]))
+	require.Len(t, sts.Spec.Template.Spec.Containers[0].VolumeMounts, 2)
+
+	cr.Spec.SingleVolumeStorageConfig.StorageClassName = nil
+	defaultClassClaim, err := resources.GetSplunkVolumeClaims(cr, &cr.Spec.CommonSplunkSpec, labels, splcommon.SingleVolumeStorage, true)
+	require.NoError(t, err)
+	assert.Nil(t, defaultClassClaim.Spec.StorageClassName)
+	assert.Equal(t, claim.Spec.Selector, defaultClassClaim.Spec.Selector)
+}
+
+func TestSinglePVCReturnsCapacityParseError(t *testing.T) {
+	spec := &enterpriseApi.CommonSplunkSpec{
+		StorageLayout:             enterpriseApi.StorageLayoutSingle,
+		SingleVolumeStorageConfig: &enterpriseApi.SingleVolumeStorageConfig{StorageCapacity: new("invalid")},
+	}
+	_, err := resources.GetSplunkVolumeClaims(&enterpriseApi.Standalone{}, spec, nil, splcommon.SingleVolumeStorage, false)
+	require.ErrorContains(t, err, "singleVolumeStorageConfig.storageCapacity")
+}
+
+func TestSetupInitContainerStorageMount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spec  enterpriseApi.CommonSplunkSpec
+		mount corev1.VolumeMount
+	}{
+		{
+			name: "persistent etc",
+			spec: enterpriseApi.CommonSplunkSpec{},
+			mount: corev1.VolumeMount{
+				Name:      "pvc-etc",
+				MountPath: "/opt/splk/etc",
+			},
+		},
+		{
+			name: "ephemeral etc",
+			spec: enterpriseApi.CommonSplunkSpec{
+				EtcVolumeStorageConfig: enterpriseApi.StorageClassSpec{
+					EphemeralStorage: true,
+				},
+			},
+			mount: corev1.VolumeMount{
+				Name:      "mnt-splunk-etc",
+				MountPath: "/opt/splk/etc",
+			},
+		},
+		{
+			name: "shared PVC",
+			spec: enterpriseApi.CommonSplunkSpec{
+				StorageLayout: enterpriseApi.StorageLayoutSingle,
+			},
+			mount: corev1.VolumeMount{
+				Name:      "pvc-splunk",
+				MountPath: "/opt/splk/etc",
+				SubPath:   "etc",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var template corev1.PodTemplateSpec
+			resources.SetupInitContainer(&template, "splunk/splunk", "IfNotPresent", "true", &tc.spec)
+			require.Len(t, template.Spec.InitContainers, 1)
+			init := template.Spec.InitContainers[0]
+			require.Equal(t, []corev1.VolumeMount{tc.mount}, init.VolumeMounts)
+			require.Equal(t, int64(41812), *init.SecurityContext.RunAsUser)
+		})
+	}
 }

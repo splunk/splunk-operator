@@ -63,6 +63,7 @@ type LicenseMasterStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type="string",JSONPath=".status.phase",description="Status of license manager"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Age of license manager"
 // +kubebuilder:storageversion
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) ? self.spec.storageLayout : 'Separate') == (has(oldSelf.spec) ? oldSelf.spec.storageLayout : 'Separate')",message="storageLayout is immutable after creation"
 type LicenseMaster struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

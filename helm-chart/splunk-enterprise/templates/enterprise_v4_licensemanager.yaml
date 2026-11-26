@@ -97,6 +97,14 @@ spec:
   readinessProbe:
 {{ toYaml .Values.licenseManager.readinessProbe | indent 4 }}
 {{- end }}
+{{- with .Values.licenseManager.storageLayout }}
+  storageLayout: {{ . | quote }}
+{{- end }}
+{{- with .Values.licenseManager.singleVolumeStorageConfig }}
+  singleVolumeStorageConfig:
+{{ toYaml . | indent 4 }}
+{{- end }}
+{{- if ne (.Values.licenseManager.storageLayout | default "Separate") "Single" }}
 {{- with .Values.licenseManager.etcVolumeStorageConfig }}
   etcVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
@@ -104,6 +112,7 @@ spec:
 {{- with .Values.licenseManager.varVolumeStorageConfig }}
   varVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
+{{- end }}
 {{- end }}
 {{- with .Values.licenseManager.resources }}
   resources:
