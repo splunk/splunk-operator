@@ -126,6 +126,14 @@ spec:
   readinessProbe:
 {{ toYaml .Values.standalone.readinessProbe | indent 4 }}
 {{- end }}
+{{- with .Values.standalone.storageLayout }}
+  storageLayout: {{ . | quote }}
+{{- end }}
+{{- with .Values.standalone.singleVolumeStorageConfig }}
+  singleVolumeStorageConfig:
+{{ toYaml . | indent 4 }}
+{{- end }}
+{{- if ne (.Values.standalone.storageLayout | default "Separate") "Single" }}
 {{- with .Values.standalone.etcVolumeStorageConfig }}
   etcVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
@@ -133,6 +141,7 @@ spec:
 {{- with .Values.standalone.varVolumeStorageConfig }}
   varVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
+{{- end }}
 {{- end }}
 {{- with .Values.standalone.resources }}
   resources:

@@ -707,27 +707,33 @@ func addStorageVolumes(ctx context.Context, cr splcommon.MetaObject, client splc
 
 	logger := logging.FromContext(ctx).With("func", "addStorageVolumes")
 
-	// configure storage for mount path /opt/splunk/etc
-	if spec.EtcVolumeStorageConfig.EphemeralStorage {
-		// add ephemeral volumes
-		_ = resources.AddEphemeralVolumes(statefulSet, splcommon.EtcVolumeStorage)
-	} else {
-		// add PVC volumes
-		err := resources.AddPVCVolumes(cr, spec, statefulSet, labels, splcommon.EtcVolumeStorage)
-		if err != nil {
+	if spec.StorageLayout == enterpriseApi.StorageLayoutSingle {
+		if err := resources.AddPVCVolumes(cr, spec, statefulSet, labels, splcommon.SingleVolumeStorage); err != nil {
 			return err
 		}
-	}
-
-	// configure storage for mount path /opt/splunk/var
-	if spec.VarVolumeStorageConfig.EphemeralStorage {
-		// add ephemeral volumes
-		_ = resources.AddEphemeralVolumes(statefulSet, splcommon.VarVolumeStorage)
 	} else {
-		// add PVC volumes
-		err := resources.AddPVCVolumes(cr, spec, statefulSet, labels, splcommon.VarVolumeStorage)
-		if err != nil {
-			return err
+		// configure storage for mount path /opt/splunk/etc
+		if spec.EtcVolumeStorageConfig.EphemeralStorage {
+			// add ephemeral volumes
+			_ = resources.AddEphemeralVolumes(statefulSet, splcommon.EtcVolumeStorage)
+		} else {
+			// add PVC volumes
+			err := resources.AddPVCVolumes(cr, spec, statefulSet, labels, splcommon.EtcVolumeStorage)
+			if err != nil {
+				return err
+			}
+		}
+
+		// configure storage for mount path /opt/splunk/var
+		if spec.VarVolumeStorageConfig.EphemeralStorage {
+			// add ephemeral volumes
+			_ = resources.AddEphemeralVolumes(statefulSet, splcommon.VarVolumeStorage)
+		} else {
+			// add PVC volumes
+			err := resources.AddPVCVolumes(cr, spec, statefulSet, labels, splcommon.VarVolumeStorage)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

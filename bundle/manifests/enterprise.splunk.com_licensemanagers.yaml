@@ -2402,6 +2402,34 @@ spec:
                         type: object
                     type: object
                 type: object
+              singleVolumeStorageConfig:
+                description: |-
+                  SingleVolumeStorageConfig configures the shared PVC when StorageLayout is Single.
+                  The configuration cannot be added, removed, or changed after creation.
+                properties:
+                  storageCapacity:
+                    description: StorageCapacity is the capacity to request for the
+                      shared PVC.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: storageCapacity must be a positive Kubernetes storage
+                        quantity
+                      rule: self == '' || (isQuantity(self) && quantity(self).isGreaterThan(quantity('0')))
+                  storageClassName:
+                    description: StorageClassName is the name of the StorageClass
+                      to use for the shared PVC.
+                    maxLength: 253
+                    type: string
+                    x-kubernetes-validations:
+                    - message: storageClassName must be a valid DNS-1123 subdomain
+                      rule: self == '' || !format.dns1123Subdomain().validate(self).hasValue()
+                type: object
+                x-kubernetes-validations:
+                - message: singleVolumeStorageConfig is immutable after creation
+                  rule: '(has(self.storageClassName) ? self.storageClassName : "")
+                    == (has(oldSelf.storageClassName) ? oldSelf.storageClassName :
+                    "") && (has(self.storageCapacity) ? self.storageCapacity : "")
+                    == (has(oldSelf.storageCapacity) ? oldSelf.storageCapacity : "")'
               startupProbe:
                 default:
                   failureThreshold: 12
@@ -2432,6 +2460,18 @@ spec:
                     format: int32
                     type: integer
                 type: object
+              storageLayout:
+                default: Separate
+                description: |-
+                  StorageLayout selects separate volumes or a single shared PVC per pod.
+                  Defaults to Separate. The layout is immutable after creation.
+                enum:
+                - Separate
+                - Single
+                type: string
+                x-kubernetes-validations:
+                - message: storageLayout is immutable after creation
+                  rule: self == oldSelf
               tolerations:
                 description: Pod's tolerations for Kubernetes node's taint
                 items:
@@ -4673,7 +4713,25 @@ spec:
                   - name
                   type: object
                 type: array
+            required:
+            - storageLayout
             type: object
+            x-kubernetes-validations:
+            - message: singleVolumeStorageConfig is immutable after creation
+              rule: has(self.singleVolumeStorageConfig) == has(oldSelf.singleVolumeStorageConfig)
+            - message: singleVolumeStorageConfig requires storageLayout to be Single
+              rule: '!has(self.singleVolumeStorageConfig) || self.storageLayout ==
+                ''Single'''
+            - message: etcVolumeStorageConfig cannot enable ephemeralStorage or set
+                storageClassName or storageCapacity when storageLayout is Single
+              rule: self.storageLayout != 'Single' || !has(self.etcVolumeStorageConfig)
+                || (!has(self.etcVolumeStorageConfig.storageClassName) && !has(self.etcVolumeStorageConfig.storageCapacity)
+                && (!has(self.etcVolumeStorageConfig.ephemeralStorage) || !self.etcVolumeStorageConfig.ephemeralStorage))
+            - message: varVolumeStorageConfig cannot enable ephemeralStorage or set
+                storageClassName or storageCapacity when storageLayout is Single
+              rule: self.storageLayout != 'Single' || !has(self.varVolumeStorageConfig)
+                || (!has(self.varVolumeStorageConfig.storageClassName) && !has(self.varVolumeStorageConfig.storageCapacity)
+                && (!has(self.varVolumeStorageConfig.ephemeralStorage) || !self.varVolumeStorageConfig.ephemeralStorage))
           status:
             description: LicenseManagerStatus defines the observed state of a Splunk
               Enterprise license manager.
@@ -5079,6 +5137,10 @@ spec:
                 type: boolean
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: storageLayout is immutable after creation
+          rule: '(has(self.spec) ? self.spec.storageLayout : ''Separate'') == (has(oldSelf.spec)
+            ? oldSelf.spec.storageLayout : ''Separate'')'
     served: true
     storage: true
     subresources:

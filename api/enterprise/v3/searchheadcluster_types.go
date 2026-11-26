@@ -158,6 +158,7 @@ type SearchHeadClusterStatus struct {
 // +kubebuilder:printcolumn:name="Desired",type="integer",JSONPath=".status.replicas",description="Desired number of search head cluster members"
 // +kubebuilder:printcolumn:name="Ready",type="integer",JSONPath=".status.readyReplicas",description="Current number of ready search head cluster members"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Age of search head cluster"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) ? self.spec.storageLayout : 'Separate') == (has(oldSelf.spec) ? oldSelf.spec.storageLayout : 'Separate')",message="storageLayout is immutable after creation"
 type SearchHeadCluster struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

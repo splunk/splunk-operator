@@ -78,6 +78,8 @@ api/enterprise/v4/indexercluster_types.go
 api/enterprise/v4/searchheadcluster_types.go
 api/enterprise/v4/zz_generated.deepcopy.go
 api/enterprise/v4/common_types.go
+# Storage admission tests use the exact legacy v3 API kind names.
+api/enterprise/v4/storage_layout_types_integration_test.go
 gitlab-ci/includes/release.yml
 gitlab-ci/includes/runtime.yml
 gitlab-ci/README.md

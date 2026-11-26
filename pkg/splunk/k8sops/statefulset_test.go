@@ -27,9 +27,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
@@ -1540,4 +1542,76 @@ func TestRemoveUnwantedOwnerRefSs(t *testing.T) {
 	if err == nil {
 		t.Errorf("Expected error")
 	}
+}
+
+func TestSplunkStatefulSetStorageLayout(t *testing.T) {
+	c := spltest.NewMockClient()
+	c.AddObject(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: splutil.GetProbeConfigMapName("test"), Namespace: "test",
+	}})
+	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "storage", Namespace: "test"}}
+	spec := &cr.Spec.CommonSplunkSpec
+	build := func() *appsv1.StatefulSet {
+		t.Helper()
+		sts, err := GetSplunkStatefulSet(t.Context(), c, cr, spec, SplunkStandalone, 1, nil)
+		require.NoError(t, err)
+		return sts
+	}
+	legacy := build()
+	require.Len(t, legacy.Spec.VolumeClaimTemplates, 2)
+	assert.Equal(t, "pvc-etc", legacy.Spec.VolumeClaimTemplates[0].Name)
+	assert.Equal(t, "pvc-var", legacy.Spec.VolumeClaimTemplates[1].Name)
+	assert.Contains(t, legacy.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "pvc-etc", MountPath: "/opt/splunk/etc"})
+	assert.Contains(t, legacy.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "pvc-var", MountPath: "/opt/splunk/var"})
+	spec.StorageLayout = enterpriseApi.StorageLayoutSeparate
+	assert.Equal(t, legacy.Spec, build().Spec)
+
+	spec.StorageLayout = enterpriseApi.StorageLayoutSingle
+	spec.SingleVolumeStorageConfig = &enterpriseApi.SingleVolumeStorageConfig{StorageClassName: new("fast"), StorageCapacity: new("120Gi")}
+	single := build()
+	require.Len(t, single.Spec.VolumeClaimTemplates, 1)
+	claim := single.Spec.VolumeClaimTemplates[0]
+	assert.Equal(t, "pvc-splunk", claim.Name)
+	require.NotNil(t, claim.Spec.StorageClassName)
+	assert.Equal(t, "fast", *claim.Spec.StorageClassName)
+	assert.True(t, resource.MustParse("120Gi").Equal(claim.Spec.Resources.Requests[corev1.ResourceStorage]))
+	assert.Equal(t, legacy.Spec.VolumeClaimTemplates[0].Labels, claim.Labels)
+	assert.Contains(t, single.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "pvc-splunk", MountPath: "/opt/splunk/etc", SubPath: "etc"})
+	assert.Contains(t, single.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "pvc-splunk", MountPath: "/opt/splunk/var", SubPath: "var"})
+
+	spec.SingleVolumeStorageConfig = nil
+	defaultClaim := build().Spec.VolumeClaimTemplates[0]
+	assert.Nil(t, defaultClaim.Spec.StorageClassName)
+	assert.True(t, resource.MustParse("110Gi").Equal(defaultClaim.Spec.Resources.Requests[corev1.ResourceStorage]))
+}
+
+func TestSingleVolumePVCCleanup(t *testing.T) {
+	const namespace = "test"
+	cr := &enterpriseApi.Standalone{
+		TypeMeta:   metav1.TypeMeta{Kind: "Standalone"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cleanup", Namespace: namespace},
+	}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "splunk-cleanup-standalone", Namespace: namespace},
+		Spec: appsv1.StatefulSetSpec{VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-splunk"},
+		}}},
+	}
+	claim := func(name, instance string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace, Labels: map[string]string{"app.kubernetes.io/instance": instance},
+		}}
+	}
+	scaledDown := claim("pvc-splunk-splunk-cleanup-standalone-1", sts.Name)
+	remaining := claim("pvc-splunk-splunk-cleanup-standalone-0", sts.Name)
+	unrelated := claim("pvc-splunk-splunk-other-standalone-0", "splunk-other-standalone")
+	c := fake.NewClientBuilder().WithObjects(scaledDown, remaining, unrelated).Build()
+
+	require.NoError(t, DeleteStatefulSetPodPVCs(t.Context(), c, sts, sts.Name+"-1"))
+	require.True(t, k8serrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(scaledDown), &corev1.PersistentVolumeClaim{})))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(remaining), &corev1.PersistentVolumeClaim{}))
+
+	require.NoError(t, DeleteSplunkPvc(t.Context(), cr, c))
+	require.True(t, k8serrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(remaining), &corev1.PersistentVolumeClaim{})))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(unrelated), &corev1.PersistentVolumeClaim{}))
 }
