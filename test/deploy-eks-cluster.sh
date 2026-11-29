@@ -95,57 +95,54 @@ function deleteOidcProviderForCluster() {
 
 function deleteCluster() {
   local region="${AWS_DEFAULT_REGION:-us-west-2}"
+  local cluster_present cluster_result stack_result
+  local stack_name="eksctl-${TEST_CLUSTER_NAME}-cluster"
+  if cluster_result=$(aws eks describe-cluster --region "${region}" --name "${TEST_CLUSTER_NAME}" --query 'cluster.status' --output text 2>&1); then
+    cluster_present=true
+  elif [[ "${cluster_result}" == *ResourceNotFoundException* ]]; then
+    cluster_present=false
+  else
+    echo "Unable to determine cluster state: ${cluster_result}" >&2
+    return 1
+  fi
   echo "Cleanup role, security-group, open-id ${TEST_CLUSTER_NAME}"
   account_id=$(aws sts get-caller-identity --query "Account" --output text)
   rolename=$(ebsCsiRoleName "${TEST_CLUSTER_NAME}") || return 1
 
-  # Detach role policies
-  role_attached_policies=$(aws iam list-attached-role-policies --role-name ${rolename} --query 'AttachedPolicies[*].PolicyArn' --output text 2>/dev/null || true)
-  for policy_arn in ${role_attached_policies}; do
-    aws iam detach-role-policy --role-name ${rolename} --policy-arn ${policy_arn}
-  done
-
-  # Delete IAM role
-  aws iam delete-role --role-name ${rolename} 2>/dev/null || true
-
-  # Delete OIDC provider
-  deleteOidcProviderForCluster
+  # Keep CSI credentials valid while PVCs and worker volumes are removed.
+  oidc_issuer=$(aws eks describe-cluster --region "${region}" --name "${TEST_CLUSTER_NAME}" --query "cluster.identity.oidc.issuer" --output text 2>/dev/null || true)
 
   # Get security group ID
   security_group_id=$(aws eks describe-cluster --region "${region}" --name ${TEST_CLUSTER_NAME} --query "cluster.resourcesVpcConfig.securityGroupIds[0]" --output text 2>/dev/null || true)
 
   # Cleanup remaining PVCs on the EKS Cluster
   echo "Cleanup remaining PVC on the EKS Cluster ${TEST_CLUSTER_NAME}"
-  if clusterExists; then
+  if [ "${cluster_present}" = true ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:kubernetes:start"
     tools/cleanup.sh
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:kubernetes:complete"
   fi
 
-  # Get node group
-  NODE_GROUP=""
-  if clusterExists; then
-    NODE_GROUP=$(eksctl get nodegroup --cluster=${TEST_CLUSTER_NAME} | sed -n 4p | awk '{ print $2 }')
-  fi
-
-  # Delete the node group to ensure no EC2 instances are using the security group
-  if [ -n "${NODE_GROUP}" ]; then
-    echo "Deleting node group - ${NODE_GROUP}"
-    eksctl delete nodegroup --cluster=${TEST_CLUSTER_NAME} --name=${NODE_GROUP}
-  fi
-
-  # Delete cluster
-  if clusterExists; then
-    echo "Deleting cluster - ${TEST_CLUSTER_NAME}"
-    eksctl delete cluster --name ${TEST_CLUSTER_NAME}
+  # eksctl needs an EKS control plane. A failed create can leave only its stack.
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:cloud:start"
+  if [ "${cluster_present}" = true ]; then
+    if ! eksctl delete cluster --name "${TEST_CLUSTER_NAME}"; then
+      echo "Unable to delete cluster - ${TEST_CLUSTER_NAME}" >&2
+      return 1
+    fi
+  elif stack_result=$(aws cloudformation describe-stacks --region "${region}" --stack-name "${stack_name}" 2>&1); then
+    aws cloudformation delete-stack --region "${region}" --stack-name "${stack_name}" || return 1
+    aws cloudformation wait stack-delete-complete --region "${region}" --stack-name "${stack_name}" || return 1
+  elif [[ "${stack_result}" != *"does not exist"* ]]; then
+    echo "Unable to determine stack state: ${stack_result}" >&2
+    return 1
   else
     echo "Cluster ${TEST_CLUSTER_NAME} already absent; skipping cluster delete"
   fi
-
-  if [ $? -ne 0 ]; then
-    echo "Unable to delete cluster - ${TEST_CLUSTER_NAME}"
-    return 1
-  fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:cloud:complete"
 
   # Wait for the cluster resources to be fully released before deleting security group
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:network:start"
   echo "Waiting for resources to be detached from security group - ${security_group_id}"
   while [ -n "${security_group_id}" ] && [ "${security_group_id}" != "None" ]; do
     ENIs=$(aws ec2 describe-network-interfaces --region "${region}" --filters "Name=group-id,Values=${security_group_id}" --query "NetworkInterfaces[*].NetworkInterfaceId" --output text)
@@ -160,6 +157,23 @@ function deleteCluster() {
   if [ -n "${security_group_id}" ] && [ "${security_group_id}" != "None" ]; then
     aws ec2 delete-security-group --region "${region}" --group-id ${security_group_id} || true
   fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:network:complete"
+
+  # Detach role policies
+  role_attached_policies=$(aws iam list-attached-role-policies --role-name ${rolename} --query 'AttachedPolicies[*].PolicyArn' --output text 2>/dev/null || true)
+  for policy_arn in ${role_attached_policies}; do
+    aws iam detach-role-policy --role-name ${rolename} --policy-arn ${policy_arn}
+  done
+
+  # Delete IAM role
+  aws iam delete-role --role-name ${rolename} 2>/dev/null || true
+
+  # The issuer was captured before EKS deletion.
+  if [ -n "${oidc_issuer}" ] && [ "${oidc_issuer}" != None ]; then
+    aws iam delete-open-id-connect-provider --open-id-connect-provider-arn "arn:aws:iam::${account_id}:oidc-provider/${oidc_issuer#https://}" || true
+  fi
+
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-cleanup:complete"
 
   return 0
 }
@@ -167,6 +181,7 @@ function deleteCluster() {
 
 function createCluster() {
   local region="${AWS_DEFAULT_REGION:-us-west-2}"
+  local attach_attempt
   # Deploy eksctl cluster if not deploy
   rc=$(which eksctl)
   if [ -z "$rc" ]; then
@@ -176,11 +191,13 @@ function createCluster() {
 
   found=$(eksctl get cluster --name "${TEST_CLUSTER_NAME}" -v 0)
   if [ -z "${found}" ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-bootstrap:cluster-create:start"
     eksctl create cluster --name=${TEST_CLUSTER_NAME} --nodes=${CLUSTER_WORKERS} --vpc-public-subnets=${EKS_VPC_PUBLIC_SUBNET_STRING} --vpc-private-subnets=${EKS_VPC_PRIVATE_SUBNET_STRING} --instance-types=${EKS_INSTANCE_TYPE} --version=${EKS_CLUSTER_K8_VERSION}
     if [ $? -ne 0 ]; then
       echo "Unable to create cluster - ${TEST_CLUSTER_NAME}"
       return 1
     fi
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-bootstrap:cluster-create:complete"
     if ! eksctl utils associate-iam-oidc-provider --cluster=${TEST_CLUSTER_NAME} --approve; then
       echo "Unable to associate IAM OIDC provider for ${TEST_CLUSTER_NAME}; deleting the cluster OIDC provider and retrying once"
       deleteOidcProviderForCluster
@@ -189,42 +206,11 @@ function createCluster() {
         return 1
       fi
     fi
-    oidc_id=$(aws eks describe-cluster --region "${region}" --name ${TEST_CLUSTER_NAME} --query "cluster.identity.oidc.issuer" --output text | cut -d '/' -f 5)
-    account_id=$(aws sts get-caller-identity --query "Account" --output text)
-    oidc_provider=$(aws eks describe-cluster --name ${TEST_CLUSTER_NAME}  --region "${region}" --query "cluster.identity.oidc.issuer" --output text | sed -e "s/^https:\/\///")
-    namespace=kube-system
-    service_account=ebs-csi-controller-sa
-    kubectl create serviceaccount ${service_account} --namespace ${namespace}
-    echo "{
-      \"Version\": \"2012-10-17\",
-      \"Statement\": [
-        {
-          \"Effect\": \"Allow\",
-          \"Principal\": {
-            \"Federated\": \"arn:aws:iam::${account_id}:oidc-provider/${oidc_provider}\"
-          },
-          \"Action\": \"sts:AssumeRoleWithWebIdentity\",
-          \"Condition\": {
-            \"StringEquals\": {
-              \"${oidc_provider}:aud\": \"sts.amazonaws.com\",
-              \"${oidc_provider}:sub\": \"system:serviceaccount:${namespace}:${service_account}\"
-            }
-          }
-        }
-      ]
-    }"  >aws-ebs-csi-driver-trust-policy.json
-    rolename=$(ebsCsiRoleName "${TEST_CLUSTER_NAME}") || return 1
-    echo "Creating IAM role ${rolename} for the EBS CSI driver"
-    aws iam create-role --role-name ${rolename} --assume-role-policy-document file://aws-ebs-csi-driver-trust-policy.json --description "irsa role for ${TEST_CLUSTER_NAME}"
-    aws iam attach-role-policy  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy  --role-name ${rolename}
-    kubectl annotate serviceaccount -n ${namespace} ${service_account} eks.amazonaws.com/role-arn=arn:aws:iam::${account_id}:role/${rolename}
-    eksctl create addon --name aws-ebs-csi-driver --cluster ${TEST_CLUSTER_NAME} --service-account-role-arn arn:aws:iam::${account_id}:role/${rolename} --force
-    # CSPL-2887 - Patch the default storage class to gp2
-    kubectl patch storageclass gp2 -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
   else
     echo "Retrieving kubeconfig for ${TEST_CLUSTER_NAME}"
     # Cluster exists but kubeconfig may not
     eksctl utils write-kubeconfig --cluster=${TEST_CLUSTER_NAME}
+    eksctl utils associate-iam-oidc-provider --cluster=${TEST_CLUSTER_NAME} --approve
   fi
 
   # Reconcile IRSA + EBS CSI driver addon every run. Doing this outside the
@@ -232,7 +218,7 @@ function createCluster() {
   # role / trust policy / addon got into a bad state, and uses a role name
   # unique to this cluster (see ebsCsiRoleName) so concurrent pipelines do
   # not clobber each other's trust policy.
-  eksctl utils associate-iam-oidc-provider --cluster=${TEST_CLUSTER_NAME} --approve
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-bootstrap:ebs-csi:start"
   account_id=$(aws sts get-caller-identity --query "Account" --output text)
   oidc_provider=$(aws eks describe-cluster --name ${TEST_CLUSTER_NAME} --query "cluster.identity.oidc.issuer" --output text | sed -e "s/^https:\/\///")
   namespace=kube-system
@@ -265,7 +251,16 @@ function createCluster() {
     echo "Creating IAM role ${rolename} for the EBS CSI driver"
     aws iam create-role --role-name "${rolename}" --assume-role-policy-document file://aws-ebs-csi-driver-trust-policy.json --description "irsa role for ${TEST_CLUSTER_NAME}"
   fi
-  aws iam attach-role-policy --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy --role-name "${rolename}"
+  for attach_attempt in 1 2 3; do
+    if aws iam attach-role-policy --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy --role-name "${rolename}"; then
+      break
+    fi
+    if [ "${attach_attempt}" -eq 3 ]; then
+      echo "Unable to attach EBS CSI policy to ${rolename} after 3 attempts" >&2
+      return 1
+    fi
+    sleep 5
+  done
   kubectl annotate serviceaccount -n ${namespace} ${service_account} eks.amazonaws.com/role-arn=arn:aws:iam::${account_id}:role/${rolename} --overwrite
   # Wait for any in-progress addon operation to settle before update/create.
   # An addon in CREATING state rejects UpdateAddon with HTTP 409.
@@ -307,6 +302,12 @@ function createCluster() {
 
   # Restart ebs-csi-controller so it picks up updated SA annotation / role.
   kubectl -n ${namespace} rollout restart deployment ebs-csi-controller >/dev/null 2>&1 || true
+
+  if [ -z "${found}" ]; then
+    # CSPL-2887: retain the fresh-cluster default after the single CSI setup.
+    kubectl patch storageclass gp2 -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+  fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-bootstrap:ebs-csi:complete"
 
   echo "Logging in to ECR"
   rc=$(aws ecr get-login-password --region "${region}" | docker login --username AWS --password-stdin "${ECR_REPOSITORY}"/splunk/splunk-operator)
