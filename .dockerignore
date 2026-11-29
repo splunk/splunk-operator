@@ -1,4 +1,5 @@
 .git
+.cache
 .idea
 test
 vendor
