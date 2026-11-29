@@ -807,6 +807,35 @@ changing labels, timeouts, replica counts or test selection.
 
 ### In CI
 
+`JOB_INT_TEST_SUITE` scopes current-source smoke discovery only for unchanged
+labels; overrides/archived sources retain full discovery. Local `TEST_SUITE`
+with `TEST_LABELS` is supported; missing/escaping paths (including symlinks) fail.
+Assertions, processes, timeouts, images, coverage and JUnit remain unchanged.
+
+Ephemeral branch-build EKS smoke precompilation overlaps provisioning, warms only
+Go's cache and joins before normal compilation/testing. GNU `timeout` bounds it
+to 15 minutes; failure falls back and cleanup stops the process group. Disable
+with `PIPELINE_INT_PRECOMPILE=false`; full discovery, archived sources, existing
+clusters and non-GNU hosts remain serial. EBS CSI reconciles once, waits for
+`ACTIVE` and retries IAM attachment three times with five-second waits.
+
+Cache keys retain dependencies, runner, pipeline source, protected status and
+job name. Compiler/envtest outputs persist; modules remain at `/go/pkg/mod`.
+Restored `bin/ginkgo` is discarded without execution and installed from the
+source-pinned version. Measure cache transfer and cold/warm setup separately.
+
+Eligible unprotected, same-project `develop` MRs and named stack targets start
+MC/secret EKS after format/vet. One non-interruptible owner enforces exact
+pipeline/SHA unit/Helm/kubectl/image/scan gates and immutable build input before
+deployment. Custom `BUILD_IMAGE_REF_FILE` and other ineligible lanes retain
+original dependencies/artifacts; see [rollback](../../gitlab-ci/README.md#restore-the-original-scheduling).
+
+Teardown captures diagnostics, sweeps Kubernetes/PVCs once and retains CSI
+identity through cloud deletion; shared clusters clean only owned namespaces.
+Explicitly missing EKS control planes trigger deletion/wait of their exact
+`eksctl-<cluster-name>-cluster` stack before identity removal. Lookup/delete/wait
+errors fail cleanup; absent stacks are idempotent. Phase logs/artifacts persist.
+
 Tests run automatically on:
 - **PRs to main/develop:** Smoke tests
 - **Push to develop/main/feature branches:** Full integration tests

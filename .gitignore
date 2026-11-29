@@ -116,7 +116,8 @@ helm-chart/splunk-operator/charts/*.tgz
 # CA for a locally built kustomize install with config/components/ca-bundle
 config/components/ca-bundle/ca.crt
 
-# Python bytecode caches
+# Local build and Python bytecode caches
+.cache/
 __pycache__/
 *.pyc
 
