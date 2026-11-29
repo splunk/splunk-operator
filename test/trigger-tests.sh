@@ -47,6 +47,20 @@ fi
 LABEL_FILTER="${TEST_LABELS}"
 echo "Running tests with --label-filter :: ${LABEL_FILTER}"
 
+TEST_SUITE_DIR="${topdir}/test/"
+if [[ -n "${TEST_SUITE:-}" ]]; then
+  case "${TEST_SUITE}" in
+    test/*) ;;
+    *) echo "ERROR: TEST_SUITE must be a directory inside test/." >&2; exit 2 ;;
+  esac
+  TEST_ROOT="$(cd "${topdir}/test" && pwd -P)" || exit 2
+  TEST_SUITE_DIR="$(cd "${topdir}/${TEST_SUITE}" && pwd -P)" || exit 2
+  case "${TEST_SUITE_DIR}/" in
+    "${TEST_ROOT}/"*) ;;
+    *) echo "ERROR: TEST_SUITE escapes test/." >&2; exit 2 ;;
+  esac
+fi
+
 # Used only for log lines and the JUnit report filename below.
 TEST_TO_RUN="${TEST_LABELS}"
 
@@ -211,7 +225,7 @@ if [[ "${NORMALIZED_LABELS}" =~ (^|[^![:alnum:]_])tier:e2e-pr($|[^[:alnum:]_]) ]
 fi
 
 ginkgo_cmd+=(
-  "${topdir}/test/"
+  "${TEST_SUITE_DIR}"
   --
   "-commit-hash=${COMMIT_HASH}"
   "-operator-image=${PRIVATE_SPLUNK_OPERATOR_IMAGE}"
