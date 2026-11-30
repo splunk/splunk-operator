@@ -48,7 +48,7 @@ func TestApplyStatefulSetReplacesPostgresInitializerWithSmartStore(t *testing.T)
 
 	desired := initializerWorkload()
 	const command = "mkdir -p /opt/splk/etc/apps/splunk-operator/local && ln -sfn /mnt/splunk-operator/local/indexes.conf /opt/splk/etc/apps/splunk-operator/local/indexes.conf && ln -sfn /mnt/splunk-operator/local/server.conf /opt/splk/etc/apps/splunk-operator/local/server.conf"
-	resources.SetupInitContainer(&desired.Spec.Template, "splunk/splunk:10.2.0", string(corev1.PullIfNotPresent), command, true)
+	resources.SetupInitContainer(&desired.Spec.Template, "splunk/splunk:10.2.0", string(corev1.PullIfNotPresent), command, &enterpriseApi.CommonSplunkSpec{EtcVolumeStorageConfig: enterpriseApi.StorageClassSpec{EphemeralStorage: true}})
 	expected := desired.DeepCopy()
 	phase, err = ApplyStatefulSet(ctx, c, desired)
 	require.NoError(t, err)

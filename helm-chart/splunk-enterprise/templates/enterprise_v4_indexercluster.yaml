@@ -135,6 +135,14 @@ items:
     readinessProbe:
 {{ toYaml $.Values.indexerCluster.readinessProbe | indent 6 }}
   {{- end }}
+  {{- with $.Values.indexerCluster.storageLayout }}
+    storageLayout: {{ . | quote }}
+  {{- end }}
+  {{- with $.Values.indexerCluster.singleVolumeStorageConfig }}
+    singleVolumeStorageConfig:
+{{ toYaml . | indent 6 }}
+  {{- end }}
+  {{- if ne ($.Values.indexerCluster.storageLayout | default "Separate") "Single" }}
   {{- with $.Values.indexerCluster.etcVolumeStorageConfig }}
     etcVolumeStorageConfig:
 {{ toYaml . | indent 6 }}
@@ -142,6 +150,7 @@ items:
   {{- with $.Values.indexerCluster.varVolumeStorageConfig }}
     varVolumeStorageConfig:
 {{ toYaml . | indent 6 }}
+  {{- end }}
   {{- end }}
   {{- with $.Values.indexerCluster.resources }}
     resources:

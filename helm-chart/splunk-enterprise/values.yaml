@@ -259,6 +259,13 @@ clusterManager:
     # periodSeconds: 5
     # failureThreshold: 3
 
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
+
   # Storage configuration for /opt/splunk/etc volume
   # To use a StorageClass other than your default StorageClass, specify the storageClassName
   # reference: https://github.com/splunk/splunk-operator/blob/develop/docs/StorageClass.md
@@ -376,6 +383,13 @@ indexerCluster:
     # timeoutSeconds: 5
     # periodSeconds: 5
     # failureThreshold: 3
+
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
 
   etcVolumeStorageConfig:
     ephemeralStorage: false
@@ -505,6 +519,13 @@ searchHeadCluster:
     # periodSeconds: 5
     # failureThreshold: 3
 
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
+
   etcVolumeStorageConfig:
     ephemeralStorage: false
     storageCapacity: 10Gi
@@ -614,6 +635,13 @@ monitoringConsole:
     # timeoutSeconds: 5
     # periodSeconds: 5
     # failureThreshold: 3
+
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
 
   etcVolumeStorageConfig:
     ephemeralStorage: false
@@ -735,6 +763,13 @@ licenseManager:
     # timeoutSeconds: 5
     # periodSeconds: 5
     # failureThreshold: 3
+
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
 
   etcVolumeStorageConfig:
     ephemeralStorage: false
@@ -863,6 +898,13 @@ standalone:
     # periodSeconds: 5
     # failureThreshold: 3
 
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
+
   etcVolumeStorageConfig:
     ephemeralStorage: false
     storageCapacity: 10Gi
@@ -977,6 +1019,13 @@ ingestorCluster:
     # timeoutSeconds: 5
     # periodSeconds: 5
     # failureThreshold: 3
+
+  # Set to Single to use one shared PVC per pod.
+  storageLayout: ""
+  # Shared PVC settings in single mode.
+  singleVolumeStorageConfig: {}
+    # storageClassName: gp2
+    # storageCapacity: 150Gi
 
   etcVolumeStorageConfig:
     ephemeralStorage: false

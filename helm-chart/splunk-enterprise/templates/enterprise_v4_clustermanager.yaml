@@ -114,6 +114,14 @@ spec:
   readinessProbe:
 {{ toYaml .Values.clusterManager.readinessProbe | indent 4 }}
 {{- end }}
+{{- with .Values.clusterManager.storageLayout }}
+  storageLayout: {{ . | quote }}
+{{- end }}
+{{- with .Values.clusterManager.singleVolumeStorageConfig }}
+  singleVolumeStorageConfig:
+{{ toYaml . | indent 4 }}
+{{- end }}
+{{- if ne (.Values.clusterManager.storageLayout | default "Separate") "Single" }}
 {{- with .Values.clusterManager.etcVolumeStorageConfig }}
   etcVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
@@ -121,6 +129,7 @@ spec:
 {{- with .Values.clusterManager.varVolumeStorageConfig }}
   varVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
+{{- end }}
 {{- end }}
 {{- with .Values.clusterManager.resources }}
   resources:

@@ -73,6 +73,14 @@ spec:
   readinessProbe:
   {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- with .Values.ingestorCluster.storageLayout }}
+  storageLayout: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.ingestorCluster.singleVolumeStorageConfig }}
+  singleVolumeStorageConfig:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+  {{- if ne (.Values.ingestorCluster.storageLayout | default "Separate") "Single" }}
   {{- with .Values.ingestorCluster.etcVolumeStorageConfig }}
   etcVolumeStorageConfig:
   {{- toYaml . | nindent 4 }}
@@ -80,6 +88,7 @@ spec:
   {{- with .Values.ingestorCluster.varVolumeStorageConfig }}
   varVolumeStorageConfig:
   {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- end }}
   {{- with .Values.ingestorCluster.resources }}
   resources:

@@ -1432,6 +1432,41 @@ func TestApplyNoahIndexerResourcesCreatesIdentityAwareStatefulSet(t *testing.T) 
 	}
 	assert.Contains(t, env["SPLUNK_DEFAULTS_URL"].Value, resources.SecretMountPath())
 }
+
+func TestApplyNoahIndexerResourcesLabelsSingleVolumeClaim(t *testing.T) {
+	ctx := t.Context()
+	client := spltest.NewMockClientWithNamespaces("test", "default")
+	cr := newNoahIndexerDependencyTestCR(1, "noah")
+	cr.TypeMeta = metav1.TypeMeta{APIVersion: "enterprise.splunk.com/v4", Kind: "IndexerCluster"}
+	cr.UID = types.UID("indexer-cluster-uid")
+	cr.Spec.StorageLayout = enterpriseApi.StorageLayoutSingle
+	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, client, cr.Namespace)
+	require.NoError(t, err)
+	require.NoError(t, client.Create(ctx, &enterpriseApi.NoahCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "noah", Namespace: cr.Namespace},
+		Spec: enterpriseApi.NoahClusterSpec{
+			Endpoint:      "https://noah.test.svc:8080",
+			Tenant:        "axolotl",
+			AuthSecretRef: corev1.LocalObjectReference{Name: "noah-auth"},
+		},
+	}))
+	require.NoError(t, client.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "noah-auth", Namespace: cr.Namespace},
+		Data:       map[string][]byte{configworkflow.NoahAuthSecretKey: []byte("unit-test-noah-key")},
+	}))
+
+	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr))
+	require.NoError(t, err)
+	assert.Equal(t, enterpriseApi.PhasePending, phase)
+	created := &appsv1.StatefulSet{}
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Name: statefulSet.Name, Namespace: cr.Namespace}, created))
+	require.Len(t, created.Spec.VolumeClaimTemplates, 1)
+	claim := created.Spec.VolumeClaimTemplates[0]
+	assert.Equal(t, "pvc-splunk", claim.Name)
+	assert.Equal(t, "splunk-noah-indexer", claim.Labels["app.kubernetes.io/part-of"])
+	assert.Equal(t, created.Spec.Selector.MatchLabels, claim.Labels)
+}
+
 func TestApplyNoahIndexerResourcesDefersBeforeDefaultsGarbageCollection(t *testing.T) {
 	ctx := t.Context()
 	client := spltest.NewMockClientWithNamespaces("test", "default")

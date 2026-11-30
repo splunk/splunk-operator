@@ -53,6 +53,19 @@ func TestInjectPostgresDatabaseMounts(t *testing.T) {
 	assert.Equal(t, before, pod)
 }
 
+func TestPostgresDatabaseInitializerUsesVarSubPath(t *testing.T) {
+	pod := postgresRuntimePod()
+	sharedVar := corev1.VolumeMount{Name: "pvc-splunk", MountPath: "/opt/splunk/var", SubPath: "var"}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{sharedVar}
+	bundle := PostgresDatabaseBundle{{Name: "app", ConfigMapName: "producer-config"}}
+	require.NoError(t, bundle.Inject(pod))
+	require.Len(t, pod.Spec.InitContainers, 1)
+	assert.Equal(t, []corev1.VolumeMount{sharedVar}, pod.Spec.InitContainers[0].VolumeMounts)
+	assert.Equal(t, []corev1.VolumeMount{
+		sharedVar, {Name: PostgresDatabaseVolumeName, MountPath: PostgresDatabaseMountRoot, ReadOnly: true},
+	}, pod.Spec.Containers[0].VolumeMounts)
+}
+
 func TestPostgresDatabaseDefaultProjectionHasNoAdmin(t *testing.T) {
 	pod := postgresRuntimePod()
 	bundle := PostgresDatabaseBundle{{Name: "sidecar", ConfigMapName: "metadata", RWPassword: corev1.SecretKeySelector{Name: "rw", Key: "password"}, CASecretName: "ca"}}

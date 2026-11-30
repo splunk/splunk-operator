@@ -59,6 +59,29 @@ Filesystem      Size  Used Avail Use% Mounted on
 ....
 ```
 
+## Single PVC per pod
+
+Set `storageLayout: Single` on a new Splunk workload to use one shared PVC per pod. Each pod gets one claim named `pvc-splunk-<pod>`.
+
+```yaml
+apiVersion: enterprise.splunk.com/v4
+kind: Standalone
+metadata:
+  name: single-storage
+spec:
+  replicas: 1
+  storageLayout: Single
+  singleVolumeStorageConfig:
+    storageClassName: gp3
+    storageCapacity: 150Gi
+```
+
+The shared claim uses the cluster's default StorageClass unless one is specified. Set `storageCapacity` to a positive Kubernetes storage quantity. Omit `etcVolumeStorageConfig` and `varVolumeStorageConfig` in single mode. Ephemeral storage is available in the separate layout. For admin-managed PVs, see the [admin-managed-pv annotation](../operate/CustomResources.md#admin-managed-pv-annotations).
+
+With the Splunk Enterprise Helm chart, set `storageLayout: Single` and optionally `singleVolumeStorageConfig` under the workload's values, such as `standalone` or `indexerCluster`. The chart omits the separate storage maps for a workload in single mode.
+
+The storage layout and `singleVolumeStorageConfig` are immutable from CR creation, even before a StatefulSet exists. Kubernetes defaults an omitted `storageLayout` to `Separate`, preserving the existing layout for manifests that do not specify it. Choose the single-volume settings when creating the CR; they cannot be added, removed, or changed afterward. An omitted `spec` uses the `Separate` layout. A `spec` can be added or removed later provided the storage layout stays `Separate`; other fields and the existing separate-volume storage settings remain editable. These rules are enforced by the CRD schema even when the validation webhook is disabled.
+
 ## Ephemeral Storage
 
 For testing and demonstration of Splunk Enterprise instances, you have the option of using ephemeral storage instead of persistent storage. Use the `ephemeralStorage` field under the `etcVolumeStorageConfig`and `varVolumeStorageConfig` spec to mount local, ephemeral volumes for `/opt/splunk/etc` and`/opt/splunk/var` using the Kubernetes [emptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) feature.

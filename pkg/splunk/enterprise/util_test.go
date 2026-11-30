@@ -2879,10 +2879,10 @@ func TestSetupInitContainer(t *testing.T) {
 		},
 	}
 	// etc pvc
-	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", false)
+	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", &enterpriseApi.CommonSplunkSpec{})
 
 	// etc eph
-	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", true)
+	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", &enterpriseApi.CommonSplunkSpec{EtcVolumeStorageConfig: enterpriseApi.StorageClassSpec{EphemeralStorage: true}})
 
 }
 
