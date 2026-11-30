@@ -77,6 +77,12 @@ const (
 	// DefaultVarVolumeStorageCapacity represents default storage capacity for var volume
 	DefaultVarVolumeStorageCapacity = "100Gi"
 
+	// DefaultSingleVolumeStorageCapacity is the default PVC request for the single layout.
+	DefaultSingleVolumeStorageCapacity = "110Gi"
+
+	// SingleVolumeStorage is the volume type for the shared Splunk PVC.
+	SingleVolumeStorage = "splunk"
+
 	// SortFieldContainerPort represents field name ContainerPort for sorting
 	SortFieldContainerPort = "ContainerPort"
 

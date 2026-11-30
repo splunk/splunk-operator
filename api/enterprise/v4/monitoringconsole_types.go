@@ -88,6 +88,7 @@ type MonitoringConsoleStatus struct {
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="Age of monitoring console"
 // +kubebuilder:printcolumn:name="Message",type="string",JSONPath=".status.message",description="Auxiliary message describing CR status"
 // +kubebuilder:storageversion
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) ? self.spec.storageLayout : 'Separate') == (has(oldSelf.spec) ? oldSelf.spec.storageLayout : 'Separate')",message="storageLayout is immutable after creation"
 type MonitoringConsole struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

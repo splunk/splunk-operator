@@ -48,6 +48,22 @@ This document includes various examples for configuring Splunk Enterprise deploy
 
 For more information about the custom resources that you can use with the Splunk Operator, refer to the [Custom Resource Guide](../operate/CustomResources.md).
 
+## Creating a Standalone with one PVC per pod
+
+```yaml
+apiVersion: enterprise.splunk.com/v4
+kind: Standalone
+metadata:
+  name: single-storage
+spec:
+  replicas: 1
+  storageLayout: Single
+  singleVolumeStorageConfig:
+    storageCapacity: 150Gi
+```
+
+This creates `pvc-splunk-splunk-single-storage-standalone-0` in the default StorageClass. The layout and single-volume configuration are immutable after CR creation 
+
 ## Creating a Clustered Deployment
 
 The two basic building blocks of Splunk Enterprise infrastructure are search heads and indexers. A `Standalone` resource can be used to create a single instance

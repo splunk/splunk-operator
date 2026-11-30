@@ -317,9 +317,37 @@ type CommonWorkloadSpec struct {
 	Certs []CertSpec `json:"certs,omitempty"`
 }
 
+// StorageLayout selects how persistent storage is allocated to each Splunk pod.
+// +kubebuilder:validation:Enum=Separate;Single
+type StorageLayout string
+
+const (
+	// StorageLayoutSeparate uses separate persistent volumes for each pod.
+	StorageLayoutSeparate StorageLayout = "Separate"
+
+	// StorageLayoutSingle uses one shared persistent volume for each pod.
+	StorageLayoutSingle StorageLayout = "Single"
+)
+
 // CommonSplunkSpec defines the desired state of parameters that are common across all Splunk Enterprise CRD types
+// +kubebuilder:validation:XValidation:rule="has(self.singleVolumeStorageConfig) == has(oldSelf.singleVolumeStorageConfig)",message="singleVolumeStorageConfig is immutable after creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.singleVolumeStorageConfig) || self.storageLayout == 'Single'",message="singleVolumeStorageConfig requires storageLayout to be Single"
+// +kubebuilder:validation:XValidation:rule="self.storageLayout != 'Single' || !has(self.etcVolumeStorageConfig) || (!has(self.etcVolumeStorageConfig.storageClassName) && !has(self.etcVolumeStorageConfig.storageCapacity) && (!has(self.etcVolumeStorageConfig.ephemeralStorage) || !self.etcVolumeStorageConfig.ephemeralStorage))",message="etcVolumeStorageConfig cannot enable ephemeralStorage or set storageClassName or storageCapacity when storageLayout is Single"
+// +kubebuilder:validation:XValidation:rule="self.storageLayout != 'Single' || !has(self.varVolumeStorageConfig) || (!has(self.varVolumeStorageConfig.storageClassName) && !has(self.varVolumeStorageConfig.storageCapacity) && (!has(self.varVolumeStorageConfig.ephemeralStorage) || !self.varVolumeStorageConfig.ephemeralStorage))",message="varVolumeStorageConfig cannot enable ephemeralStorage or set storageClassName or storageCapacity when storageLayout is Single"
 type CommonSplunkSpec struct {
 	CommonWorkloadSpec `json:",inline"`
+
+	// StorageLayout selects separate volumes or a single shared PVC per pod.
+	// Defaults to Separate. The layout is immutable after creation.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:default=Separate
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageLayout is immutable after creation"
+	StorageLayout StorageLayout `json:"storageLayout,omitempty"`
+
+	// SingleVolumeStorageConfig configures the shared PVC when StorageLayout is Single.
+	// The configuration cannot be added, removed, or changed after creation.
+	// +optional
+	SingleVolumeStorageConfig *SingleVolumeStorageConfig `json:"singleVolumeStorageConfig,omitempty"`
 
 	// Storage configuration for /opt/splunk/etc volume
 	// +optional
@@ -419,6 +447,21 @@ type StorageClassSpec struct {
 	// +optional
 	// +kubebuilder:default=false
 	EphemeralStorage bool `json:"ephemeralStorage,omitempty"`
+}
+
+// SingleVolumeStorageConfig defines the persistent storage for the single layout.
+// +kubebuilder:validation:XValidation:rule="(has(self.storageClassName) ? self.storageClassName : \"\") == (has(oldSelf.storageClassName) ? oldSelf.storageClassName : \"\") && (has(self.storageCapacity) ? self.storageCapacity : \"\") == (has(oldSelf.storageCapacity) ? oldSelf.storageCapacity : \"\")",message="singleVolumeStorageConfig is immutable after creation"
+type SingleVolumeStorageConfig struct {
+	// StorageClassName is the name of the StorageClass to use for the shared PVC.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self == '' || !format.dns1123Subdomain().validate(self).hasValue()",message="storageClassName must be a valid DNS-1123 subdomain"
+	StorageClassName *string `json:"storageClassName,omitempty"`
+
+	// StorageCapacity is the capacity to request for the shared PVC.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="self == '' || (isQuantity(self) && quantity(self).isGreaterThan(quantity('0')))",message="storageCapacity must be a positive Kubernetes storage quantity"
+	StorageCapacity *string `json:"storageCapacity,omitempty"`
 }
 
 // SmartStoreSpec defines Splunk indexes and remote storage volume configuration
