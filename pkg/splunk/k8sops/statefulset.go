@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -890,26 +891,17 @@ func GetSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient
 		return statefulSet, err
 	}
 
-	// add serviceaccount if configured
 	if spec.ServiceAccount != "" {
-		namespacedName := types.NamespacedName{Namespace: statefulSet.GetNamespace(), Name: spec.ServiceAccount}
-		_, err := GetServiceAccount(ctx, client, namespacedName)
-		if err == nil {
-			// serviceAccount exists
-			statefulSet.Spec.Template.Spec.ServiceAccountName = spec.ServiceAccount
+		key := types.NamespacedName{Namespace: statefulSet.GetNamespace(), Name: spec.ServiceAccount}
+		if _, err := GetServiceAccount(ctx, client, key); err != nil {
+			return nil, fmt.Errorf("get workload ServiceAccount %s: %w", key, err)
 		}
+		statefulSet.Spec.Template.Spec.ServiceAccountName = spec.ServiceAccount
 	}
 
 	// append labels and annotations from parent
 	splcommon.AppendParentMeta(statefulSet.Spec.Template.GetObjectMeta(), cr.GetObjectMeta())
-	if len(spec.PodAnnotations) > 0 {
-		if statefulSet.Spec.Template.Annotations == nil {
-			statefulSet.Spec.Template.Annotations = make(map[string]string)
-		}
-		for k, v := range spec.PodAnnotations {
-			statefulSet.Spec.Template.Annotations[k] = v
-		}
-	}
+	maps.Copy(statefulSet.Spec.Template.Annotations, spec.PodAnnotations)
 
 	// retrieve the secret to upload to the statefulSet pod
 	statefulSetSecret, err := splutil.GetLatestVersionedSecret(ctx, client, cr, cr.GetNamespace(), statefulSet.GetName())

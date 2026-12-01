@@ -29,6 +29,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -66,6 +67,74 @@ func TestLegacyKVStoreDefaultPolicy(t *testing.T) {
 			}
 			require.Equal(t, tc.want, env[splcommon.KVStoreDefaultTypeEnvName])
 			require.Equal(t, "kept", env["UNRELATED"])
+		})
+	}
+}
+
+type serviceAccountLookupClient struct {
+	splcommon.ControllerClient
+	lookups []client.ObjectKey
+	readErr error
+}
+
+func (c *serviceAccountLookupClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.ServiceAccount); ok {
+		c.lookups = append(c.lookups, key)
+		if c.readErr != nil {
+			return c.readErr
+		}
+	}
+	return c.ControllerClient.Get(ctx, key, obj, opts...)
+}
+
+func TestGetSplunkStatefulSetServiceAccount(t *testing.T) {
+	account := types.NamespacedName{Namespace: "test", Name: "workload"}
+	serviceAccounts := schema.GroupResource{Resource: "serviceaccounts"}
+	for _, tc := range []struct {
+		name    string
+		request string
+		readErr error
+	}{
+		{name: "omitted"},
+		{name: "existing", request: account.Name},
+		{name: "missing", request: account.Name, readErr: k8serrors.NewNotFound(serviceAccounts, account.Name)},
+		{name: "forbidden", request: account.Name, readErr: k8serrors.NewForbidden(serviceAccounts, account.Name, errors.New("read denied"))},
+		{name: "timeout", request: account.Name, readErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			base := spltest.NewMockClient()
+			base.AddObject(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: splutil.GetProbeConfigMapName(account.Namespace), Namespace: account.Namespace,
+			}})
+			base.AddObject(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+				Name: account.Name, Namespace: account.Namespace,
+			}})
+			reader := &serviceAccountLookupClient{ControllerClient: base, readErr: tc.readErr}
+			cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: account.Namespace}}
+			cr.Spec.ServiceAccount = tc.request
+
+			sts, err := GetSplunkStatefulSet(ctx, reader, cr, &cr.Spec.CommonSplunkSpec, SplunkStandalone, 1, nil)
+			if tc.request == "" {
+				require.Empty(t, reader.lookups)
+			} else {
+				require.Equal(t, []client.ObjectKey{account}, reader.lookups)
+			}
+			if tc.readErr == nil {
+				require.NoError(t, err)
+				require.NotNil(t, sts)
+				require.Equal(t, tc.request, sts.Spec.Template.Spec.ServiceAccountName)
+				return
+			}
+			require.ErrorIs(t, err, tc.readErr)
+			require.ErrorContains(t, err, account.String())
+			require.Nil(t, sts)
+
+			reader.readErr = nil
+			sts, err = GetSplunkStatefulSet(ctx, reader, cr, &cr.Spec.CommonSplunkSpec, SplunkStandalone, 1, nil)
+			require.NoError(t, err)
+			require.NotNil(t, sts)
+			require.Equal(t, account.Name, sts.Spec.Template.Spec.ServiceAccountName)
 		})
 	}
 }
