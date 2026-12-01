@@ -207,6 +207,7 @@ func TestApplySearchHeadCluster(t *testing.T) {
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
 
 	t.Run("deployer KVService lifecycle", testDeployerKVServiceLifecycle)
+	t.Run("requested ServiceAccount read failure", testRequestedServiceAccountReadFailure)
 }
 
 func testDeployerKVServiceLifecycle(t *testing.T) {
