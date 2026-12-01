@@ -760,6 +760,55 @@ func TestGetLatestVersionedSecret(t *testing.T) {
 
 }
 
+func TestVersionedSecretPermissionErrors(t *testing.T) {
+	resource := schema.GroupResource{Resource: "secrets"}
+	for _, tc := range []struct {
+		name      string
+		operation string
+	}{
+		{name: "list", operation: splcommon.MockClientInduceErrorList},
+		{name: "first create", operation: splcommon.MockClientInduceErrorCreate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c := spltest.NewMockClient()
+			if _, err := ApplyNamespaceScopedSecretObject(ctx, c, "test"); err != nil {
+				t.Fatal(err)
+			}
+			c.ResetCalls()
+			denied := k8serrors.NewForbidden(resource, "workload", errors.New("operation denied"))
+			c.InduceErrorKind[tc.operation] = denied
+
+			secret, err := GetLatestVersionedSecret(ctx, c, nil, "test", "workload")
+			if secret != nil || !errors.Is(err, denied) {
+				t.Fatalf("expected no Secret and original denial, got presence=%t, error=%v", secret != nil, err)
+			}
+			if tc.operation == splcommon.MockClientInduceErrorList {
+				if len(c.Calls["Create"]) != 0 {
+					t.Error("attempted to create a Secret after a denied list")
+				}
+				if err := RemoveUnwantedSecrets(ctx, c, "workload", "test"); !errors.Is(err, denied) {
+					t.Errorf("expected the cleanup to return the list denial, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestApplySplunkSecretDoesNotCreateAfterDeniedGet(t *testing.T) {
+	c := spltest.NewMockClient()
+	denied := k8serrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "workload", errors.New("get denied"))
+	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = denied
+
+	secret, err := ApplySplunkSecret(t.Context(), c, nil, map[string][]byte{}, "workload", "test")
+	if secret != nil || !errors.Is(err, denied) {
+		t.Fatalf("expected no Secret and original denial, got presence=%t, error=%v", secret != nil, err)
+	}
+	if len(c.Calls["Create"]) != 0 {
+		t.Error("attempted to create a Secret after a denied read")
+	}
+}
+
 func TestGetSplunkReadableNamespaceScopedSecretData(t *testing.T) {
 	ctx := context.TODO()
 	c := spltest.NewMockClient()

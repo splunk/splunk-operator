@@ -201,7 +201,10 @@ func RemoveSecretOwnerRef(ctx context.Context, client splcommon.ControllerClient
 func RemoveUnwantedSecrets(ctx context.Context, c splcommon.ControllerClient, versionedSecretIdentifier, namespace string) error {
 	logger := slog.With("func", "RemoveUnwantedSecrets")
 	// retrieve the list of versioned namespace scoped secrets
-	_, latestVersion, list := GetExistingLatestVersionedSecret(ctx, c, namespace, versionedSecretIdentifier, true)
+	_, latestVersion, list, err := getExistingLatestVersionedSecret(ctx, c, namespace, versionedSecretIdentifier, true)
+	if err != nil {
+		return err
+	}
 	if latestVersion != -1 {
 		// Check length of list and bail out
 		if len(list) <= splcommon.MinimumVersionedSecrets {
@@ -294,8 +297,14 @@ func GetVersionedSecretVersion(secretName string, versionedSecretIdentifier stri
 	return -1, fmt.Errorf(nonMatchingStringError, secretName, versionedSecretIdentifier)
 }
 
-// GetExistingLatestVersionedSecret retrieves latest EXISTING versionedSecretIdentifier based secret existing currently in the namespace
+// GetExistingLatestVersionedSecret returns the latest versioned Secret and reports
+// a failed listing as no version for callers of the legacy helper.
 func GetExistingLatestVersionedSecret(ctx context.Context, c splcommon.ControllerClient, namespace string, versionedSecretIdentifier string, list bool) (*corev1.Secret, int, map[int]corev1.Secret) {
+	secret, version, versions, _ := getExistingLatestVersionedSecret(ctx, c, namespace, versionedSecretIdentifier, list)
+	return secret, version, versions
+}
+
+func getExistingLatestVersionedSecret(ctx context.Context, c splcommon.ControllerClient, namespace string, versionedSecretIdentifier string, list bool) (*corev1.Secret, int, map[int]corev1.Secret, error) {
 	logger := slog.With("func", "GetExistingLatestVersionedSecret")
 	// Get list of secrets in K8S cluster
 	secretList := corev1.SecretList{}
@@ -309,12 +318,14 @@ func GetExistingLatestVersionedSecret(ctx context.Context, c splcommon.Controlle
 		client.MatchingLabels(labels),
 	}
 
-	err := c.List(ctx, &secretList, listOpts...)
-	if err != nil || len(secretList.Items) == 0 {
+	if err := c.List(ctx, &secretList, listOpts...); err != nil {
+		return nil, -1, nil, fmt.Errorf("list versioned Secrets in namespace %s: %w", namespace, err)
+	}
+	if len(secretList.Items) == 0 {
 		logger.DebugContext(ctx, "no versioned secrets found in namespace",
 			"versioned_secret_identifier", versionedSecretIdentifier,
 			"namespace", namespace)
-		return nil, -1, nil
+		return nil, -1, nil, nil
 	}
 
 	// existingLatestVersion holds the version number of the latest versionedSecretIdentifier based secret, if atleast one exists(defaults to -1)
@@ -348,52 +359,45 @@ func GetExistingLatestVersionedSecret(ctx context.Context, c splcommon.Controlle
 		}
 	}
 
-	return &existingLatestVersionedSecret, existingLatestVersion, secretListRetr
+	return &existingLatestVersionedSecret, existingLatestVersion, secretListRetr, nil
 }
 
 // GetLatestVersionedSecret is used to create/retrieve latest versionedSecretIdentifier based secret, cr is optional for owner references(pass nil if not required)
 func GetLatestVersionedSecret(ctx context.Context, c splcommon.ControllerClient, cr splcommon.MetaObject, namespace string, versionedSecretIdentifier string) (*corev1.Secret, error) {
 	logger := slog.With("func", "GetLatestVersionedSecret")
-	var latestVersionedSecret *corev1.Secret
-	var err error
-
-	// Retrieve namespaced scoped secret data in splunk readable format
 	splunkReadableData, err := GetSplunkReadableNamespaceScopedSecretData(ctx, c, namespace)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get the latest versionedSecretIdentifier based secret, if atleast one exists
-	existingLatestVersionedSecret, existingLatestVersion, _ := GetExistingLatestVersionedSecret(ctx, c, namespace, versionedSecretIdentifier, false)
-
-	// Check if there is atleast one versionedSecretIdentifier based secret
-	if existingLatestVersion == -1 {
-		// No secret based on versionedSecretIdentifier, create one with version v1
+	existingSecret, existingVersion, _, err := getExistingLatestVersionedSecret(ctx, c, namespace, versionedSecretIdentifier, false)
+	if err != nil {
+		return nil, err
+	}
+	if existingVersion == -1 {
 		logger.InfoContext(ctx, "creating first version secret",
 			"versioned_secret_identifier", versionedSecretIdentifier,
 			"namespace", namespace)
-		latestVersionedSecret, _ = ApplySplunkSecret(ctx, c, cr, splunkReadableData, splcommon.GetVersionedSecretName(versionedSecretIdentifier, splcommon.FirstVersion), namespace)
-	} else {
-		// Check if contents of latest versionedSecretIdentifier based secret is different from that of namespace scoped secrets object
-		if !reflect.DeepEqual(splunkReadableData, existingLatestVersionedSecret.Data) {
-			// Different, create a newer version versionedSecretIdentifier based secret
-			latestVersionedSecret, err = ApplySplunkSecret(ctx, c, cr, splunkReadableData, splcommon.GetVersionedSecretName(versionedSecretIdentifier, strconv.Itoa(existingLatestVersion+1)), namespace)
-			if latestVersionedSecret != nil {
-				logger.InfoContext(ctx, "secret version changed",
-					"new_secret_name", latestVersionedSecret.GetName(),
-					"new_version", existingLatestVersion+1,
-					"old_secret_name", existingLatestVersionedSecret.GetName(),
-					"old_version", existingLatestVersion,
-					"namespace", namespace)
-			}
-			return latestVersionedSecret, err
-		}
-
-		// Latest versionedSecretIdentifier based secret is the the existing latest versionedSecretIdentifier based secret
-		latestVersionedSecret = existingLatestVersionedSecret
+		name := splcommon.GetVersionedSecretName(versionedSecretIdentifier, splcommon.FirstVersion)
+		return ApplySplunkSecret(ctx, c, cr, splunkReadableData, name, namespace)
+	}
+	if reflect.DeepEqual(splunkReadableData, existingSecret.Data) {
+		return existingSecret, nil
 	}
 
-	return latestVersionedSecret, nil
+	newVersion := existingVersion + 1
+	name := splcommon.GetVersionedSecretName(versionedSecretIdentifier, strconv.Itoa(newVersion))
+	newSecret, err := ApplySplunkSecret(ctx, c, cr, splunkReadableData, name, namespace)
+	if err != nil {
+		return nil, err
+	}
+	logger.InfoContext(ctx, "secret version changed",
+		"new_secret_name", newSecret.GetName(),
+		"new_version", newVersion,
+		"old_secret_name", existingSecret.GetName(),
+		"old_version", existingVersion,
+		"namespace", namespace)
+	return newSecret, nil
 }
 
 // GetSplunkReadableNamespaceScopedSecretData ensures the namespace-scoped secret exists with all required tokens, then converts its data into Splunk-readable format.
@@ -478,7 +482,10 @@ func ApplySplunkSecret(ctx context.Context, c splcommon.ControllerClient, cr spl
 
 	namespacedName := types.NamespacedName{Namespace: namespace, Name: secretName}
 	err = c.Get(ctx, namespacedName, &current)
-	if err != nil {
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return nil, fmt.Errorf("get workload Secret %s: %w", namespacedName, err)
+	}
+	if k8serrors.IsNotFound(err) {
 		// Set CR as owner if it is passed as a parameter, else ignore
 		if cr != nil {
 			current.SetOwnerReferences(append(current.GetOwnerReferences(), splcommon.AsOwner(cr, false)))
