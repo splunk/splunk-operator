@@ -438,6 +438,14 @@ Test-data ingestion is also asynchronous. Check the error returned by `IngestDat
 
 Specs that intentionally restart the cluster-wide operator must use Ginkgo's `Serial` decorator. The operator is shared by all parallel specs in a suite, so deleting it from one process can otherwise interrupt another process's setup or reconciliation.
 
+The M4 app-framework PR smoke job runs its three selected manager scenarios with
+two Ginkgo processes. Each process has its own downloaded fixtures; each scenario
+uses a separate namespace and cloud prefix. These PR scenarios do not restart the
+shared operator. Keep those isolation boundaries when adding scenarios to this
+selection. `JOB_INT_CLUSTER_NODES` controls Ginkgo processes, while the appframework
+profile retains five EKS workers. Set `PIPELINE_INT_CLUSTER_NODES=1` to compare with
+serial execution. Full and nightly selection and process defaults are unchanged.
+
 #### Watch for App Phase Changes
 
 ```go
@@ -819,16 +827,27 @@ with `PIPELINE_INT_PRECOMPILE=false`; full discovery, archived sources, existing
 clusters and non-GNU hosts remain serial. EBS CSI reconciles once, waits for
 `ACTIVE` and retries IAM attachment three times with five-second waits.
 
-Cache keys retain dependencies, runner, pipeline source, protected status and
-job name. Compiler/envtest outputs persist; modules remain at `/go/pkg/mod`.
+Runtime/unit cache keys retain dependencies, runner, pipeline source, protected
+status and job name. Format/vet shares only compiler outputs across runners on
+the existing Linux/amd64 CI image, keyed by image version, dependencies, pipeline
+source, protected status and job name. Envtest/tool executables are not included
+in that shared cache. Its new namespace can be cold initially. Compiler/envtest
+outputs persist in their respective caches; modules remain at `/go/pkg/mod`.
 Restored `bin/ginkgo` is discarded without execution and installed from the
 source-pinned version. Measure cache transfer and cold/warm setup separately.
 
-Eligible unprotected, same-project `develop` MRs and named stack targets start
-MC/secret EKS after format/vet. One non-interruptible owner enforces exact
-pipeline/SHA unit/Helm/kubectl/image/scan gates and immutable build input before
-deployment. Custom `BUILD_IMAGE_REF_FILE` and other ineligible lanes retain
+Eligible unprotected, same-project MRs targeting exactly `develop` start
+C3/M4 app-framework, indexing/ingestion, MC and secret EKS after format/vet.
+One non-interruptible owner
+enforces exact pipeline/SHA unit/Helm/kubectl/image/scan gates and immutable build
+input before deployment. Custom `BUILD_IMAGE_REF_FILE` and other ineligible lanes retain
 original dependencies/artifacts; see [rollback](../../gitlab-ci/README.md#restore-the-original-scheduling).
+
+PR secret validation uses two Ginkgo processes for the independent S1 and C3
+cases, with separate namespaces and the existing five EKS workers. Each case
+keeps its original assertions; the C3 CM → IDXC → SHC secret-rotation sequence
+remains intact. Full/nightly and qualification process defaults are unchanged.
+The pipeline override `PIPELINE_INT_CLUSTER_NODES=1` restores serial execution.
 
 Teardown captures diagnostics, sweeps Kubernetes/PVCs once and retains CSI
 identity through cloud deletion; shared clusters clean only owned namespaces.
