@@ -446,6 +446,11 @@ func (c MockClient) List(ctx context.Context, obj client.ObjectList, opts ...cli
 			copyMockObjectList(&obj, &srcObj)
 			return nil
 		}
+		if secretList, ok := obj.(*corev1.SecretList); ok {
+			// With no list fixture, the Secret collection is empty.
+			secretList.Items = nil
+			return nil
+		}
 		return c.NotFoundError
 	}
 
