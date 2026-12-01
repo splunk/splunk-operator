@@ -226,6 +226,9 @@ func TestApplyIngestorCluster(t *testing.T) {
 		},
 	}
 	c.Create(ctx, cr)
+	require.NoError(t, c.Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: cr.Spec.ServiceAccount, Namespace: cr.Namespace},
+	}))
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1106,6 +1109,9 @@ func TestIngScaledUpScaledDownEvents(t *testing.T) {
 		},
 	}
 	_ = c.Create(ctx, cr)
+	require.NoError(t, c.Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: cr.Spec.ServiceAccount, Namespace: cr.Namespace},
+	}))
 
 	oneReplica := int32(1)
 	sts := &appsv1.StatefulSet{
