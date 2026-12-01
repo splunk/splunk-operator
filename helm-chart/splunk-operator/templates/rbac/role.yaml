@@ -54,13 +54,10 @@ rules:
   - patch
   - update
   - watch
-# clusterissuers is cluster-scoped: Kubernetes RBAC does not support namespacing
-# cluster-scoped resources, so this rule is still enforced cluster-wide even
-# though it lives in a namespaced Role bound by a namespaced RoleBinding.
+# ClusterIssuer reads are granted by the PostgreSQL cluster reader ClusterRole.
 - apiGroups:
   - cert-manager.io
   resources:
-  - clusterissuers
   - issuers
   verbs:
   - get

@@ -550,7 +550,7 @@ func TestValidatePostgresClusterUpdateDeletedClass(t *testing.T) {
 		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		require.NotEmpty(t, errs)
 		assert.Equal(t, "spec.class", errs[0].Field)
-		assert.Contains(t, errs[0].Detail, "referenced PostgresClusterClass not found")
+		assert.Contains(t, errs[0].Detail, "class is immutable")
 	})
 
 	t.Run("rejected - spec fields changed with deleted class", func(t *testing.T) {

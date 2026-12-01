@@ -18,10 +18,12 @@ package validation
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,6 +56,48 @@ func TestNewWebhookServer(t *testing.T) {
 	if len(server.options.Validators) != len(DefaultValidators) {
 		t.Errorf("expected %d validators, got %d", len(DefaultValidators), len(server.options.Validators))
 	}
+}
+
+type cancelClassReferenceClient struct {
+	client.Client
+	t      *testing.T
+	cancel context.CancelFunc
+	called bool
+}
+
+func (c *cancelClassReferenceClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	c.called = true
+	_, hasDeadline := ctx.Deadline()
+	require.True(c.t, hasDeadline, "admission API reads must preserve the HTTP request deadline")
+	c.cancel()
+	require.ErrorIs(c.t, ctx.Err(), context.Canceled, "HTTP request cancellation must reach the API reader")
+	return ctx.Err()
+}
+
+func TestHandleValidateCancelsClassReferenceDiscovery(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, featuregatetesting.FeatureOverrides{
+		config.ValidationWebhook: true, config.CrossVersionFieldProtection: false,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	reader := &cancelClassReferenceClient{t: t, cancel: cancel}
+	server := NewWebhookServer(WebhookServerOptions{Validators: DefaultValidators, Client: reader})
+	class := &platformApi.PostgresClusterClass{TypeMeta: metav1.TypeMeta{APIVersion: platformApi.GroupVersion.String(), Kind: "PostgresClusterClass"}, Name: "shared"}
+	ar := &admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Request: &admissionv1.AdmissionRequest{
+		UID: "cancel-reference-list", Operation: admissionv1.Delete,
+		Resource:  metav1.GroupVersionResource{Group: PostgresClusterClassGVR.Group, Version: PostgresClusterClassGVR.Version, Resource: PostgresClusterClassGVR.Resource},
+		OldObject: runtime.RawExtension{Raw: mustMarshal(t, class)},
+	}}
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(mustMarshal(t, ar))).WithContext(ctx)
+	server.HandleValidate(response, request)
+	require.True(t, reader.called)
+	require.Equal(t, http.StatusOK, response.Code)
+	var review admissionv1.AdmissionReview
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &review))
+	require.NotNil(t, review.Response)
+	require.False(t, review.Response.Allowed)
+	require.Contains(t, review.Response.Result.Message, "could not verify PostgresCluster references")
 }
 
 func TestHandleValidateFreezesPostgresDatabaseWithStaleManagerCache(t *testing.T) {

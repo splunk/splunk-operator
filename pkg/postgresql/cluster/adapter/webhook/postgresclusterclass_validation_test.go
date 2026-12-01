@@ -132,54 +132,32 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 }
 
 func TestValidatePostgresClusterClassUpdate(t *testing.T) {
-	tests := []struct {
-		name         string
-		obj          *platformApi.PostgresClusterClass
-		oldObj       *platformApi.PostgresClusterClass
-		wantErrCount int
-	}{
-		{
-			name: "valid update",
-			obj: &platformApi.PostgresClusterClass{
-				Spec: platformApi.PostgresClusterClassSpec{
-					Provisioner: "postgresql.cnpg.io",
-					Config: &platformApi.PostgresClusterClassConfig{
-						PgHBA: []string{"host all all 0.0.0.0/0 scram-sha-256"},
-					},
-				},
-			},
-			oldObj: &platformApi.PostgresClusterClass{
-				Spec: platformApi.PostgresClusterClassSpec{
-					Provisioner: "postgresql.cnpg.io",
-				},
-			},
-			wantErrCount: 0,
-		},
-		{
-			name: "invalid update - bad pgHBA",
-			obj: &platformApi.PostgresClusterClass{
-				Spec: platformApi.PostgresClusterClassSpec{
-					Provisioner: "postgresql.cnpg.io",
-					Config: &platformApi.PostgresClusterClassConfig{
-						PgHBA: []string{"host all all 0.0.0.0/0 fake-method"},
-					},
-				},
-			},
-			oldObj: &platformApi.PostgresClusterClass{
-				Spec: platformApi.PostgresClusterClassSpec{
-					Provisioner: "postgresql.cnpg.io",
-				},
-			},
-			wantErrCount: 1,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			errs := webhook.ValidatePostgresClusterClassUpdate(tt.obj, tt.oldObj)
-			assert.Len(t, errs, tt.wantErrCount, "unexpected error count")
-		})
-	}
+	original := &platformApi.PostgresClusterClass{Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"}}
+	t.Run("metadata only", func(t *testing.T) {
+		updated := original.DeepCopy()
+		updated.Labels = map[string]string{"team": "payments"}
+		assert.Empty(t, webhook.ValidatePostgresClusterClassUpdate(updated, original))
+	})
+	t.Run("configuration change", func(t *testing.T) {
+		updated := original.DeepCopy()
+		updated.Spec.Config = &platformApi.PostgresClusterClassConfig{PgHBA: []string{"host all all 0.0.0.0/0 scram-sha-256"}}
+		errs := webhook.ValidatePostgresClusterClassUpdate(updated, original)
+		require.Len(t, errs, 1)
+		assert.Equal(t, "spec", errs[0].Field)
+		assert.Contains(t, errs[0].Detail, "immutable")
+	})
+	t.Run("remove whole spec", func(t *testing.T) {
+		updated := original.DeepCopy()
+		updated.Spec = platformApi.PostgresClusterClassSpec{}
+		errs := webhook.ValidatePostgresClusterClassUpdate(updated, original)
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0].Detail, "immutable")
+	})
+	t.Run("restore a different spec after removal", func(t *testing.T) {
+		errs := webhook.ValidatePostgresClusterClassUpdate(original, &platformApi.PostgresClusterClass{})
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0].Detail, "immutable")
+	})
 }
 
 func TestValidatePostgresClusterClassCreateFeatureGateDisabled(t *testing.T) {
@@ -210,9 +188,7 @@ func TestValidatePostgresClusterClassUpdateFeatureGateDisabled(t *testing.T) {
 	oldObj := obj.DeepCopy()
 
 	errs := webhook.ValidatePostgresClusterClassUpdate(obj, oldObj)
-	assert.Len(t, errs, 1)
-	assert.Equal(t, "spec", errs[0].Field)
-	assert.Equal(t, "the PostgresController feature is not enabled; set --feature-gates=PostgresController=true to activate", errs[0].Detail)
+	assert.Empty(t, errs, "metadata-only updates must not depend on the reconciliation feature gate")
 }
 
 func TestValidatePostgresClusterClassCreateRejectsACMEIssuer(t *testing.T) {

@@ -49,4 +49,5 @@ webhooks:
     - DELETE
     resources:
     - postgresdatabases
+    - postgresclusterclasses
   sideEffects: None

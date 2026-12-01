@@ -116,4 +116,7 @@ webhooks:
     - DELETE
     resources:
     - postgresdatabases
+{{- if include "splunk-operator.postgresClusterClassDeleteEnabled" . }}
+    - postgresclusterclasses
+{{- end }}
 {{- end }}

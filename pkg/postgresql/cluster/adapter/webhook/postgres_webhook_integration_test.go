@@ -553,7 +553,7 @@ func TestPostgresClusterClassPgHBAUpdateIntegration(t *testing.T) {
 		},
 	}
 
-	t.Run("valid update - change rules", func(t *testing.T) {
+	t.Run("rejected update - change rules", func(t *testing.T) {
 		newObj := oldObj.DeepCopy()
 		newObj.Spec.Config.PgHBA = []string{
 			"hostssl all all 0.0.0.0/0 scram-sha-256",
@@ -561,7 +561,8 @@ func TestPostgresClusterClassPgHBAUpdateIntegration(t *testing.T) {
 		}
 		ar := newPostgresClusterClassAdmissionReview(t, "uid-class-update-valid", admissionv1.Update, newObj, oldObj)
 		resp := sendAdmissionReview(t, server, ar)
-		assert.True(t, resp.Allowed)
+		assert.False(t, resp.Allowed)
+		assert.Contains(t, resp.Result.Message, "immutable")
 	})
 
 	t.Run("rejected update - invalid new rules", func(t *testing.T) {
@@ -574,7 +575,7 @@ func TestPostgresClusterClassPgHBAUpdateIntegration(t *testing.T) {
 		assert.False(t, resp.Allowed)
 		assert.Equal(t, metav1.StatusReasonInvalid, resp.Result.Reason)
 		assert.Equal(t, int32(http.StatusUnprocessableEntity), resp.Result.Code)
-		assert.Contains(t, resp.Result.Message, "unknown auth method")
+		assert.Contains(t, resp.Result.Message, "immutable")
 	})
 }
 

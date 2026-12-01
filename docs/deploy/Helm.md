@@ -70,6 +70,16 @@ In namespace mode, install into the operator namespace with `--namespace`.
 `namespaceOverride` must be empty or match that release namespace; a different
 value is rejected because the watch and admission scopes use the release namespace.
 
+#### Choose the release that protects PostgreSQL class deletion
+
+When `ValidationWebhook` is enabled, `splunkOperator.webhook.postgresClusterClassDelete` defaults to `true`. The release checks for references in every namespace before allowing deletion of a `PostgresClusterClass`. This protection also works when the owner release has `PostgresController` disabled.
+
+If you install multiple releases in one cluster, designate one validation-enabled release as the owner. Set `splunkOperator.webhook.postgresClusterClassDelete: false` on each other release. Those releases keep their other validation rules. Their webhook availability does not affect class deletion. If multiple releases keep class DELETE enabled, each receives the request and any unavailable matching webhook can block deletion.
+
+Class CREATE is separately validated by every validation-enabled release. A release with `PostgresController` disabled rejects class creation even if it has opted out of class DELETE. Enable `PostgresController` on all validation-enabled releases if you need to create classes.
+
+When transferring ownership, enable the new owner. Verify that its webhook handles class DELETE and can list `PostgresCluster` resources across namespaces before disabling or uninstalling the old owner.
+
 #### Turning off cross-version field protection
 
 Set the gate to `false`:

@@ -73,3 +73,47 @@ tests:
           path: roleRef.name
           value: splunk-operator-namespace-reader.another
         documentIndex: 1
+
+  - it: grants only list access across namespaces for class deletion admission
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+    asserts:
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [platform.splunk.com]
+            resources: [postgresclusters]
+            verbs: [list]
+        documentIndex: 0
+
+  - it: omits cross-namespace class reference access when validation is disabled
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.featureGates:
+        ValidationWebhook: false
+    asserts:
+      - lengthEqual:
+          path: rules
+          count: 2
+        documentIndex: 0
+
+  - it: keeps ordinary reads and omits the global reference list for the second release
+    release:
+      namespace: team-b
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        PostgresController: true
+      splunkOperator.webhook.postgresClusterClassDelete: false
+    asserts:
+      - lengthEqual:
+          path: rules
+          count: 2
+        documentIndex: 0
+      - equal:
+          path: rules[1].resources
+          value: [postgresclusterclasses]
+        documentIndex: 0

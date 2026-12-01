@@ -25,6 +25,7 @@ import (
 	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
 	custommetrics "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/custom_metrics"
 	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	tlsport "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/tls"
 	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
 	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	monitoring "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
@@ -1064,6 +1065,58 @@ func TestHandleFinalizerRetainStripsBarmanPlugin(t *testing.T) {
 	}
 	assert.Equal(t, []string{"keep-me.plugin.io"}, gotNames, "barman plugin stripped, foreign plugin retained")
 	assert.Empty(t, got.OwnerReferences, "owner reference removed so retained cluster is orphaned")
+}
+
+func TestFinalizationUsesLiveClassForTLSCleanup(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name        string
+		policy      string
+		classExists bool
+		retain      bool
+		deleteCA    bool
+	}{
+		{name: "Retain preserves certificate renewal", policy: clusterDeletionPolicyRetain, classExists: true, retain: true},
+		{name: "Delete removes the copied CA", policy: clusterDeletionPolicyDelete, classExists: true, deleteCA: true},
+		{name: "class absent from the API server", policy: clusterDeletionPolicyDelete},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			cluster := newTestCluster("orders", "payments")
+			cluster.Spec.Class = "payments-class"
+			cluster.Spec.ClusterDeletionPolicy = &test.policy
+			cached := fake.NewClientBuilder().WithScheme(scheme).Build()
+			live := fake.NewClientBuilder().WithScheme(scheme)
+			if test.classExists {
+				live.WithObjects(&platformv1alpha1.PostgresClusterClass{
+					Name: cluster.Spec.Class,
+					Spec: platformv1alpha1.PostgresClusterClassSpec{
+						TLS: &platformv1alpha1.PostgresClusterClassTLS{
+							Certificates: &platformv1alpha1.PostgresCertificateConfig{
+								Mode:                  new(platformv1alpha1.PostgresCertificateModeCertManager),
+								SecretRetentionPolicy: new(platformv1alpha1.PostgresCertificateRetentionPolicyDelete),
+							},
+						},
+					},
+				})
+			}
+			manager := &capturingServerTLSManager{}
+			rc := &ReconcileContext{
+				Client: cached, APIReader: live.Build(), Scheme: scheme,
+				EnvironmentNamer: testEnvironmentNamer, ServerTLSManager: manager,
+			}
+
+			require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, conventionalClusterCard(cluster), noopBackupBackend{}))
+			if !test.classExists {
+				require.Empty(t, manager.finalizations)
+				return
+			}
+			require.Equal(t, []tlsport.FinalizeRequest{{
+				Identity: serverTLSIdentity(cluster), Retain: test.retain, DeleteCASecret: test.deleteCA,
+			}}, manager.finalizations)
+		})
+	}
 }
 
 func TestHandleFinalizerDeletesConventionalPoolersOnce(t *testing.T) {

@@ -81,12 +81,11 @@ func (f *ClusterFinalizer) AdvanceFinalization(ctx context.Context, parent *plat
 		return false, fmt.Errorf("finalization policy or identity differs from its durable inventory")
 	}
 	if recorded == nil {
-		class := &platformv1alpha1.PostgresClusterClass{}
-		if err := f.reader.Get(ctx, client.ObjectKey{Name: parent.Spec.Class}, class); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		} else if err == nil && class.Spec.TLS != nil && class.Spec.TLS.Certificates != nil {
-			inventory.DeleteCA = class.Spec.TLS.Certificates.SecretRetentionPolicy != nil && *class.Spec.TLS.Certificates.SecretRetentionPolicy == platformv1alpha1.PostgresCertificateRetentionPolicyDelete
+		certificates, err := clustercore.LookupClassTLSForFinalization(ctx, f.reader, parent.Spec.Class)
+		if err != nil {
+			return false, fmt.Errorf("fetching PostgresClusterClass for TLS cleanup: %w", err)
 		}
+		inventory.DeleteCA = certificates != nil && certificates.SecretRetentionPolicy != nil && *certificates.SecretRetentionPolicy == platformv1alpha1.PostgresCertificateRetentionPolicyDelete
 	}
 	refs, children, err := f.discover(ctx, parent, inventory.Resources)
 	if err != nil {

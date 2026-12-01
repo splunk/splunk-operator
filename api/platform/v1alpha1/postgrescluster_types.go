@@ -656,6 +656,7 @@ type RestoreCredentialSweepStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced
+// +kubebuilder:selectablefield:JSONPath=".spec.class"
 // +kubebuilder:printcolumn:name="Class",type=string,JSONPath=`.spec.class`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Instances",type=integer,JSONPath=`.status.instances`
@@ -669,7 +670,8 @@ type PostgresCluster struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   PostgresClusterSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   PostgresClusterSpec   `json:"spec"`
 	Status PostgresClusterStatus `json:"status,omitempty"`
 }
 
