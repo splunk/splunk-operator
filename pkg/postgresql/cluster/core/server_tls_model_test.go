@@ -55,7 +55,13 @@ func (serverTLSManagerStub) Finalize(context.Context, tlsport.FinalizeRequest) e
 
 type capturingServerTLSManager struct {
 	serverTLSManagerStub
-	request tlsport.Request
+	request       tlsport.Request
+	finalizations []tlsport.FinalizeRequest
+}
+
+func (s *capturingServerTLSManager) Finalize(_ context.Context, request tlsport.FinalizeRequest) error {
+	s.finalizations = append(s.finalizations, request)
+	return nil
 }
 
 func (s *capturingServerTLSManager) Reconcile(_ context.Context, request tlsport.Request) error {

@@ -30,7 +30,9 @@ import (
 	tlsport "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/tls"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type serverTLSModel struct {
@@ -233,6 +235,20 @@ func certificateConditionChanged(before, after []metav1.Condition) bool {
 		return previous != next
 	}
 	return previous.Status != next.Status || previous.Reason != next.Reason || previous.Message != next.Message
+}
+
+// LookupClassTLSForFinalization reads the TLS policy from the API server. A
+// malformed or missing class reference has no policy. Other errors must be
+// retried before cleanup can safely proceed.
+func LookupClassTLSForFinalization(ctx context.Context, reader client.Reader, className string) (*platformv1alpha1.PostgresCertificateConfig, error) {
+	if len(apivalidation.NameIsDNSSubdomain(className, false)) != 0 {
+		return nil, nil
+	}
+	class := &platformv1alpha1.PostgresClusterClass{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: className}, class); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return certificateConfigForClass(class), nil
 }
 
 func certificateConfigForClass(class *platformv1alpha1.PostgresClusterClass) *platformv1alpha1.PostgresCertificateConfig {

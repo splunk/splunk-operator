@@ -553,4 +553,10 @@ rules:
 {{ include "splunk-operator.postgresNamespacedRules" . }}
 {{ include "splunk-operator.postgresClusterRules" . }}
 {{- end }}
+{{- if and (include "splunk-operator.postgresClusterClassDeleteEnabled" .) (not (include "splunk-operator.postgresEnabled" .)) }}
+# Deletion admission remains active even when PostgreSQL reconciliation is disabled.
+- apiGroups: [platform.splunk.com]
+  resources: [postgresclusters]
+  verbs: [list]
+{{- end }}
 {{- end }}

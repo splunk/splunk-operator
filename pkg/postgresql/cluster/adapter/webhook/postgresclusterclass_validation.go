@@ -18,15 +18,20 @@ package webhook
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
+	"github.com/splunk/splunk-operator/pkg/logging"
 	core "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 )
 
@@ -80,15 +85,50 @@ func ValidatePostgresClusterClassCreateWithContext(ctx context.Context, obj *pla
 }
 
 // ValidatePostgresClusterClassUpdate validates a PostgresClusterClass on UPDATE.
-// It is retained for callers that do not have an admission reader.
+// Metadata-only changes do not require live dependencies.
 func ValidatePostgresClusterClassUpdate(obj, oldObj *platformApi.PostgresClusterClass) field.ErrorList {
-	return ValidatePostgresClusterClassUpdateWithContext(context.Background(), obj, oldObj, nil)
+	if oldObj == nil || !equality.Semantic.DeepEqual(obj.Spec, oldObj.Spec) {
+		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "PostgresClusterClass is immutable after creation")}
+	}
+	return nil
 }
 
-// ValidatePostgresClusterClassUpdateWithContext validates a PostgresClusterClass
-// on UPDATE and verifies built-in issuer references when a reader is available.
-func ValidatePostgresClusterClassUpdateWithContext(ctx context.Context, obj, oldObj *platformApi.PostgresClusterClass, reader client.Reader) field.ErrorList {
-	return ValidatePostgresClusterClassCreateWithContext(ctx, obj, reader)
+// ValidatePostgresClusterClassDelete preserves a class until every referencing
+// PostgresCluster has completed finalization. The reader must cover all namespaces.
+func ValidatePostgresClusterClassDelete(ctx context.Context, obj *platformApi.PostgresClusterClass, reader client.Reader) field.ErrorList {
+	path := field.NewPath("metadata", "name")
+	if reader == nil {
+		return field.ErrorList{field.InternalError(path, fmt.Errorf("cannot verify class references without a Kubernetes reader"))}
+	}
+	const (
+		pageSize   = 100
+		classField = "spec.class"
+	)
+	selector := client.MatchingFields{classField: obj.Name}
+	for continuation := ""; ; {
+		var clusters platformApi.PostgresClusterList
+		if err := reader.List(ctx, &clusters, client.Limit(pageSize), client.Continue(continuation), selector); err != nil {
+			// The operator and CRD may be upgraded separately. Restart the initial
+			// list without the selector only when the server rejects this field.
+			if continuation == "" && selector != nil && apierrors.IsBadRequest(err) &&
+				strings.HasSuffix(err.Error(), "field label not supported: "+classField) {
+				selector = nil
+				continue
+			}
+			logging.FromContext(ctx).ErrorContext(ctx, "Could not verify PostgresClusterClass references", "class", obj.Name, "error", err)
+			return field.ErrorList{field.InternalError(path, errors.New("could not verify PostgresCluster references"))}
+		}
+		for _, cluster := range clusters.Items {
+			if cluster.Spec.Class == obj.Name {
+				// The caller may not have read access to the referencing cluster.
+				return field.ErrorList{field.Forbidden(path, "a PostgresCluster still references this class; remove all referencing clusters and wait for finalization before deleting the class")}
+			}
+		}
+		continuation = clusters.Continue
+		if continuation == "" {
+			return nil
+		}
+	}
 }
 
 func validateCertificateConfig(ctx context.Context, obj *platformApi.PostgresClusterClass, reader client.Reader) field.ErrorList {

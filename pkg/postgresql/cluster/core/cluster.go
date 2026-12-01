@@ -213,9 +213,9 @@ func reconcileOrdinaryCluster(ctx context.Context, rc *ReconcileContext, postgre
 		postgresCluster.Status.Resources = &platformv1alpha1.PostgresClusterResources{}
 	}
 
-	// Load the referenced PostgresClusterClass.
+	// Read the class directly so a stale cache cannot hide its deletion timestamp.
 	clusterClass := &platformv1alpha1.PostgresClusterClass{}
-	if err := c.Get(ctx, client.ObjectKey{Name: postgresCluster.Spec.Class}, clusterClass); err != nil {
+	if err := rc.APIReader.Get(ctx, client.ObjectKey{Name: postgresCluster.Spec.Class}, clusterClass); err != nil {
 		rc.emitWarning(postgresCluster, EventClusterClassNotFound, fmt.Sprintf("ClusterClass %s not found for PostgresCluster %s", postgresCluster.Spec.Class, postgresCluster.Name))
 		statusErr := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterClassNotFound,
 			fmt.Sprintf("ClusterClass %s not found: %v", postgresCluster.Spec.Class, err), failedClusterPhase)
@@ -800,27 +800,21 @@ func finalizeManagedEnvironments(ctx context.Context, rc *ReconcileContext, clus
 
 	}
 
-	// The class supplies the TLS cleanup policy. Its lifecycle is not currently
-	// coupled to PostgresCluster; if it has already been removed, TLS cleanup is
-	// skipped and the finalizer continues. CPI-2233 tracks durable finalization
-	// metadata for that case.
 	if rc.ServerTLSManager != nil {
-		class := &platformv1alpha1.PostgresClusterClass{}
-		if err := c.Get(ctx, client.ObjectKey{Name: cluster.Spec.Class}, class); err != nil && !apierrors.IsNotFound(err) {
+		certificates, err := LookupClassTLSForFinalization(ctx, rc.APIReader, cluster.Spec.Class)
+		if err != nil {
 			return fmt.Errorf("fetching PostgresClusterClass for TLS cleanup: %w", err)
-		} else if err == nil {
-			certificates := certificateConfigForClass(class)
-			if certificates != nil && certificates.Mode != nil && *certificates.Mode == platformv1alpha1.PostgresCertificateModeCertManager {
-				request := tlsport.FinalizeRequest{
-					Identity: serverTLSIdentity(cluster),
-					Retain:   policy == clusterDeletionPolicyRetain,
-				}
-				if !request.Retain && resolvedServerTLSRetentionPolicy(certificates) == platformv1alpha1.PostgresCertificateRetentionPolicyDelete {
-					request.DeleteCASecret = true
-				}
-				if err := rc.ServerTLSManager.Finalize(ctx, request); err != nil {
-					return fmt.Errorf("finalizing server TLS resources: %w", err)
-				}
+		}
+		if certificates != nil && certificates.Mode != nil && *certificates.Mode == platformv1alpha1.PostgresCertificateModeCertManager {
+			request := tlsport.FinalizeRequest{
+				Identity: serverTLSIdentity(cluster),
+				Retain:   policy == clusterDeletionPolicyRetain,
+			}
+			if !request.Retain && resolvedServerTLSRetentionPolicy(certificates) == platformv1alpha1.PostgresCertificateRetentionPolicyDelete {
+				request.DeleteCASecret = true
+			}
+			if err := rc.ServerTLSManager.Finalize(ctx, request); err != nil {
+				return fmt.Errorf("finalizing server TLS resources: %w", err)
 			}
 		}
 	}
