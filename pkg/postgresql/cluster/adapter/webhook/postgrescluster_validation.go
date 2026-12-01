@@ -52,6 +52,9 @@ func ValidatePostgresClusterCreate(ctx context.Context, obj *platformApi.Postgre
 
 // ValidatePostgresClusterUpdate validates a PostgresCluster on UPDATE.
 func ValidatePostgresClusterUpdate(ctx context.Context, obj, oldObj *platformApi.PostgresCluster, reader client.Reader) field.ErrorList {
+	if oldObj != nil && obj.Spec.Class != oldObj.Spec.Class {
+		return field.ErrorList{field.Forbidden(field.NewPath("spec", "class"), "class is immutable")}
+	}
 	specUnchanged := oldObj != nil && reflect.DeepEqual(obj.Spec, oldObj.Spec)
 	return validatePostgresCluster(ctx, obj, oldObj, reader, specUnchanged)
 }

@@ -163,7 +163,7 @@ func (s *WebhookServer) validate(ctx context.Context, ar *admissionv1.AdmissionR
 		}
 	}
 	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) {
-		return ValidateWithClient(ar, s.options.Validators, s.options.Client)
+		return validateWithClient(ctx, ar, s.options.Validators, s.options.Client)
 	}
 	return nil, nil
 }

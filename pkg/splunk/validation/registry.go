@@ -286,8 +286,11 @@ var DefaultValidators = map[schema.GroupVersionResource]Validator{
 		ValidateCreateWithContextFunc: func(obj *platformApi.PostgresClusterClass, vc *ValidationContext) field.ErrorList {
 			return pgclusterwebhook.ValidatePostgresClusterClassCreateWithContext(vc.Ctx, obj, vc.Client)
 		},
-		ValidateUpdateWithContextFunc: func(obj, oldObj *platformApi.PostgresClusterClass, vc *ValidationContext) field.ErrorList {
-			return pgclusterwebhook.ValidatePostgresClusterClassUpdateWithContext(vc.Ctx, obj, oldObj, vc.Client)
+		ValidateDeleteFunc: func(obj *platformApi.PostgresClusterClass) field.ErrorList {
+			return pgclusterwebhook.ValidatePostgresClusterClassDelete(context.Background(), obj, nil)
+		},
+		ValidateDeleteWithContextFunc: func(obj *platformApi.PostgresClusterClass, vc *ValidationContext) field.ErrorList {
+			return pgclusterwebhook.ValidatePostgresClusterClassDelete(vc.Ctx, obj, vc.Client)
 		},
 		WarningsOnCreateFunc: pgclusterwebhook.GetPostgresClusterClassWarningsOnCreate,
 		WarningsOnUpdateFunc: pgclusterwebhook.GetPostgresClusterClassWarningsOnUpdate,

@@ -38,11 +38,11 @@ type ValidationContext struct {
 }
 
 // NewValidationContext creates a new ValidationContext
-func NewValidationContext(c client.Client, namespace string) *ValidationContext {
+func NewValidationContext(ctx context.Context, c client.Client, namespace string) *ValidationContext {
 	return &ValidationContext{
 		Client:    c,
 		Namespace: namespace,
-		Ctx:       context.Background(),
+		Ctx:       ctx,
 	}
 }
 

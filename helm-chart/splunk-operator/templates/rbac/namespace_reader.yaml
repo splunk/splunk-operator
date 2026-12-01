@@ -10,6 +10,12 @@ rules:
 - apiGroups: ["platform.splunk.com"]
   resources: ["postgresclusterclasses"]
   verbs: ["get", "list", "watch"]
+{{- if include "splunk-operator.postgresClusterClassDeleteEnabled" . }}
+# Class DELETE admission must see references outside the watched namespace.
+- apiGroups: ["platform.splunk.com"]
+  resources: ["postgresclusters"]
+  verbs: ["list"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -332,6 +332,60 @@ func TestFinalizationRetainWaitsForCNPGWriter(t *testing.T) {
 	}
 }
 
+type finalizationClassReader struct {
+	client.Reader
+	readErr error
+	reads   int
+}
+
+func (r *finalizationClassReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*platformv1alpha1.PostgresClusterClass); ok {
+		r.reads++
+		if r.readErr != nil {
+			return r.readErr
+		}
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestFinalizationHandlesMissingClassPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		className string
+		readErr   error
+		wantReads int
+		wantRetry bool
+	}{
+		{name: "malformed class skips lookup", className: "missing/class", readErr: errors.New("invalid resource name"), wantReads: 0},
+		{name: "missing class allows inventory", className: "missing-class", wantReads: 1},
+		{name: "read error retries before inventory", className: "unavailable-class", readErr: apierrors.NewServiceUnavailable("class API unavailable"), wantReads: 1, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, runtime := finalizationFixture(t, "Delete")
+			f.parent.Spec.Class = tc.className
+			require.NoError(t, f.client.Update(t.Context(), f.parent))
+			reader := &finalizationClassReader{Reader: f.client, readErr: tc.readErr}
+			runtime.reader = reader
+
+			done, err := finalizationStep(t, f, runtime)
+			require.False(t, done)
+			if tc.wantRetry {
+				require.ErrorIs(t, err, tc.readErr)
+				require.Nil(t, f.parent.Status.Finalization)
+				reader.readErr = nil
+				done, err = finalizationStep(t, f, runtime)
+				require.False(t, done)
+				require.Equal(t, tc.wantReads+1, reader.reads)
+			} else {
+				require.Equal(t, tc.wantReads, reader.reads)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, f.parent.Status.Finalization)
+			require.False(t, f.parent.Status.Finalization.DeleteCA)
+		})
+	}
+}
+
 func TestFinalizationHonorsCopiedCARetentionPolicy(t *testing.T) {
 	for _, policy := range []platformv1alpha1.PostgresCertificateRetentionPolicy{platformv1alpha1.PostgresCertificateRetentionPolicyRetain, platformv1alpha1.PostgresCertificateRetentionPolicyDelete} {
 		t.Run(string(policy), func(t *testing.T) {

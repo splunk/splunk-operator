@@ -52,25 +52,22 @@ func TestPostgresClusterClassStorageClassAdmission(t *testing.T) {
 		{name: "both errors preserved", config: &platformApi.CNPGConfig{StorageClass: new("bad class"), Affinity: &platformApi.CNPGAffinityConfig{TopologyKey: "bad key"}}, want: []string{"storageClass", "affinity.topologyKey"}},
 	}
 	for _, tt := range tests {
-		for _, op := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
-			t.Run(tt.name+"/"+string(op), func(t *testing.T) {
-				obj := &platformApi.PostgresClusterClass{
-					APIVersion: "platform.splunk.com/v1alpha1", Kind: "PostgresClusterClass", Name: "storage",
-					Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io", CNPG: tt.config},
+		op := admissionv1.Create
+		t.Run(tt.name+"/"+string(op), func(t *testing.T) {
+			obj := &platformApi.PostgresClusterClass{
+				APIVersion: "platform.splunk.com/v1alpha1", Kind: "PostgresClusterClass", Name: "storage",
+				Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io", CNPG: tt.config},
+			}
+			response := sendAdmissionReview(t, server, newPostgresClusterClassAdmissionReview(t, "storage", op, obj, nil))
+			assert.Equal(t, len(tt.want) == 0, response.Allowed)
+			if len(tt.want) > 0 {
+				require.NotNil(t, response.Result)
+				assert.Equal(t, metav1.StatusReasonInvalid, response.Result.Reason)
+				for _, path := range tt.want {
+					assert.Contains(t, response.Result.Message, "spec.cnpg."+path)
 				}
-				old := obj.DeepCopy()
-				old.Spec.CNPG = nil
-				response := sendAdmissionReview(t, server, newPostgresClusterClassAdmissionReview(t, "storage", op, obj, old))
-				assert.Equal(t, len(tt.want) == 0, response.Allowed)
-				if len(tt.want) > 0 {
-					require.NotNil(t, response.Result)
-					assert.Equal(t, metav1.StatusReasonInvalid, response.Result.Reason)
-					for _, path := range tt.want {
-						assert.Contains(t, response.Result.Message, "spec.cnpg."+path)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -101,22 +98,19 @@ func TestPostgresClusterClassPlacementAdmission(t *testing.T) {
 		{name: "seconds require NoExecute", affinity: platformApi.CNPGAffinityConfig{Tolerations: []corev1.Toleration{{Key: "pool", Effect: corev1.TaintEffectNoSchedule, TolerationSeconds: new(int64(60))}}}, want: "tolerations[0].effect"},
 	}
 	for _, tt := range tests {
-		for _, op := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
-			t.Run(tt.name+"/"+string(op), func(t *testing.T) {
-				obj := &platformApi.PostgresClusterClass{
-					APIVersion: "platform.splunk.com/v1alpha1", Kind: "PostgresClusterClass", Name: "placement",
-					Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io", CNPG: &platformApi.CNPGConfig{Affinity: &tt.affinity}},
-				}
-				old := obj.DeepCopy()
-				old.Spec.CNPG = nil
-				response := sendAdmissionReview(t, server, newPostgresClusterClassAdmissionReview(t, "placement", op, obj, old))
-				assert.Equal(t, tt.want == "", response.Allowed)
-				if tt.want != "" {
-					require.NotNil(t, response.Result)
-					assert.Equal(t, metav1.StatusReasonInvalid, response.Result.Reason)
-					assert.Contains(t, response.Result.Message, "spec.cnpg.affinity."+tt.want)
-				}
-			})
-		}
+		op := admissionv1.Create
+		t.Run(tt.name+"/"+string(op), func(t *testing.T) {
+			obj := &platformApi.PostgresClusterClass{
+				APIVersion: "platform.splunk.com/v1alpha1", Kind: "PostgresClusterClass", Name: "placement",
+				Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io", CNPG: &platformApi.CNPGConfig{Affinity: &tt.affinity}},
+			}
+			response := sendAdmissionReview(t, server, newPostgresClusterClassAdmissionReview(t, "placement", op, obj, nil))
+			assert.Equal(t, tt.want == "", response.Allowed)
+			if tt.want != "" {
+				require.NotNil(t, response.Result)
+				assert.Equal(t, metav1.StatusReasonInvalid, response.Result.Reason)
+				assert.Contains(t, response.Result.Message, "spec.cnpg.affinity."+tt.want)
+			}
+		})
 	}
 }

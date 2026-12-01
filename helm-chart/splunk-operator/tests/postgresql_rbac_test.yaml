@@ -165,3 +165,37 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: grants class reference discovery when validation is on and reconciliation is off
+    template: templates/rbac/clusterrole.yaml
+    set:
+      splunkOperator.clusterWideAccess: true
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        PostgresController: false
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [platform.splunk.com]
+            resources: [postgresclusters]
+            verbs: [list]
+      - notContains:
+          path: rules
+          content: *classReads
+
+  - it: omits admission-only class reference discovery when ownership is disabled
+    template: templates/rbac/clusterrole.yaml
+    set:
+      splunkOperator.clusterWideAccess: true
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        PostgresController: false
+      splunkOperator.webhook.postgresClusterClassDelete: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [platform.splunk.com]
+            resources: [postgresclusters]
+            verbs: [list]

@@ -216,6 +216,13 @@ A bundle the API server cannot use would block every write the webhooks match.
 {{- include "splunk-operator.featureGateEnabled" (dict "ctx" . "gate" "ValidationWebhook" "stage" "Alpha" "default" false) -}}
 {{- end }}
 
+{{/* Explicitly opted-out releases omit both class DELETE and its extra RBAC. */}}
+{{- define "splunk-operator.postgresClusterClassDeleteEnabled" -}}
+{{- if and (include "splunk-operator.validationWebhookEnabled" .) (ne .Values.splunkOperator.webhook.postgresClusterClassDelete false) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/*
 splunkOperator.watchNamespaces with whitespace and empty entries removed, e.g.
 "ns1, ns2," becomes "ns1,ns2". The operator does not trim WATCH_NAMESPACE, so

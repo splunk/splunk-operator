@@ -2670,11 +2670,15 @@ spec:
                     type: object
                 type: object
             type: object
+        required:
+        - spec
         type: object
         x-kubernetes-validations:
         - message: name must be 50 characters or fewer to accommodate derived resource
             names
           rule: size(self.metadata.name) <= 50
+    selectableFields:
+    - jsonPath: .spec.class
     served: true
     storage: true
     subresources:

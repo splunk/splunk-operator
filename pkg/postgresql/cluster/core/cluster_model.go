@@ -512,6 +512,9 @@ func GetMergedConfig(class *platformv1alpha1.PostgresClusterClass, cluster *plat
 // It is called from both the webhook (admission) and the reconciler (runtime fallback).
 func ValidateCrossResource(class *platformv1alpha1.PostgresClusterClass, cluster *platformv1alpha1.PostgresCluster) []ConfigValidationError {
 	var errs []ConfigValidationError
+	if class.DeletionTimestamp != nil {
+		errs = append(errs, ConfigValidationError{Field: "spec.class", Value: class.Name, Message: "referenced PostgresClusterClass is terminating"})
+	}
 
 	if classConfig := class.Spec.Config; classConfig != nil {
 		if cluster.Spec.PostgresVersion != nil && classConfig.PostgresVersion != nil {

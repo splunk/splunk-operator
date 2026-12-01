@@ -30,11 +30,13 @@ import (
 	"time"
 
 	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	"github.com/splunk/splunk-operator/pkg/config"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
@@ -68,6 +70,25 @@ import (
 * PC-08 triggers on generation/finalizer/deletion changes
 * PC-09 ignores no-op updates
  */
+
+type provisioningSpyClient struct {
+	client.Client
+	cachedClass *platformv1alpha1.PostgresClusterClass
+	attempts    []string
+}
+
+func (c *provisioningSpyClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if class, ok := obj.(*platformv1alpha1.PostgresClusterClass); ok && key == client.ObjectKeyFromObject(c.cachedClass) {
+		c.cachedClass.DeepCopyInto(class)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *provisioningSpyClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	c.attempts = append(c.attempts, fmt.Sprintf("%T %s/%s", obj, obj.GetNamespace(), obj.GetName()))
+	return fmt.Errorf("unexpected child provisioning: %s", c.attempts[len(c.attempts)-1])
+}
 
 func CollectEvents(events *[]string, recorder *record.FakeRecorder) {
 	for {
@@ -1981,6 +2002,72 @@ var _ = Describe("PostgresCluster Controller", Label("postgres"), func() {
 			condition := meta.FindStatusCondition(current.Status.Conditions, "ClusterReady")
 			Expect(condition).NotTo(BeNil())
 			Expect(condition.Reason).To(Equal("InvalidConfiguration"))
+		})
+
+		It("rejects a terminating class before provisioning when the cache still sees it as live", func() {
+			previous := config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook)
+			Expect(config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.ValidationWebhook): false})).To(Succeed())
+			DeferCleanup(func() {
+				Expect(config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.ValidationWebhook): previous})).To(Succeed())
+			})
+			pgClusterClass.Finalizers = []string{"example.com/hold-class"}
+			Expect(k8sClient.Update(ctx, pgClusterClass)).To(Succeed())
+			cachedClass := pgClusterClass.DeepCopy()
+			Expect(cachedClass.DeletionTimestamp).To(BeNil())
+			Expect(k8sClient.Delete(ctx, pgClusterClass)).To(Succeed())
+			DeferCleanup(func() {
+				current := &platformv1alpha1.PostgresClusterClass{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: className}, current)).To(Succeed())
+				current.Finalizers = nil
+				Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			})
+			liveClass := &platformv1alpha1.PostgresClusterClass{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cachedClass), liveClass)).To(Succeed())
+			Expect(liveClass.DeletionTimestamp).NotTo(BeNil())
+			Expect(k8sClient.Create(ctx, pgCluster)).To(Succeed())
+			writes := &provisioningSpyClient{Client: k8sClient, cachedClass: cachedClass}
+			reconciler.Client = writes
+			reconcileNTimes(1) // initialize Pending and the cluster finalizer
+			for range 2 {
+				_, err := reconciler.Reconcile(ctx, req)
+				Expect(err).To(MatchError(ContainSubstring("referenced PostgresClusterClass is terminating")))
+				current := &platformv1alpha1.PostgresCluster{}
+				Expect(k8sClient.Get(ctx, pgClusterKey, current)).To(Succeed())
+				condition := meta.FindStatusCondition(current.Status.Conditions, "ClusterReady")
+				Expect(condition).NotTo(BeNil())
+				Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+				Expect(condition.Reason).To(Equal("InvalidConfiguration"))
+				Expect(writes.attempts).To(BeEmpty())
+				for _, list := range []client.ObjectList{
+					&v1.SecretList{}, &v1.ConfigMapList{}, &cnpgv1.ClusterList{},
+					&cnpgv1.PoolerList{}, &cnpgv1.ScheduledBackupList{},
+				} {
+					Expect(k8sClient.List(ctx, list, client.InNamespace(namespace))).To(Succeed())
+					Expect(meta.EachListItem(list, func(obj runtime.Object) error {
+						accessor, err := meta.Accessor(obj)
+						Expect(err).NotTo(HaveOccurred())
+						for _, owner := range accessor.GetOwnerReferences() {
+							Expect(owner.UID).NotTo(Equal(current.UID), "invalid configuration must not provision %T %s", obj, accessor.GetName())
+						}
+						return nil
+					})).To(Succeed())
+				}
+			}
+		})
+
+		It("finalizes a cluster whose class reference cannot name a resource", func() {
+			// The schema accepts this reference when the admission webhook is absent.
+			pgCluster.Spec.Class = "missing/class"
+			Expect(k8sClient.Create(ctx, pgCluster)).To(Succeed())
+			reconcileNTimes(1)
+			current := &platformv1alpha1.PostgresCluster{}
+			Expect(k8sClient.Get(ctx, pgClusterKey, current)).To(Succeed())
+			Expect(current.Finalizers).To(ContainElement(core.PostgresClusterFinalizerName))
+			Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, pgClusterKey, current))).To(BeTrue())
 		})
 
 		// PC-06

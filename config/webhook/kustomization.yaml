@@ -3,6 +3,7 @@
 # certificate, and one set of SANs regardless of which webhooks are enabled.
 resources:
 - manifests.yaml
+- class_reference_reader.yaml
 
 configurations:
 - kustomizeconfig.yaml

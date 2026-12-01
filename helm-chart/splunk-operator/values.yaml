@@ -131,6 +131,10 @@ splunkOperator:
     # Secret holding the serving certificate (tls.crt, tls.key), mounted by the
     # operator. Change only if it collides with an existing secret.
     certSecretName: webhook-server-cert
+    # With ValidationWebhook enabled, this release protects PostgresClusterClass
+    # deletion cluster-wide. In a multi-release cluster, set false on all but
+    # the designated owner. Keep at least one enabled owner for protection.
+    postgresClusterClassDelete: true
 
   # Define splunk operator manager service ports
   # reference: https://kubernetes.io/docs/reference/kubernetes-api/service-resources/service-v1/
