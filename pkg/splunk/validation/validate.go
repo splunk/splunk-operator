@@ -17,6 +17,7 @@ limitations under the License.
 package validation
 
 import (
+	"context"
 	"fmt"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -54,6 +55,12 @@ func Validate(ar *admissionv1.AdmissionReview, validators map[schema.GroupVersio
 // The client enables resource existence checks (e.g., verifying secrets exist)
 // Returns warnings (even on success) and an error if validation fails
 func ValidateWithClient(ar *admissionv1.AdmissionReview, validators map[schema.GroupVersionResource]Validator, k8sClient client.Client) ([]string, error) {
+	return validateWithClient(context.Background(), ar, validators, k8sClient)
+}
+
+// validateWithClient preserves cancellation of the HTTP admission request for all
+// Kubernetes lookups performed by typed validators.
+func validateWithClient(ctx context.Context, ar *admissionv1.AdmissionReview, validators map[schema.GroupVersionResource]Validator, k8sClient client.Client) ([]string, error) {
 	if ar == nil || ar.Request == nil {
 		return nil, fmt.Errorf("admission review or request is nil")
 	}
@@ -81,7 +88,7 @@ func ValidateWithClient(ar *admissionv1.AdmissionReview, validators map[schema.G
 	// Create validation context if client is available
 	var vc *ValidationContext
 	if k8sClient != nil {
-		vc = NewValidationContext(k8sClient, req.Namespace)
+		vc = NewValidationContext(ctx, k8sClient, req.Namespace)
 	}
 
 	var fieldErrs field.ErrorList

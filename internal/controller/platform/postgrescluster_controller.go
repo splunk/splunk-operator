@@ -71,7 +71,7 @@ const (
 // PostgresClusterReconciler reconciles PostgresCluster resources.
 type PostgresClusterReconciler struct {
 	client.Client
-	// APIReader supplies uncached safety evidence for the cutover protocol.
+	// APIReader supplies uncached state for lifecycle decisions.
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder

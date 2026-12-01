@@ -503,7 +503,8 @@ type PostgresClusterClass struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   PostgresClusterClassSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   PostgresClusterClassSpec   `json:"spec"`
 	Status PostgresClusterClassStatus `json:"status,omitempty"`
 }
 

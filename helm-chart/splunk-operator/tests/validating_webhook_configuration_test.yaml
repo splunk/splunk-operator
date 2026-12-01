@@ -535,3 +535,64 @@ tests:
     asserts:
       - hasDocuments:
           count: 1
+
+  - it: should protect referenced PostgreSQL classes on deletion
+    set:
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        CrossVersionFieldProtection: false
+    asserts:
+      - equal:
+          path: webhooks[0].failurePolicy
+          value: Fail
+      - equal:
+          path: webhooks[0].rules[2].operations
+          value: [DELETE]
+      - contains:
+          path: webhooks[0].rules[2].resources
+          content: postgresclusterclasses
+
+  - it: registers class DELETE in the designated namespace release
+    release:
+      namespace: team-a
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        PostgresController: false
+        CrossVersionFieldProtection: false
+      splunkOperator.webhook.postgresClusterClassDelete: true
+    asserts:
+      - equal:
+          path: webhooks[0].clientConfig.service.namespace
+          value: team-a
+      - equal:
+          path: webhooks[0].rules[2].resources
+          value: [postgresdatabases, postgresclusterclasses]
+
+  - it: keeps other validation in the second release without class DELETE
+    release:
+      namespace: team-b
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.featureGates:
+        ValidationWebhook: true
+        PostgresController: true
+        CrossVersionFieldProtection: false
+      splunkOperator.webhook.postgresClusterClassDelete: false
+    asserts:
+      - equal:
+          path: webhooks[0].clientConfig.service.namespace
+          value: team-b
+      - equal:
+          path: webhooks[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: team-b
+      - equal:
+          path: webhooks[0].rules[1].operations
+          value: [CREATE, UPDATE]
+      - contains:
+          path: webhooks[0].rules[1].resources
+          content: postgresclusterclasses
+      - equal:
+          path: webhooks[0].rules[2].resources
+          value: [postgresdatabases]

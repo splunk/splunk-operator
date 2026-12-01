@@ -20,6 +20,8 @@ Keep these choices in the release values. Next, [configure backups before enabli
 
 The remaining sections describe the underlying API. You do not need to edit the class or cluster directly.
 
+A `PostgresClusterClass` spec is immutable, even when no clusters use it. With `ValidationWebhook` enabled and installed, you can delete a class only after all referencing `PostgresCluster` resources have finished deleting. This keeps the class policy available during cluster finalization.
+
 ## Class storage and placement
 
 A class can select a StorageClass and specify where Kubernetes places PostgreSQL Pods. The following example shows the API fields:
