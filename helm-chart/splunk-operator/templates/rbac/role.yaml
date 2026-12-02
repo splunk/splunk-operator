@@ -138,12 +138,7 @@ rules:
   - pods/exec
   verbs:
   - create
-  - delete
   - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - policy
   resources:
@@ -171,12 +166,8 @@ rules:
   resources:
   - serviceaccounts
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ""
