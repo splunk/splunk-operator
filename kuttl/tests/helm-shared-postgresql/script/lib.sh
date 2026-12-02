@@ -49,6 +49,7 @@ finish() {
     trap - EXIT
     if [ -n "$forward_pid" ]; then kill "$forward_pid" 2>/dev/null || true; wait "$forward_pid" 2>/dev/null || true; fi
     rm -rf "$tmpdir"
+    cleanup_helm_proxy_secret || { [ "$result" -ne 0 ] || result=1; }
     if [ "$result" -ne 0 ]; then
         echo "Acceptance failed; retained fixtures in $HELM_POSTGRES_CONTEXT namespace $NAMESPACE for inspection." >&2
     fi
@@ -59,6 +60,7 @@ install_and_enable() {
     local image=$1
     # Establish an active webhook before enabling shared provisioning on upgrade.
     h install "$release" "$chart" --values "$HELM_POSTGRES_VALUES" \
+        ${proxy_values:+--values "$proxy_values"} \
         --set splunkOperator.clusterWideAccess=false \
         --set splunkOperator.featureGates.PostgresController=true \
         --set splunkOperator.featureGates.ValidationWebhook=true \
