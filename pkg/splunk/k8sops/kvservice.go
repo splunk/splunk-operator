@@ -44,6 +44,7 @@ type KVServicePostgresDependencies struct {
 	Volumes                 []corev1.Volume
 	VolumeMounts            []corev1.VolumeMount
 	ConfigHash              string
+	ReadEndpointAvailable   bool
 	AdminUserSecretRevision string
 
 	// TenantKeyringRevision identifies the entire verification-key Secret snapshot.
@@ -123,56 +124,109 @@ func kvServiceSecretRevision(secret *corev1.Secret, key string) string {
 	return fmt.Sprintf("%s/%s:%s:%s:%s", secret.Namespace, secret.Name, secret.UID, secret.ResourceVersion, key)
 }
 
-// ResolveKVServiceTenantDependencies uses the same reviewed connection checks,
-// while request authentication comes from the per-tenant keyring instead.
-func ResolveKVServiceTenantDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
-	infoIndex := slices.IndexFunc(database.Status.Databases, func(info platformApi.DatabaseInfo) bool {
-		return info.Name == databaseName
-	})
-	if infoIndex < 0 {
+// ResolveKVServiceSystemDependencies resolves the shared cluster routes and the
+// credentials used to connect to the service database.
+func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
+	connection, err := resolveKVServiceDatabaseConnection(ctx, c, cr, database, databaseName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve system database connection for %q: %w", databaseName, err)
+	}
+	if connection == nil {
 		return nil, nil, nil
 	}
-	info := &database.Status.Databases[infoIndex]
-	if !info.Ready || info.ConfigMapRef == nil || info.AdminUserSecretRef == nil {
-		return nil, nil, nil
+	configMap, adminSecret, info := connection.configMap, connection.adminSecret, connection.info
+	// Select each route independently from the published connection contract.
+	// Missing pooler hosts use the corresponding direct endpoint as published.
+	primaryKey, replicaKey := pgconninfo.KeyPoolerRWEndpoint, pgconninfo.KeyPoolerROEndpoint
+	if configMap.Data[primaryKey] == "" {
+		primaryKey = pgconninfo.KeyClusterRWEndpoint
 	}
-	configMap := &corev1.ConfigMap{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: info.ConfigMapRef.Name}, configMap); err != nil {
-		return nil, nil, fmt.Errorf("get PostgreSQL connection ConfigMap %q: %w", info.ConfigMapRef.Name, err)
+	if configMap.Data[replicaKey] == "" {
+		replicaKey = pgconninfo.KeyClusterROEndpoint
 	}
-	for _, key := range []string{pgconninfo.KeyClusterRWEndpoint, pgconninfo.KeyDefaultClusterPort, pgdatabase.ConfigMapKeyAdminUser} {
+	// The system database only needs RW connectivity. CNPG omits RO endpoints
+	// below two ready instances; that must not prevent KVService from starting.
+	for _, key := range []string{primaryKey, pgconninfo.KeyDefaultClusterPort} {
 		if configMap.Data[key] == "" {
 			return nil, nil, fmt.Errorf("config map %q must contain non-empty key %q for KVService PostgreSQL configuration", configMap.Name, key)
 		}
-	}
-	adminSecret := &corev1.Secret{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: info.AdminUserSecretRef.Name}, adminSecret); err != nil {
-		return nil, nil, fmt.Errorf("get PostgreSQL admin Secret %q: %w", info.AdminUserSecretRef.Name, err)
-	}
-	adminPassword := adminSecret.Data[info.AdminUserSecretRef.Key]
-	if len(adminPassword) == 0 {
-		return nil, nil, fmt.Errorf("secret %q must contain non-empty key %q for KVService PostgreSQL configuration", adminSecret.Name, info.AdminUserSecretRef.Key)
 	}
 	configMapRef := corev1.LocalObjectReference{Name: info.ConfigMapRef.Name}
 	adminUserSecretRef := info.AdminUserSecretRef
 	env := []corev1.EnvVar{
 		{Name: "KVSERVICE_SINGLE_TENANT_K8S_MODE", Value: "true"},
-		{Name: "KVSERVICE_DB_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyClusterRWEndpoint}}},
+		{Name: "KVSERVICE_DB_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: primaryKey}}},
 		{Name: "KVSERVICE_DB_PORT", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyDefaultClusterPort}}},
-		{Name: "KVSERVICE_SINGLE_TENANT_PRIMARY_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyClusterRWEndpoint}}},
+		{Name: "KVSERVICE_SINGLE_TENANT_PRIMARY_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: primaryKey}}},
 		{Name: "KVSERVICE_SINGLE_TENANT_PRIMARY_PORT", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyDefaultClusterPort}}},
-		{Name: "KVSERVICE_SINGLE_TENANT_REPLICA_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyClusterRWEndpoint}}},
-		{Name: "KVSERVICE_SINGLE_TENANT_REPLICA_PORT", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyDefaultClusterPort}}},
 		{Name: "KVSERVICE_DB_ROOT_USER", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgdatabase.ConfigMapKeyAdminUser}}},
 		{Name: "KVSERVICE_DB_SERVICE_USER", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgdatabase.ConfigMapKeyAdminUser}}},
 		{Name: "KVSERVICE_DB_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: adminUserSecretRef}},
 		{Name: "KVSERVICE_DB_SERVICE_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: adminUserSecretRef}},
 	}
+	readEndpointAvailable := configMap.Data[replicaKey] != ""
+	if readEndpointAvailable {
+		env = append(env,
+			corev1.EnvVar{Name: "KVSERVICE_SINGLE_TENANT_REPLICA_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: replicaKey}}},
+			corev1.EnvVar{Name: "KVSERVICE_SINGLE_TENANT_REPLICA_PORT", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyDefaultClusterPort}}},
+		)
+	}
 	return &KVServicePostgresDependencies{
 		Environment:             env,
-		ConfigHash:              hashKVServiceData(configMap.Data, pgconninfo.KeyClusterRWEndpoint, pgconninfo.KeyDefaultClusterPort, pgdatabase.ConfigMapKeyAdminUser),
+		ConfigHash:              hashKVServiceData(configMap.Data, primaryKey, replicaKey, pgconninfo.KeyDefaultClusterPort, pgdatabase.ConfigMapKeyAdminUser),
+		ReadEndpointAvailable:   readEndpointAvailable,
 		AdminUserSecretRevision: kvServiceSecretRevision(adminSecret, info.AdminUserSecretRef.Key),
 	}, info, nil
+}
+
+// ResolveKVServiceTenantDependencies resolves database-scoped credentials. Tenant
+// endpoints are not consumed: the workload uses the service database's shared routes.
+func ResolveKVServiceTenantDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
+	connection, err := resolveKVServiceDatabaseConnection(ctx, c, cr, database, databaseName)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve tenant database connection for %q: %w", databaseName, err)
+	}
+	if connection == nil {
+		return nil, nil, nil
+	}
+	return &KVServicePostgresDependencies{
+		ConfigHash:              hashKVServiceData(connection.configMap.Data, pgdatabase.ConfigMapKeyAdminUser),
+		AdminUserSecretRevision: kvServiceSecretRevision(connection.adminSecret, connection.info.AdminUserSecretRef.Key),
+	}, connection.info, nil
+}
+
+type kvServiceDatabaseConnection struct {
+	configMap   *corev1.ConfigMap
+	adminSecret *corev1.Secret
+	info        *platformApi.DatabaseInfo
+}
+
+func resolveKVServiceDatabaseConnection(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*kvServiceDatabaseConnection, error) {
+	infoIndex := slices.IndexFunc(database.Status.Databases, func(info platformApi.DatabaseInfo) bool {
+		return info.Name == databaseName
+	})
+	if infoIndex < 0 {
+		return nil, nil
+	}
+	info := &database.Status.Databases[infoIndex]
+	if !info.Ready || info.ConfigMapRef == nil || info.AdminUserSecretRef == nil {
+		return nil, nil
+	}
+	configMap := &corev1.ConfigMap{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: info.ConfigMapRef.Name}, configMap); err != nil {
+		return nil, fmt.Errorf("get PostgreSQL connection ConfigMap %q: %w", info.ConfigMapRef.Name, err)
+	}
+	if configMap.Data[pgdatabase.ConfigMapKeyAdminUser] == "" {
+		return nil, fmt.Errorf("config map %q must contain non-empty key %q for KVService PostgreSQL configuration", configMap.Name, pgdatabase.ConfigMapKeyAdminUser)
+	}
+	adminSecret := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: info.AdminUserSecretRef.Name}, adminSecret); err != nil {
+		return nil, fmt.Errorf("get PostgreSQL admin Secret %q: %w", info.AdminUserSecretRef.Name, err)
+	}
+	if len(adminSecret.Data[info.AdminUserSecretRef.Key]) == 0 {
+		return nil, fmt.Errorf("secret %q must contain non-empty key %q for KVService PostgreSQL configuration", adminSecret.Name, info.AdminUserSecretRef.Key)
+	}
+	return &kvServiceDatabaseConnection{configMap: configMap, adminSecret: adminSecret, info: info}, nil
 }
 
 // UpdateKVServiceStatus retries conflicts without overwriting concurrent spec updates.

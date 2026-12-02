@@ -299,7 +299,7 @@ func (f *kvserviceWatchFixture) makeServiceReady(ctx context.Context) {
 	if database.Status.Phase != nil && *database.Status.Phase == "Ready" {
 		return
 	}
-	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "watch-service-connection", Namespace: f.cr.Namespace}, Data: map[string]string{"CLUSTER_RW_ENDPOINT": "watch-postgres-rw." + f.cr.Namespace, "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": "kvservicesystem_admin"}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "watch-service-connection", Namespace: f.cr.Namespace}, Data: map[string]string{"CLUSTER_POOLER_RW_ENDPOINT": "watch-pooler-rw." + f.cr.Namespace, "CLUSTER_POOLER_RO_ENDPOINT": "watch-pooler-ro." + f.cr.Namespace, "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": "kvservicesystem_admin"}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "watch-service-owner", Namespace: f.cr.Namespace}, Data: map[string][]byte{"password": []byte("service-database-password")}})).To(Succeed())
 	ready, generation := "Ready", database.Generation
 	database.Status = platformApi.PostgresDatabaseStatus{Phase: &ready, ObservedGeneration: &generation, Databases: []platformApi.DatabaseInfo{{Name: splcommon.KVServiceSystemDatabase, Ready: true, ConfigMapRef: &corev1.LocalObjectReference{Name: "watch-service-connection"}, AdminUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "watch-service-owner"}, Key: "password"}}}}
@@ -312,7 +312,7 @@ func (f *kvserviceWatchFixture) makeReady(ctx context.Context, database *platfor
 	// Supply the PostgreSQL controller's connection/status contract. Envtest
 	// runs no database or Deployment controller; neither requires a live pod.
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "watch-connection", Namespace: f.cr.Namespace}, Data: map[string]string{
-		"CLUSTER_RW_ENDPOINT": "watch-postgres-rw." + f.cr.Namespace, "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": f.tenant + "_admin",
+		"CLUSTER_POOLER_RW_ENDPOINT": "watch-pooler-rw." + f.cr.Namespace, "CLUSTER_POOLER_RO_ENDPOINT": "watch-pooler-ro." + f.cr.Namespace, "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": f.tenant + "_admin",
 	}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "watch-owner", Namespace: f.cr.Namespace}, Data: map[string][]byte{"password": []byte("watch-database-password")}})).To(Succeed())
 	ready, generation := "Ready", database.Generation

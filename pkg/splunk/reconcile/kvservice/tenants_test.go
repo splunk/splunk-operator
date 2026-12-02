@@ -24,6 +24,7 @@ import (
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
+	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
@@ -93,7 +94,7 @@ func readyTenantDatabases(t *testing.T, ctx context.Context, c client.Client) {
 			ConfigMapRef: &corev1.LocalObjectReference{Name: tenant + "-config"}, AdminUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: tenant + "-owner"}, Key: "password"}}}}
 		require.NoError(t, c.Status().Update(ctx, db))
 		require.NoError(t, c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: tenant + "-config", Namespace: "shared"}, Data: map[string]string{
-			"CLUSTER_RW_ENDPOINT": "pg-rw.shared", "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": tenant + "_admin",
+			"CLUSTER_POOLER_RW_ENDPOINT": "pg-pooler-rw.shared", "CLUSTER_POOLER_RO_ENDPOINT": "pg-pooler-ro.shared", "CLUSTER_RW_ENDPOINT": "pg-rw.shared", "DEFAULT_CLUSTER_PORT": "5432", "ADMIN_USER_NAME": tenant + "_admin",
 		}}))
 		require.NoError(t, c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tenant + "-owner", Namespace: "shared"}, Data: map[string][]byte{"password": []byte(tenant + "-db-password")}}))
 	}
@@ -200,6 +201,107 @@ func TestTenantDeploymentUsesScopedCredentialsAndNoFixedRequestKey(t *testing.T)
 	_, found, err = k8sops.GetKVServiceSettings(ctx, c, standalone, splcommon.SplunkStandalone)
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+func TestServiceDatabaseWithoutReadEndpointStartsWhileTenantsWait(t *testing.T) {
+	for _, hasTenants := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tenants=%t", hasTenants), func(t *testing.T) {
+			// Existing fixture value; this test only uses a fake Kubernetes client.
+			t.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+			ctx, cr, c := tenantFixture(t)
+			cr.Spec.Replicas = ptr.To(int32(1))
+			require.NoError(t, c.Update(ctx, cr))
+			_, err := ensureTenantPostgresReady(ctx, c, cr)
+			require.NoError(t, err)
+			readyTenantDatabases(t, ctx, c)
+			if !hasTenants {
+				for _, name := range []string{"ns-a", "ns-b"} {
+					namespace := &corev1.Namespace{}
+					require.NoError(t, c.Get(ctx, client.ObjectKey{Name: name}, namespace))
+					delete(namespace.Labels, splcommon.LabelKVService)
+					require.NoError(t, c.Update(ctx, namespace))
+				}
+			}
+			cm := &corev1.ConfigMap{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: splcommon.KVServiceSystemDatabase + "-config"}, cm))
+			delete(cm.Data, pgconninfo.KeyPoolerROEndpoint)
+			delete(cm.Data, pgconninfo.KeyClusterROEndpoint)
+			require.NoError(t, c.Update(ctx, cm))
+			_, err = Apply(ctx, c, client.ObjectKeyFromObject(cr), events.NewFakeRecorder(100))
+			require.NoError(t, err)
+			deployment := &appsv1.Deployment{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "splunk-kvs2-kvservice"}, deployment))
+			for _, env := range deployment.Spec.Template.Spec.Containers[0].Env {
+				require.NotEqual(t, "KVSERVICE_SINGLE_TENANT_REPLICA_HOST", env.Name)
+				require.NotEqual(t, "KVSERVICE_SINGLE_TENANT_REPLICA_PORT", env.Name)
+			}
+			membership := &corev1.ConfigMap{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "splunk-kvs2-kvservice-tenants"}, membership))
+			require.Empty(t, membership.Data)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(cr), cr))
+			if hasTenants {
+				require.Len(t, cr.Status.Tenants, 2)
+				for _, tenant := range cr.Status.Tenants {
+					require.False(t, tenant.Ready)
+					require.Equal(t, enterpriseApi.KVServiceTenantCredentialsPending, tenant.Reason)
+				}
+			} else {
+				require.Empty(t, cr.Status.Tenants)
+			}
+			cm.Data[pgconninfo.KeyPoolerROEndpoint] = "pg-pooler-ro.shared"
+			require.NoError(t, c.Update(ctx, cm))
+			_, err = Apply(ctx, c, client.ObjectKeyFromObject(cr), events.NewFakeRecorder(100))
+			require.NoError(t, err)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(membership), membership))
+			if hasTenants {
+				require.Equal(t, map[string]string{"alpha": "ns-a", "bravo": "ns-b"}, membership.Data)
+			}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment))
+			var replica *corev1.ConfigMapKeySelector
+			for _, env := range deployment.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "KVSERVICE_SINGLE_TENANT_REPLICA_HOST" {
+					replica = env.ValueFrom.ConfigMapKeyRef
+				}
+			}
+			require.Equal(t, &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}, Key: pgconninfo.KeyPoolerROEndpoint}, replica)
+		})
+	}
+}
+
+func TestTenantEndpointChangesDoNotChangeSharedDeployment(t *testing.T) {
+	ctx, cr, c := tenantFixture(t)
+	_, err := ensureTenantPostgresReady(ctx, c, cr)
+	require.NoError(t, err)
+	readyTenantDatabases(t, ctx, c)
+	initial, err := ensureTenantPostgresReady(ctx, c, cr)
+	require.NoError(t, err)
+	require.True(t, initial.ready)
+	original, err := k8sops.GetKVServiceDeploymentWithPostgresDependencies(ctx, c, cr, initial.dependencies, nil)
+	require.NoError(t, err)
+	cm := &corev1.ConfigMap{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "alpha-config"}, cm))
+	// Tenant hosts and ports are not injected; only the service ConfigMap supplies routes.
+	delete(cm.Data, pgconninfo.KeyPoolerRWEndpoint)
+	delete(cm.Data, pgconninfo.KeyPoolerROEndpoint)
+	delete(cm.Data, pgconninfo.KeyClusterRWEndpoint)
+	delete(cm.Data, pgconninfo.KeyDefaultClusterPort)
+	require.NoError(t, c.Update(ctx, cm))
+	updated, err := ensureTenantPostgresReady(ctx, c, cr)
+	require.NoError(t, err)
+	require.True(t, updated.ready)
+	for _, tenant := range cr.Status.Tenants {
+		require.True(t, tenant.Ready)
+	}
+	deployment, err := k8sops.GetKVServiceDeploymentWithPostgresDependencies(ctx, c, cr, updated.dependencies, nil)
+	require.NoError(t, err)
+	require.Equal(t, original.Spec.Template, deployment.Spec.Template)
+	password := &corev1.Secret{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "alpha-owner"}, password))
+	password.Data["password"] = []byte("rotated-tenant-password")
+	require.NoError(t, c.Update(ctx, password))
+	rotated, err := ensureTenantPostgresReady(ctx, c, cr)
+	require.NoError(t, err)
+	require.NotEqual(t, updated.dependencies.AdminUserSecretRevision, rotated.dependencies.AdminUserSecretRevision)
 }
 
 func TestTenantKeyRotationKeepsExactlyCurrentAndPrevious(t *testing.T) {
