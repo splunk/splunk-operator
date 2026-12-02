@@ -195,9 +195,10 @@ var _ = Describe("KVService Controller", func() {
 				createFixture(&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: databaseName + "-connection", Namespace: backendNamespace.Name},
 					Data: map[string]string{
-						"CLUSTER_RW_ENDPOINT":  "test-postgres-rw." + backendNamespace.Name,
-						"DEFAULT_CLUSTER_PORT": "5432",
-						"ADMIN_USER_NAME":      logicalName + "_admin",
+						"CLUSTER_POOLER_RW_ENDPOINT": "test-pooler-rw." + backendNamespace.Name,
+						"CLUSTER_POOLER_RO_ENDPOINT": "test-pooler-ro." + backendNamespace.Name,
+						"DEFAULT_CLUSTER_PORT":       "5432",
+						"ADMIN_USER_NAME":            logicalName + "_admin",
 					},
 				})
 				createFixture(&corev1.Secret{

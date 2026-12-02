@@ -29,6 +29,7 @@ import (
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
+	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
@@ -164,7 +165,7 @@ func ensureTenantPostgresReady(ctx context.Context, c splcommon.ControllerClient
 	var service *k8sops.KVServicePostgresDependencies
 	if serviceErr == nil && serviceReady {
 		var info *platformApi.DatabaseInfo
-		service, info, serviceErr = k8sops.ResolveKVServiceTenantDependencies(ctx, c, cr, serviceDB, splcommon.KVServiceSystemDatabase)
+		service, info, serviceErr = k8sops.ResolveKVServiceSystemDependencies(ctx, c, cr, serviceDB, splcommon.KVServiceSystemDatabase)
 		serviceReady = service != nil && info != nil && serviceErr == nil
 	}
 	ready := make(map[string]string)
@@ -173,6 +174,12 @@ func ensureTenantPostgresReady(ctx context.Context, c splcommon.ControllerClient
 		db, dbReady, dbErr := ensureDatabase(ctx, c, cr,
 			resources.NewKVServiceTenantDatabase(cr, tenant), tenant, services)
 		evaluation := evaluateTenant(tenant, mapping[tenant], databaseResult{ready: dbReady, err: dbErr}, keyFailures[tenant], func() resolvedTenantDependencies {
+			if service == nil {
+				return resolvedTenantDependencies{}
+			}
+			if !service.ReadEndpointAvailable {
+				return resolvedTenantDependencies{err: fmt.Errorf("service database connection ConfigMap must publish non-empty %q or %q for tenant reads", pgconninfo.KeyPoolerROEndpoint, pgconninfo.KeyClusterROEndpoint)}
+			}
 			dependencies, info, err := k8sops.ResolveKVServiceTenantDependencies(ctx, c, cr, db, tenant)
 			return resolvedTenantDependencies{dependencies: dependencies, info: info, err: err}
 		})
