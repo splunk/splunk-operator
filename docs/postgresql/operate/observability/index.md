@@ -11,8 +11,8 @@ Start with the failing task. A cluster can be ready while a backup, database pri
 
 ## Find the failing component
 
-1. Read the `PostgresCluster` status and events. If a database is affected, also read its `PostgresDatabase` conditions.
-2. If PostgreSQL instances are not ready, check the underlying CloudNativePG (CNPG) cluster and Pods. Use the [controller and lifecycle diagrams](../../architecture-overview.md) to see which controller owns the failing step.
+1. Read the `PostgresCluster` conditions and events. If the Splunk Operator reports a configuration error, use the error to find the setting that needs attention. If a database fails, also read its `PostgresDatabase` conditions.
+2. If the database instances are not ready, read the CloudNativePG (CNPG) cluster status and events. If a Pod is not ready, check for scheduling, startup, or storage errors.
 3. If the cluster is healthy but a backup or restore fails, go to [Protect and recover data](../protection/index.md). If a role or grant fails, go to [Manage database access](../access/index.md).
 4. After the fix, repeat the original check. Make sure that the conditions and the application or backup operation recover.
 
