@@ -215,7 +215,8 @@ func TestKVServiceConfigurationAndConfigMapRollouts(t *testing.T) {
 
 func TestResolveKVServicePostgresDependenciesRejectsMissingRequiredValues(t *testing.T) {
 	configMapKeys := map[string]string{
-		pgconninfo.KeyClusterRWEndpoint:  "postgres-rw.test.svc",
+		pgconninfo.KeyPoolerRWEndpoint:   "postgres-pooler-rw.test.svc",
+		pgconninfo.KeyPoolerROEndpoint:   "postgres-pooler-ro.test.svc",
 		pgconninfo.KeyDefaultClusterPort: "5432",
 		pgdatabase.ConfigMapKeyAdminUser: "kvstore-admin",
 	}
@@ -225,7 +226,6 @@ func TestResolveKVServicePostgresDependenciesRejectsMissingRequiredValues(t *tes
 		secretName string
 		secretKey  string
 	}{
-		{name: "missing endpoint", configKey: pgconninfo.KeyClusterRWEndpoint},
 		{name: "missing port", configKey: pgconninfo.KeyDefaultClusterPort},
 		{name: "missing username", configKey: pgdatabase.ConfigMapKeyAdminUser},
 		{name: "missing password", secretName: "admin", secretKey: "password"},
@@ -265,8 +265,12 @@ func TestResolveKVServicePostgresDependenciesRejectsMissingRequiredValues(t *tes
 			})
 			cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test"}}
 
-			_, ready, err := ResolveKVServiceTenantDependencies(t.Context(), mockClient, cr, database, "kvstore")
-			require.Error(t, err)
+			_, ready, err := ResolveKVServiceSystemDependencies(t.Context(), mockClient, cr, database, "kvstore")
+			missingKey := tt.configKey
+			if missingKey == "" {
+				missingKey = tt.secretKey
+			}
+			require.ErrorContains(t, err, missingKey)
 			assert.Nil(t, ready)
 		})
 	}
