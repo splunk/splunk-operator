@@ -281,6 +281,7 @@ func TestSubscriptionStateRequiresRunningCaughtUpApplyWorkerAndEveryTableCopied(
 	verifier := &postgresCandidateVerifier{client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, serverCA).Build(), logicalName: "orders"}
 	for _, test := range []struct {
 		name         string
+		applyErrors  int64
 		applyWorker  bool
 		caughtUp     bool
 		tablesCopied bool
@@ -289,24 +290,27 @@ func TestSubscriptionStateRequiresRunningCaughtUpApplyWorkerAndEveryTableCopied(
 		{name: "table still copying", applyWorker: true, caughtUp: true},
 		{name: "apply is behind", applyWorker: true, tablesCopied: true},
 		{name: "fully ready", applyWorker: true, caughtUp: true, tablesCopied: true},
+		{name: "recorded transport failure", applyErrors: 1, tablesCopied: true},
+		{name: "reconnected with error history", applyErrors: 1, applyWorker: true, caughtUp: true, tablesCopied: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			verifier.connect = func(context.Context, string, string, string, string, []byte) (pginfra.Conn, error) {
-				return subscriptionStateConn{applyWorker: test.applyWorker, caughtUp: test.caughtUp, tablesCopied: test.tablesCopied, t: t}, nil
+				return subscriptionStateConn{applyErrors: test.applyErrors, applyWorker: test.applyWorker, caughtUp: test.caughtUp, tablesCopied: test.tablesCopied, t: t}, nil
 			}
 			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50")
+			if test.applyErrors > 0 {
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, err, "transport", "an aggregate worker error must not be represented as proof of a conflict")
+				report := mvutypes.ReportFromError(err)
+				assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, report.Reason)
+				assert.False(t, report.Retry)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, test.applyWorker && test.caughtUp, applyWorker)
 			assert.Equal(t, test.tablesCopied, tablesCopied)
 		})
 	}
-	t.Run("apply conflict", func(t *testing.T) {
-		verifier.connect = func(context.Context, string, string, string, string, []byte) (pginfra.Conn, error) {
-			return subscriptionStateConn{applyErrors: 1, applyWorker: true, caughtUp: true, tablesCopied: true, t: t}, nil
-		}
-		_, _, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50")
-		require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid, "a conflict breaks the provable logical history")
-	})
 }
 
 type subscriptionStateConn struct {

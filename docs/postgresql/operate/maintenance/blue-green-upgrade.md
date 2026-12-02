@@ -91,6 +91,81 @@ candidate readiness conditions to pass. The green identity and candidate
 endpoints are recorded under that entry's `blueGreen` status. They are not the
 application endpoint publication.
 
+### Replication timers and transport recovery
+
+Set timers through `PostgresCluster.spec.postgresqlConfig` and verify effective
+values **before starting the attempt**. Green inherits source configuration;
+the workflow installs no special timeout profile. Changing configuration after
+the source baseline is frozen requires a fresh attempt.
+
+`wal_sender_timeout` on blue and `wal_receiver_timeout` on green detect an
+inactive connection, not elapsed catch-up time. Working feedback can keep a
+stream healthy beyond those durations; a lock-blocked apply worker may stop
+sending feedback and expire blue's timer. Inspect physical-replication timers
+on all source HA instances too. `switchoverTimeout` sets the deadline for
+switching the canonical endpoint to green; it is not a maximum application
+outage. Restoring blue after timeout or opening green after commit can take
+longer.
+
+The [CNPG v1.30.2 defaults](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/pkg/postgres/configuration.go)
+used by this repository set both timers to **5 seconds**, unlike PostgreSQL's
+upstream 60-second defaults. Installed CNPG/class settings can differ; inspect
+each environment through its authorized SQL connection:
+
+```sql
+SELECT name, setting, unit, source, pending_restart
+FROM pg_settings
+WHERE name IN ('wal_sender_timeout', 'wal_receiver_timeout',
+               'wal_receiver_status_interval', 'wal_retrieve_retry_interval',
+               'max_slot_wal_keep_size', 'idle_replication_slot_timeout')
+ORDER BY name;
+```
+
+Choose finite sender/receiver budgets above measured gaps in replication
+progress or feedback, with margin for transaction/lock stalls, storage, CPU,
+and network delays, balanced against required failure-detection time. Validate
+keepalive/feedback behavior (`wal_receiver_status_interval`) and effective
+settings before cutover. `wal_retrieve_retry_interval` controls worker restart
+frequency; it does not repair error history. Budget slot WAL retention and disk
+space for the outage: an invalidated slot cannot resume safely. Qualify revised
+values before creating a candidate; neither disabling timers nor adopting the
+historical 120-second test control is a production recommendation.
+
+The supported recovery policy is conservative. The aggregate
+`pg_stat_subscription_stats.apply_error_count` cannot distinguish transport
+failure from conflict, so a transport-looking log does not authorize reuse:
+
+| Observation before commit | Reuse / rebuild action |
+| --- | --- |
+| Lag, incomplete copy, or a stopped/reconnecting worker without recorded apply error or other invalidation | Wait; reuse only after the worker, copy, expected slot, required replicas, and frozen baseline pass again. A temporary observation-connection/query error alone does not invalidate the candidate. |
+| Recorded worker error after sender-timeout expiry or publisher reconnect | `CandidateRebuildRequired`, even after SQL catch-up. Cancel, complete retained-environment cleanup, and create a fresh attempt. |
+| Actual apply conflict, invalidated slot, or changed replication identity/baseline | Rebuild; do not retry the same candidate. |
+
+Do not reset statistics, skip transactions, advance replication origins, or
+edit green data to authorize reuse. Blue remains authoritative before commit,
+including restoration of access after an interrupted handoff. After canonical
+commit recover forward on green. Target backup/WAL verification still precedes
+replication or credential retirement.
+
+Local native PostgreSQL 17.12 → 18.7 tests used explicit 5-second sender/receiver
+timers and default 10-second feedback / 5-second worker restart intervals.
+A short table-lock stall waited then reused the candidate; a lock held until
+the sender timer expired and a terminated publisher connection both required
+rebuilding after reconnect and SQL catch-up. A privileged duplicate-key
+injection required rebuilding and retained the distinguishable conflicting
+payload. Every case verified all acknowledged blue payloads and rejection of
+ordinary green writes through the real guard.
+
+These tests use the real replication verifier with simulated Kubernetes
+observations. They do not qualify deployed CNPG routing, HA, production storage,
+scale, or other timers. The historical approximately 20-second stall with
+120-second timers does not qualify defaults.
+
+See PostgreSQL's [replication settings](https://www.postgresql.org/docs/18/runtime-config-replication.html),
+[subscription statistics](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-SUBSCRIPTION-STATS-VIEW),
+and [logical conflicts](https://www.postgresql.org/docs/18/logical-replication-conflicts.html)
+for server semantics.
+
 ### Authorize the handoff
 
 Set `postgresMajorUpgradeConfig.blueGreen.switchover: true` in the tracked
@@ -99,7 +174,7 @@ can be preauthorized, and changing a consumed gate to `false` does not undo it.
 
 `switchoverTimeout` accepts `30s` through `3600s` and defaults to `60s`. The
 operator first prepares an attempt-scoped control identity. It latches the
-interruption deadline immediately before declaring the access fence. Changing
+endpoint-commit deadline immediately before declaring the access fence. Changing
 the configured timeout does not extend an active window.
 
 During `SwitchingOver`, the operator:
@@ -307,9 +382,10 @@ credentials have been retired. A surviving stamped canonical record can repair
 a lost commit receipt; finalization cannot create a new endpoint commit.
 
 The protocol targets zero data loss for the supported, frozen managed database
-inventory. The timeout bounds the operator's interruption work; client
-reconnection, DNS caching, and external pooling behavior can extend the
-application-visible interruption.
+inventory. `switchoverTimeout` sets the deadline for switching the canonical
+endpoint to green. Restoring blue access after timeout or opening green access
+after commit can take longer, as can client reconnection, DNS caching, and
+external pooling. It is not a maximum application-outage guarantee.
 
 ### Retry after a failure
 
@@ -355,9 +431,9 @@ attempt's frozen baseline, is valid:
 
 - a changed schema, access policy, credential, CA, or configuration, or a
   changed database, role, object, or sequence inventory;
-- broken replication history: an invalidated slot, a subscription apply error
-  such as a replication conflict, or a changed publication, subscription, or
-  replication credential; and
+- unprovable replication history: an invalidated slot, a recorded apply-worker
+  error (including transport failures), or a changed publication, subscription,
+  or replication credential; see [transport recovery](#replication-timers-and-transport-recovery); and
 - a green that no longer matches the attempt: an imported schema that does
   not match blue, a tampered write guard, or a changed or replaced environment.
 
