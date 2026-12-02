@@ -85,6 +85,29 @@ volumes, service account, image pull Secrets and `extraEnv` remain directly unde
 `spec.postgres.clusterRef` and generated database resources; use `extraEnv` only
 for settings it does not manage.
 
+Database endpoints come from the `kvservicesystem` PostgresDatabase connection
+ConfigMap and are shared by all tenant databases on the configured cluster:
+
+| Route | Preferred key | Fallback when preferred value is missing or empty |
+|---|---|---|
+| Service database and tenant writes | `CLUSTER_POOLER_RW_ENDPOINT` | `CLUSTER_RW_ENDPOINT` |
+| Tenant reads | `CLUSTER_POOLER_RO_ENDPOINT` | `CLUSTER_RO_ENDPOINT` |
+
+Each route is selected independently; mixed pooled/direct connections are
+supported. The published values are authoritative: KVService does not rewrite
+hostnames or infer which PostgreSQL nodes a Service selects. All routes use
+`DEFAULT_CLUSTER_PORT`. The service database requires only an RW route, so
+KVService can start before tenants or read endpoints are ready. Each tenant also
+requires a published read route before it enters the ready membership; reads do
+not fall back to the RW route. Changes to selected shared endpoints trigger a
+KVService rollout; changes to unused endpoints or tenant-specific endpoint copies
+do not. Tenant credential, membership and keyring changes still trigger rollouts.
+A published but unreachable pooler does not cause connection-time failover. Read
+consistency follows the published read endpoint and the
+cluster's replication settings. Size pools across tenant databases, roles and
+pooler replicas and validate transaction-pooling compatibility before using
+session-dependent extensions or maintenance operations.
+
 | Setting | Default | Override |
 |---|---|---|
 | CPU / memory requests | 1 CPU / 4Gi | `spec.resources.requests` |
