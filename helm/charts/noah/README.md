@@ -65,15 +65,18 @@ The chart also enables Redis backfill and database-down cache fallback with
 `NOAH_CACHE_WARM_SCALE_IN_TIMEOUT=5m` so integrated Splunk peers remain
 searchable and cache-warm scale-in processing is enabled.
 
-PostgreSQL requests the `gp3-automode` StorageClass exposed by
-`tools/noah-local-dev/kraken-request.yaml`. Override storage in a private values
-file if required:
+PostgreSQL and MinIO leave `storageClass` unset by default, so Kubernetes
+selects the target cluster's default StorageClass. The cluster must provide a
+default class that supports volume expansion. For a cluster that requires a
+specific approved class, set it in a private values file:
 
 ```yaml
 postgresql:
   persistence:
-    storageClass: gp3-automode
-    size: 20Gi
+    storageClass: "your-expandable-class"
+minio:
+  persistence:
+    storageClass: "your-expandable-class"
 ```
 
 This chart is intentionally single-replica: each Noah pod runs the migration

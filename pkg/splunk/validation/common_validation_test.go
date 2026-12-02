@@ -1308,14 +1308,12 @@ func TestValidateStorageConfig(t *testing.T) {
 			wantErrField: "spec.storageCapacity",
 		},
 		{
-			name: "missing storageClassName with persistent storage",
+			name: "persistent storage uses default StorageClass when name is omitted",
 			config: &enterpriseApi.StorageClassSpec{
 				StorageCapacity:  "10Gi",
 				EphemeralStorage: false,
-				StorageClassName: "",
 			},
-			wantErrCount: 1,
-			wantErrField: "spec.storageClassName",
+			wantErrCount: 0,
 		},
 		{
 			name: "ephemeral storage - valid without storageClassName and storageCapacity",
@@ -1354,13 +1352,13 @@ func TestValidateStorageConfig(t *testing.T) {
 			wantErrCount: 2,
 		},
 		{
-			name: "multiple errors - invalid capacity and missing className",
+			name: "invalid capacity is rejected when using default StorageClass",
 			config: &enterpriseApi.StorageClassSpec{
 				StorageCapacity:  "10MB",
 				EphemeralStorage: false,
-				StorageClassName: "",
 			},
-			wantErrCount: 2,
+			wantErrCount: 1,
+			wantErrField: "spec.storageCapacity",
 		},
 	}
 

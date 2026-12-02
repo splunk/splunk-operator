@@ -207,12 +207,7 @@ func validateStorageConfig(config *enterpriseApi.StorageClassSpec, fldPath *fiel
 		}
 	}
 
-	// Validate storageClassName is not empty when ephemeralStorage is false and storageCapacity is set
-	if !config.EphemeralStorage && config.StorageCapacity != "" && config.StorageClassName == "" {
-		allErrs = append(allErrs, field.Required(
-			fldPath.Child("storageClassName"),
-			"storageClassName is required when using persistent storage"))
-	}
+	// An empty storageClassName allows Kubernetes to select the cluster's default StorageClass.
 
 	return allErrs
 }
