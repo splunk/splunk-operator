@@ -260,7 +260,7 @@ clusterManager:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -385,7 +385,7 @@ indexerCluster:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -520,7 +520,7 @@ searchHeadCluster:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -637,7 +637,7 @@ monitoringConsole:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -765,7 +765,7 @@ licenseManager:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -899,7 +899,7 @@ standalone:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
@@ -1021,7 +1021,7 @@ ingestorCluster:
     # failureThreshold: 3
 
   # Set to Single to use one shared PVC per pod.
-  storageLayout: ""
+  # storageLayout: "Single"
   # Shared PVC settings in single mode.
   singleVolumeStorageConfig: {}
     # storageClassName: gp2
