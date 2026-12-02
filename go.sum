@@ -120,8 +120,8 @@ github.com/cloudnative-pg/cloudnative-pg v1.30.2 h1:l/7my8Oz98KxP/lXd0RHSfXLhaQH
 github.com/cloudnative-pg/cloudnative-pg v1.30.2/go.mod h1:ltFmTxZmErjujJbTYluj6J9UtZSjcpsI8xcU6sZQunY=
 github.com/cloudnative-pg/cnpg-i v0.6.0 h1:LA//DLkFOLIjU0ASOpFkydZhGir9IAIDfgSsTTX9IpU=
 github.com/cloudnative-pg/cnpg-i v0.6.0/go.mod h1:4kcpLAj+feMTnh0TVadXRASdVnEhBytNSm/BvktLgmI=
-github.com/cloudnative-pg/machinery v0.7.0 h1:jj7f+yHnj232Qs6MdO/SFLPsecB8DRi/t6hF7ZASXOk=
-github.com/cloudnative-pg/machinery v0.7.0/go.mod h1:Vg9aWuAY9uu2hbst7yJ2YjBO4Xurw31oIwU7qHo32bI=
+github.com/cloudnative-pg/machinery v0.7.1 h1:vEeUhoLVwl0Z7Sl+TItNFuL/zktSQC30Q1O2AEQ4TV4=
+github.com/cloudnative-pg/machinery v0.7.1/go.mod h1:4oKdrhmnPAh2UBAgy4nUDXtWGLD0uAp3xcJ8uEn8wIE=
 github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 h1:aBangftG7EVZoUb69Os8IaYg++6uMOdKK83QtkkvJik=
 github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2/go.mod h1:qwXFYgsP6T7XnJtbKlf1HP8AjxZZyzxMmc+Lq5GjlU4=
 github.com/coreos/go-semver v0.3.1 h1:yi21YpKnrx1gt5R+la8n5WgS0kCrsPp33dmEyHReZr4=
