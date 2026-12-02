@@ -7,11 +7,11 @@ set -euo pipefail
 : "${KUTTL_SPLUNK_OPERATOR_IMAGE:?Supply the SOK image under test}"
 : "${SPLUNK_GENERAL_TERMS:?Supply your accepted terms value; see docs/README.md}"
 : "${POSTGRES_RELEASE_MANIFEST:?Run make helm-kuttl-test with this suite config}"
-cnpg_image=$(release_image cloudnative-pg "$POSTGRES_RELEASE_MANIFEST")
-barman_image=$(release_image plugin-barman-cloud "$POSTGRES_RELEASE_MANIFEST")
-pg17_image=$(release_image postgresql-17 "$POSTGRES_RELEASE_MANIFEST")
-pg18_image=$(release_image postgresql-18 "$POSTGRES_RELEASE_MANIFEST")
-pooler_image=$(release_image pgbouncer "$POSTGRES_RELEASE_MANIFEST")
+cnpg_image=$(postgres_release_image cloudnative-pg)
+barman_image=$(postgres_release_image plugin-barman-cloud)
+pg17_image=$(postgres_release_image postgresql-17 "${TEST_PG17_IMAGE:-}")
+pg18_image=$(postgres_release_image postgresql-18 "${TEST_PG18_IMAGE:-}")
+pooler_image=$(postgres_release_image pgbouncer "${TEST_PGBOUNCER_IMAGE:-}")
 chart="$HELM_REPO_PATH/splunk-operator"
 class_name="helm-backends-$NAMESPACE"
 
@@ -19,6 +19,7 @@ install_sok() {
     local namespace=$1 release=$2
     shift 2
     helm install "$release" "$chart" -n "$namespace" --wait --timeout 10m \
+        ${proxy_values:+--values "$proxy_values"} \
         --set splunkOperator.clusterWideAccess=false \
         --set splunkOperator.featureGates.PostgresController=true \
         --set-string splunkOperator.image.repository="$KUTTL_SPLUNK_OPERATOR_IMAGE" \
@@ -48,6 +49,7 @@ external_namespace="${NAMESPACE:0:54}-external"
 backend_started=false
 external_created=false
 class_created=false
+proxy_values=
 
 delete_fixtures() {
     local namespace=$1 failed=0
@@ -79,6 +81,10 @@ cleanup() {
     if "$backend_started"; then
         uninstall_sok "$NAMESPACE" sok-backends || failed=1
     fi
+    if [ -n "$proxy_values" ]; then
+        cleanup_helm_proxy_secret || failed=1
+        rm -f "$proxy_values"
+    fi
     # Keep backend CRDs; KUTTL owns the original namespace. Reuse needs a new cluster.
     if [ "$result" -eq 0 ]; then result=$failed; fi
     exit "$result"
@@ -87,6 +93,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [ "${GITLAB_CI:-false}" = true ]; then
+    proxy_values=$(mktemp)
+    prepare_helm_proxy_values
+fi
 backend_started=true
 install_sok "$NAMESPACE" sok-backends --set cloudnative-pg.enabled=true --set plugin-barman-cloud.enabled=true
 for name in sok-backends-cloudnative-pg sok-backends-plugin-barman-cloud splunk-operator-controller-manager; do
@@ -137,6 +147,7 @@ spec:
     postgresql:
       "$major": $pg_image
     pgbouncer: $pooler_image
+    $(if [ -n "${TEST_IMAGE_PULL_CONFIG:-}" ]; then printf 'imagePullSecrets: [{name: ci-proxy-pull}]'; fi)
 ---
 apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
@@ -159,6 +170,7 @@ exercise_database "$NAMESPACE" 18 "$pg18_image"
 # Isolate fixed-name chart resources while using the first release's backends.
 kubectl create namespace "$external_namespace"
 external_created=true
+install_proxy_pull_secret "$external_namespace"
 install_sok "$external_namespace" sok-external --set splunkOperator.nameOverride=external-sok
 for controller in cloudnative-pg plugin-barman-cloud; do
     assert_controller_count "$NAMESPACE" "$controller" 1
