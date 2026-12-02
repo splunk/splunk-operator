@@ -87,8 +87,7 @@ EKS and Kraken PostgreSQL CI resolve these inputs from the checked-in
 before provisioning. `POSTGRES_RELEASE_MANIFEST` selects another reviewed catalog;
 explicit `TEST_PG*_IMAGE` variables override workload defaults. The shared CI
 helper verifies the public CNPG chart's archive checksum and installs it with the
-catalog's public controller/bootstrap image. Nodes pull backend images directly
-from Docker Hub; runtime context records the release and effective references.
+resolved controller/bootstrap image; runtime context records the release and effective references.
 SOK still uses the pipeline's selected operator image. Use approved `tag@sha256`
 references for overrides; private registries need namespace-local credentials.
 Ordinary Go unit/envtest runs do not download backend artifacts.
@@ -1080,3 +1079,10 @@ Credential validation runs whenever a `TestCaseEnv` is created with `CLUSTER_PRO
 7. Prefer a workflow helper for standard topologies; add explicit readiness assertions for the operator state under test
 8. Compile without a cluster: `go test -run '^$' ./test/your_feature`
 9. Run the selected suite on an authorized prepared test cluster, then inspect its JUnit report and cleanup
+
+## Test registry authentication
+
+`TEST_IMAGE_PULL_CONFIG` supplies Docker credentials; `TEST_IMAGE_PULL_REGISTRIES`
+lists permitted hosts (first required, others optional). Accounts receive the pull
+Secret at creation; default-account updates retain refs and retry uncached conflicts.
+Rollback/teardown removes owned Secrets even for retained fixtures.

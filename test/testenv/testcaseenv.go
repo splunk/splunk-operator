@@ -18,8 +18,11 @@ package testenv
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +37,7 @@ import (
 	wait "k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -50,6 +54,7 @@ type TestCaseEnv struct {
 	operatorImage              string
 	splunkImage                string
 	initialized                bool
+	proxyPullSecretCreated     bool
 	SkipTeardown               bool
 	licenseFilePath            string
 	licenseCMName              string
@@ -219,8 +224,7 @@ func NewTestCaseEnv(kubeClient client.Client, kubeAPIReader client.Reader, name 
 	testenv.Log = logf.Log.WithValues("testcaseenv", testenv.name)
 
 	if err := testenv.setup(); err != nil {
-		// teardown() should still be invoked
-		return nil, err
+		return nil, stderrors.Join(err, testenv.cleanupProxyPullSecret())
 	}
 
 	return testenv, nil
@@ -275,6 +279,10 @@ func (testenv *TestCaseEnv) setup() error {
 		return err
 	}
 
+	if err = testenv.installProxyPullSecret(); err != nil {
+		return err
+	}
+
 	if installOperatorClusterWide != "true" {
 		err = testenv.createRole()
 		if err != nil {
@@ -325,10 +333,11 @@ func (testenv *TestCaseEnv) setup() error {
 
 // Teardown cleanup the resources use in this testenv
 func (testenv *TestCaseEnv) Teardown() error {
+	proxyErr := testenv.cleanupProxyPullSecret()
 
 	if testenv.SkipTeardown && testenv.debug == "True" {
 		testenv.Log.Info("testenv teardown is skipped!\n")
-		return nil
+		return proxyErr
 	}
 
 	testenv.initialized = false
@@ -341,7 +350,7 @@ func (testenv *TestCaseEnv) Teardown() error {
 	}
 
 	testenv.Log.Info("testenv deleted.\n")
-	return nil
+	return proxyErr
 }
 
 func (testenv *TestCaseEnv) pushCleanupFunc(fn cleanupFunc) {
@@ -451,6 +460,7 @@ func (testenv *TestCaseEnv) createSA() error {
 		},
 	}
 
+	addProxyPullSecret(sa)
 	err := testenv.GetKubeClient().Create(ctx, sa)
 	if err != nil {
 		testenv.Log.Error(err, "Unable to create service account")
@@ -710,6 +720,7 @@ func (testenv *TestCaseEnv) createLicenseConfigMap() error {
 func (testenv *TestCaseEnv) CreateServiceAccount(name string) error {
 	ctx := context.Background()
 	serviceAccountConfig := newServiceAccount(testenv.namespace, name)
+	addProxyPullSecret(serviceAccountConfig)
 	if err := testenv.GetKubeClient().Create(ctx, serviceAccountConfig); err != nil {
 		testenv.Log.Error(err, "Unable to create service account")
 		return err
@@ -857,4 +868,87 @@ func (testenv *TestCaseEnv) NewDeployment(name string, timeout *time.Duration) (
 	}
 
 	return &d, nil
+}
+
+const proxyPullSecret = "ci-proxy-pull"
+
+// Writes use the manager client, but read/modify/write must bypass informer lag.
+type proxyPullClient struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c proxyPullClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return c.reader.Get(ctx, key, obj, opts...)
+}
+
+func (c proxyPullClient) createOrUpdate(ctx context.Context, obj client.Object, mutate controllerutil.MutateFn) (result controllerutil.OperationResult, err error) {
+	err = retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return errors.IsAlreadyExists(err) || errors.IsConflict(err)
+	}, func() error {
+		result, err = controllerutil.CreateOrUpdate(ctx, c, obj, mutate)
+		return err
+	})
+	return result, err
+}
+
+func (testenv *TestCaseEnv) installProxyPullSecret() error {
+	path := os.Getenv("TEST_IMAGE_PULL_CONFIG")
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read CI proxy credentials: %w", err)
+	}
+	var config struct {
+		Auths map[string]struct {
+			Auth string `json:"auth"`
+		} `json:"auths"`
+	}
+	allowed := strings.Split(os.Getenv("TEST_IMAGE_PULL_REGISTRIES"), ",")
+	valid := json.Unmarshal(data, &config) == nil && config.Auths[allowed[0]].Auth != "" && len(config.Auths) <= len(allowed)
+	for host, entry := range config.Auths {
+		valid = valid && host != "" && entry.Auth != "" && slices.Contains(allowed, host)
+	}
+	if !valid {
+		return fmt.Errorf("pull config must contain only allowed registry readers")
+	}
+	// Re-encode validated fields; never copy unrelated Docker/deployer credentials.
+	data, _ = json.Marshal(config) // String-only fields cannot fail to marshal.
+	ctx := context.Background()
+	kubeClient := proxyPullClient{Client: testenv.GetKubeClient(), reader: testenv.GetAPIReader()}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: proxyPullSecret, Namespace: testenv.namespace}}
+	result, err := kubeClient.createOrUpdate(ctx, secret, func() error {
+		secret.Type = corev1.SecretTypeDockerConfigJson
+		secret.Data = map[string][]byte{corev1.DockerConfigJsonKey: data}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	testenv.proxyPullSecretCreated = testenv.proxyPullSecretCreated || result == controllerutil.OperationResultCreated
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: testenv.namespace}}
+	_, err = kubeClient.createOrUpdate(ctx, sa, func() error {
+		addProxyPullSecret(sa)
+		return nil
+	})
+	return err
+}
+
+func addProxyPullSecret(sa *corev1.ServiceAccount) {
+	ref := corev1.LocalObjectReference{Name: proxyPullSecret}
+	if os.Getenv("TEST_IMAGE_PULL_CONFIG") != "" && !slices.Contains(sa.ImagePullSecrets, ref) {
+		sa.ImagePullSecrets = append(sa.ImagePullSecrets, ref)
+	}
+}
+
+func (testenv *TestCaseEnv) cleanupProxyPullSecret() error {
+	if !testenv.proxyPullSecretCreated {
+		return nil
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: proxyPullSecret, Namespace: testenv.namespace}}
+	err := client.IgnoreNotFound(testenv.GetKubeClient().Delete(testenv.cleanupParentCtx(), secret))
+	testenv.proxyPullSecretCreated = err != nil
+	return err
 }

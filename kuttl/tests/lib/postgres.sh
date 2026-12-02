@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Shared SQL probe. Cluster/client scope is supplied as trailing kubectl flags.
-release_image() { yq -er ".artifacts[] | select(.id == \"$1\") | .public.reference" "$2"; }
+postgres_release_image() (
+    ref="${2:-$(jq -er --arg id "$1" '.artifacts[] | select(.id==$id) | .public.reference | strings | select(length>0)' "$POSTGRES_RELEASE_MANIFEST")}" || exit 1
+    printf '%s' "$ref"
+)
+prepare_helm_proxy_values() { :; }
+cleanup_helm_proxy_secret() { :; }
+[ -z "${TEST_REGISTRY_HELPERS:-}" ] || . "$TEST_REGISTRY_HELPERS"
 
 run_sql() {
     local cluster_name=$1 db=$2 endpoint=$3 statement=$4 client_image=$5 db_name=$6 pod=$7
@@ -13,8 +18,8 @@ run_sql() {
     ca_name=${ca_ref%/*}; ca_key=${ca_ref#*/}
     kubectl "$@" delete "pod/$pod" --ignore-not-found --wait --timeout=60s
     jq -n --arg image "$client_image" --arg pod "$pod" --arg database "$db_name" --arg config "$config" --arg secret "$secret" \
-        --arg endpoint "$endpoint" --arg ca "$ca_name" --arg key "$ca_key" --arg sql "$statement" \
-        '{apiVersion:"v1",kind:"Pod",metadata:{name:$pod},spec:{restartPolicy:"Never",
+        --arg pull_secrets "${TEST_PG_IMAGE_PULL_SECRETS:-}" --arg endpoint "$endpoint" --arg ca "$ca_name" --arg key "$ca_key" --arg sql "$statement" \
+        '{apiVersion:"v1",kind:"Pod",metadata:{name:$pod},spec:{restartPolicy:"Never",imagePullSecrets:($pull_secrets|split(",")|map(select(length>0)|{name:.})|unique_by(.name)),
           containers:[{name:"psql",image:$image,command:["/bin/sh","-ec","psql -v ON_ERROR_STOP=1 -c \"$CHECK_SQL\""],
             env:[{name:"CHECK_SQL",value:$sql},{name:"PGDATABASE",value:$database},
               {name:"PGHOST",valueFrom:{configMapKeyRef:{name:$config,key:$endpoint}}},
