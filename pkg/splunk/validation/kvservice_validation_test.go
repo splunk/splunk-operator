@@ -34,7 +34,7 @@ import (
 )
 
 func TestKVServiceAdmissionManagedEnvironment(t *testing.T) {
-	for _, name := range []string{"KVSERVICE_CMPK_TENANT_MAP_DIR", "KVSERVICE_CMPK_TENANT_VERIFICATION_KEYS_DIR", "KVSERVICE_DB_PASSWORD", "KVSERVICE_DB_SERVICE_PASSWORD"} {
+	for _, name := range []string{"KVSERVICE_CMPK_TENANT_MAP_DIR", "KVSERVICE_CMPK_TENANT_VERIFICATION_KEYS_DIR", "KVSERVICE_DB_PASSWORD", "KVSERVICE_DB_SERVICE_PASSWORD", "KVSERVICE_CMPK_SERVICE_PASSWORD_FILE"} {
 		obj := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{
 			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{ExtraEnv: []corev1.EnvVar{{Name: name, Value: "override"}}},
 			Postgres:           enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
