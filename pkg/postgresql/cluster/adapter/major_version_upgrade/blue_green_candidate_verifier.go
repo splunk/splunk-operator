@@ -357,13 +357,13 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
 )`, name, slotName, sourceLSN); err != nil {
 		return false, false, fmt.Errorf("checking green subscription %q: %w", name, err)
 	}
-	// Apply errors (for example conflicts) break the provable logical history.
+	// The counter includes transport failures and conflicts; reconnect cannot prove safe reuse.
 	var applyErrors int64
 	if err := queryOne(ctx, conn, &applyErrors, subscriptionApplyErrorsSQL, name); err != nil {
 		return false, false, fmt.Errorf("checking green subscription %q apply errors: %w", name, err)
 	}
 	if applyErrors > 0 {
-		return false, false, fmt.Errorf("%w: green subscription %q reported %d apply errors", mvutypes.ErrCandidateInvalid, name, applyErrors)
+		return false, false, fmt.Errorf("%w: green subscription %q reported %d apply-worker errors (transport or conflict)", mvutypes.ErrCandidateInvalid, name, applyErrors)
 	}
 	var copyComplete bool
 	if err := queryOne(ctx, conn, &copyComplete, `SELECT NOT EXISTS (

@@ -62,9 +62,9 @@ var (
 	//   - drift of the frozen baseline: configuration, credentials, CA,
 	//     schema and access fingerprints, and the database, role, object,
 	//     publication, subscription, slot, and sequence inventories;
-	//   - broken logical history: an invalidated slot, a subscription apply
-	//     error, or a changed publication, subscription, or replication
-	//     credential owned by the attempt;
+	//   - unprovable logical history: an invalidated slot, an unclassified
+	//     apply-worker error (including transport failures), or a changed
+	//     publication, subscription, or replication credential owned by the attempt;
 	//   - green content or identity that no longer matches the attempt: a
 	//     mismatched schema import, tampered write guards, or a changed or
 	//     replaced environment.
