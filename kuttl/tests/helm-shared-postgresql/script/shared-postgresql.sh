@@ -23,11 +23,10 @@ upgrade_tag=${upgrade_tag##*:}
 if [[ ! "$HELM_POSTGRES_UPGRADE_IMAGE" =~ ^[^[:space:]]+:[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || [[ "$upgrade_tag" != "$major".* ]]; then
     echo 'The upgrade image must be digest-pinned and use a numeric tag in HELM_POSTGRES_MAJOR.' >&2; exit 1
 fi
-client_image=$(release_image postgresql-17 "$POSTGRES_RELEASE_MANIFEST")
+HELM_POSTGRES_UPGRADE_IMAGE=$(postgres_release_image "postgresql-$major" "$HELM_POSTGRES_UPGRADE_IMAGE")
+client_image=$(postgres_release_image postgresql-17)
 initial_image=$(yq -r ".sharedPostgres.images.postgresql[\"$major\"] // \"\"" "$HELM_POSTGRES_VALUES")
-if [ -z "$initial_image" ]; then
-    initial_image=$(release_image "postgresql-$major" "$POSTGRES_RELEASE_MANIFEST")
-fi
+initial_image=$(postgres_release_image "postgresql-$major" "$initial_image")
 if [ "${initial_image##*@}" = "${HELM_POSTGRES_UPGRADE_IMAGE##*@}" ]; then
     echo 'The upgrade image must have a different digest from the initial image.' >&2; exit 1
 fi
@@ -44,6 +43,16 @@ forward_pid=
 tmpdir=$(mktemp -d)
 trap finish EXIT
 
+proxy_values=
+if [ "${GITLAB_CI:-false}" = true ]; then
+    proxy_values="$tmpdir/proxy-values.json"
+    export TEST_PG17_IMAGE="${TEST_PG17_IMAGE:-$(yq -r '.sharedPostgres.images.postgresql."17" // ""' "$HELM_POSTGRES_VALUES")}"
+    export TEST_PG18_IMAGE="${TEST_PG18_IMAGE:-$(yq -r '.sharedPostgres.images.postgresql."18" // ""' "$HELM_POSTGRES_VALUES")}"
+    export TEST_PGBOUNCER_IMAGE="${TEST_PGBOUNCER_IMAGE:-$(yq -r '.sharedPostgres.images.pgbouncer // ""' "$HELM_POSTGRES_VALUES")}"
+    extra_secrets=$(yq -r '.sharedPostgres.images.imagePullSecrets // [] | .[].name' "$HELM_POSTGRES_VALUES" | paste -sd, -)
+    export TEST_PG_IMAGE_PULL_SECRETS="${TEST_PG_IMAGE_PULL_SECRETS:-},$extra_secrets"
+    prepare_helm_proxy_values
+fi
 install_and_enable "$initial_image"
 assert_guarded_transitions
 cluster=$(k get postgresclusters -l "app.kubernetes.io/instance=$release" -o json | jq -er 'if (.items|length)==1 then .items[0].metadata.name else error("expected one shared cluster") end')

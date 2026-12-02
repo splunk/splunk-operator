@@ -202,7 +202,9 @@ POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-11-27/rele
 
 .PHONY: helm-dependencies
 helm-dependencies: ## Build and verify locked operator chart dependencies
-	@set -e; helm_repo_dir=$$(mktemp -d); \
+	@set -e; if [ -n "$${HELM_DEPENDENCY_FETCHER:-}" ]; then \
+	  sh "$${HELM_DEPENDENCY_FETCHER}" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; exit; fi; \
+	helm_repo_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$helm_repo_dir"' EXIT; \
 	export HELM_REPOSITORY_CONFIG="$$helm_repo_dir/repositories.yaml" HELM_REPOSITORY_CACHE="$$helm_repo_dir/cache"; \
 	helm repo add jetstack https://charts.jetstack.io; \
@@ -280,17 +282,20 @@ docker-buildx:
 	        echo "Error: IMG is a mandatory argument. Usage: make docker-buildx IMG=<image_name> ...."; \
 	        exit 1; \
 	    fi; \
-	    docker buildx inspect project-v3-builder >/dev/null 2>&1 || docker buildx create --name project-v3-builder; \
-	    docker buildx use project-v3-builder; \
+	    builder="${BUILDX_BUILDER}"; \
+	    if [ -z "$$builder" ]; then \
+	        builder=project-v3-builder; \
+	        docker buildx inspect "$$builder" >/dev/null 2>&1 || docker buildx create --name "$$builder"; \
+	    fi; \
 	    if echo "${BASE_IMAGE}" | grep -q "distroless"; then \
 	        DOCKERFILE="Dockerfile.distroless"; \
 	    else \
 	        DOCKERFILE="Dockerfile"; \
-	        if [ -n "${BUILDER_IMAGE}" ]; then \
-	            BUILDER_IMAGE_ARG="--build-arg BUILDER_IMAGE=${BUILDER_IMAGE}"; \
-	        else \
-	            BUILDER_IMAGE_ARG=""; \
-	        fi; \
+	    fi; \
+	    if [ -n "${BUILDER_IMAGE}" ]; then \
+	        BUILDER_IMAGE_ARG="--build-arg BUILDER_IMAGE=${BUILDER_IMAGE}"; \
+	    else \
+	        BUILDER_IMAGE_ARG=""; \
 	    fi; \
 	    if [ -n "${BASE_IMAGE}" ]; then \
 	        BASE_IMAGE_ARG="--build-arg BASE_IMAGE=${BASE_IMAGE}"; \
@@ -302,7 +307,7 @@ docker-buildx:
 	    else \
 	        BASE_IMAGE_VERSION_ARG=""; \
 	    fi; \
-	    docker buildx build --push \
+	    docker buildx build --builder "$$builder" --push \
 	        --platform="${PLATFORMS}" \
 	        --build-arg GO_VERSION=$(GO_VERSION) \
 	        --build-arg GOFIPS140=${GOFIPS140} \
