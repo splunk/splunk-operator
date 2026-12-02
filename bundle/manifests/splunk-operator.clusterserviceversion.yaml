@@ -511,9 +511,7 @@ spec:
           - events
           - persistentvolumeclaims
           - pods
-          - pods/exec
           - secrets
-          - serviceaccounts
           - services
           - services/finalizers
           verbs:
@@ -529,6 +527,7 @@ spec:
           resources:
           - namespaces
           - nodes
+          - serviceaccounts
           verbs:
           - get
           - list
@@ -539,6 +538,13 @@ spec:
           - pods/eviction
           verbs:
           - create
+        - apiGroups:
+          - ""
+          resources:
+          - pods/exec
+          verbs:
+          - create
+          - get
         - apiGroups:
           - apiextensions.k8s.io
           resources:

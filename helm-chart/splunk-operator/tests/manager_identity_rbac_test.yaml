@@ -1,0 +1,34 @@
+suite: manager identity permissions
+templates:
+  - templates/rbac/clusterrole.yaml
+  - templates/rbac/role.yaml
+tests:
+  - it: should limit workload identity lookup and pod exec in cluster-wide mode
+    template: templates/rbac/clusterrole.yaml
+    set:
+      splunkOperator.clusterWideAccess: true
+    asserts: &permissions
+      - equal:
+          path: 'rules[?(@.resources[?(@ == "serviceaccounts")])].verbs'
+          value: [get, list, watch]
+      - equal:
+          path: 'rules[?(@.resources[?(@ == "pods/exec")])].verbs'
+          value: [create, get]
+      - notContains:
+          path: &coreResources 'rules[?(@.apiGroups[?(@ == "")])].resources'
+          content: "*"
+      - notContains:
+          path: *coreResources
+          content: "*/exec"
+      - notContains:
+          path: &allGroupResources 'rules[?(@.apiGroups[?(@ == "*")])].resources'
+          content: "*"
+      - notContains:
+          path: *allGroupResources
+          content: "*/exec"
+
+  - it: should limit workload identity lookup and pod exec in namespace mode
+    template: templates/rbac/role.yaml
+    set:
+      splunkOperator.clusterWideAccess: false
+    asserts: *permissions
