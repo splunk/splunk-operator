@@ -77,7 +77,6 @@ postgresql:
     port: 5432
   persistence:
     enabled: true
-    storageClass: gp3-automode
     size: 20Gi
   resources:
     requests:
@@ -124,7 +123,6 @@ minio:
     port: 9000
   persistence:
     enabled: true
-    storageClass: gp3-automode
     size: 20Gi
   resources:
     requests:

@@ -65,7 +65,7 @@ func TestValidateMonitoringConsoleCreate(t *testing.T) {
 			wantErrField: "spec.varVolumeStorageConfig.storageCapacity",
 		},
 		{
-			name: "invalid monitoring console - missing storageClassName for persistent storage",
+			name: "valid monitoring console - persistent storage uses default class",
 			obj: &enterpriseApi.MonitoringConsole{
 				Spec: enterpriseApi.MonitoringConsoleSpec{
 					CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
@@ -76,8 +76,7 @@ func TestValidateMonitoringConsoleCreate(t *testing.T) {
 					},
 				},
 			},
-			wantErrCount: 1,
-			wantErrField: "spec.varVolumeStorageConfig.storageClassName",
+			wantErrCount: 0,
 		},
 	}
 
