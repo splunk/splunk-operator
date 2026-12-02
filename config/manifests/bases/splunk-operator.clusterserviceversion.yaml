@@ -92,12 +92,29 @@ spec:
       displayName: Postgres Cluster Class
       kind: PostgresClusterClass
       name: postgresclusterclasses.platform.splunk.com
+      version: v1
+    - description: |-
+        PostgresClusterClass is the Schema for the postgresclusterclasses API.
+        PostgresClusterClass defines a reusable template and policy for postgres cluster provisioning.
+      displayName: Postgres Cluster Class
+      kind: PostgresClusterClass
+      name: postgresclusterclasses.platform.splunk.com
       version: v1alpha1
     - description: PostgresCluster is the Schema for the postgresclusters API.
       displayName: Postgres Cluster
       kind: PostgresCluster
       name: postgresclusters.platform.splunk.com
+      version: v1
+    - description: PostgresCluster is the Schema for the postgresclusters API.
+      displayName: Postgres Cluster
+      kind: PostgresCluster
+      name: postgresclusters.platform.splunk.com
       version: v1alpha1
+    - description: PostgresDatabase is the Schema for the postgresdatabases API.
+      displayName: Postgres Database
+      kind: PostgresDatabase
+      name: postgresdatabases.platform.splunk.com
+      version: v1
     - description: PostgresDatabase is the Schema for the postgresdatabases API.
       displayName: Postgres Database
       kind: PostgresDatabase
