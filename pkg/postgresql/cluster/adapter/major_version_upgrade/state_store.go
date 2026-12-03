@@ -142,6 +142,7 @@ func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Cont
 				return nil, err
 			}
 			progress = mvutypes.NormalizeCutoverProgress(progress)
+			progress.Report = prerequisiteRecoveryReport(progress.Report, progress.BlueGreen)
 		}
 		if err := mvutypes.ValidateBlueGreenProgress(latest, progress); err != nil {
 			return nil, err
@@ -153,6 +154,23 @@ func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Cont
 		return stateWithProgress(latest, progress), nil
 	})
 	return saved, err
+}
+
+// Choose remediation from the attempt re-read inside the optimistic status write.
+func prerequisiteRecoveryReport(report reconciliationtypes.Report, bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) reconciliationtypes.Report {
+	if report.Reason == mvutypes.ReasonSourcePrerequisiteFailed {
+		if mvutypes.BlueGreenRebuildRequired(bg) {
+			report.Reason = mvutypes.ReasonCandidateRebuildRequired
+			report.Message += " " + mvutypes.ReportFromError(mvutypes.ErrCandidateInvalid).Message
+			return report
+		}
+		if bg != nil && bg.Blue != nil {
+			report.Message += " A newer " + mvutypes.AnnotationMajorUpgradeRetryAt + " timestamp permits one recheck of this attempt's unchanged frozen inputs; it does not authorize declaration or baseline changes. Cancel and complete retained-environment cleanup before making those changes, then start a new attempt. Blue remains authoritative."
+		} else {
+			report.Message += " Correct the PostgresDatabase management/declaration or source prerequisites; for identity blockers configure a primary key or supported REPLICA IDENTITY. Set a newer " + mvutypes.AnnotationMajorUpgradeRetryAt + " timestamp to retry once. Blue remains authoritative."
+		}
+	}
+	return report
 }
 
 // validateCleanupPermission rechecks unconsumed permission inside the optimistic write.

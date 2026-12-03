@@ -20,6 +20,7 @@ import (
 	"slices"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -101,13 +102,22 @@ func (g gateState) cancellation() metav1.Condition {
 func (g gateState) retry() metav1.Condition {
 	switch {
 	case g.committed:
-		return condition(ConditionRetryAvailable, false, ReasonCommittedFailForward, messageCommittedFailForward)
+		message := messageCommittedFailForward
+		if failure := meta.FindStatusCondition(g.entry.Conditions, ConditionMajorUpgradeRetryableFailure); g.phaseIs(PostUpgradeBackup) &&
+			failure != nil && failure.Status == metav1.ConditionTrue && failure.Reason == ReasonTargetBackupFailed {
+			message += " " + failure.Message
+		}
+		return condition(ConditionRetryAvailable, false, ReasonCommittedFailForward, message)
 	case g.cancelling:
 		return condition(ConditionRetryAvailable, false, ReasonCancellationRequested, messageCancellationRequested)
 	case BlueGreenRebuildRequired(g.entry.BlueGreen):
 		return condition(ConditionRetryAvailable, false, ReasonCandidateRebuildRequired, reportMessageCandidateRebuildRequired)
 	case !g.phaseIs(Failed):
 		return condition(ConditionRetryAvailable, false, ReasonNoTerminalFailure, messageNoTerminalFailure)
+	}
+	if failure := meta.FindStatusCondition(g.entry.Conditions, ConditionMajorUpgradeTerminalFailure); failure != nil &&
+		failure.Status == metav1.ConditionTrue && (failure.Reason == ReasonSourceBackupFailed || failure.Reason == ReasonSourcePrerequisiteFailed) {
+		return condition(ConditionRetryAvailable, true, failure.Reason, failure.Message)
 	}
 	return condition(ConditionRetryAvailable, true, ReasonRetryAnnotationRequired, messageRetryAvailable)
 }

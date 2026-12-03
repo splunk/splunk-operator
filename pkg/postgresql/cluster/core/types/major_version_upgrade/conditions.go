@@ -37,6 +37,7 @@ var retryableFailureReasons = map[string]struct{}{
 	ReasonRollbackCapabilityFailed:  {},
 	ReasonPreUpgradeBackupNotReady:  {},
 	ReasonPostUpgradeBackupNotReady: {},
+	ReasonTargetBackupFailed:        {},
 	ReasonUnknownMajorUpgradeError:  {},
 	ReasonCancellationBlocked:       {},
 	ReasonCandidatePluginPending:    {},

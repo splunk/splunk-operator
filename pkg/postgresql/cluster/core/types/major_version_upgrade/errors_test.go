@@ -18,9 +18,46 @@ package majorversionupgradetypes
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestActionableFailurePreservesClassification(t *testing.T) {
+	secret := errors.New("postgres://user:password@private/?signature=secret")
+	detail := &ActionableFailure{Cause: errors.Join(ErrUpgradeFlowFailed, secret), Reason: ReasonSourcePrerequisiteFailed, Message: "Source database orders needs a supported replica identity."}
+	if !errors.Is(detail, ErrUpgradeFlowFailed) || !errors.Is(detail, secret) {
+		t.Error("diagnostics must preserve the original error chain")
+	}
+	for _, test := range []struct {
+		name string
+		err  error
+		base error
+	}{
+		{"prerequisite", detail, ErrUpgradeFlowFailed},
+		{"source backup", &ActionableFailure{Cause: detail, Reason: ReasonSourceBackupFailed, Message: "Source Backup default/owned failed."}, ErrUpgradeFlowFailed},
+		{"frozen inventory", AsCandidateInvalid(detail), ErrCandidateInvalid},
+		{"pending", errors.Join(ErrUpgradeFlowPending, detail), ErrUpgradeFlowPending},
+		{"unknown diagnostic", &ActionableFailure{Cause: ErrUpgradeFlowFailed, Reason: "Unknown", Message: secret.Error()}, ErrUpgradeFlowFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, want := ReportFromError(test.err), ReportFromError(test.base)
+			switch test.name {
+			case "prerequisite", "source backup":
+				diagnostic, _ := errors.AsType[*ActionableFailure](test.err)
+				want.Reason, want.Message = diagnostic.Reason, diagnostic.Message
+			case "frozen inventory":
+				want.Message = detail.Message + " " + want.Message
+			}
+			if !reflect.DeepEqual(want, got) {
+				t.Errorf("classification changed: want %+v, got %+v", want, got)
+			}
+			if strings.Contains(got.Message, secret.Error()) {
+				t.Error("dependency details reached status")
+			}
+		})
+	}
+}
 
 func TestUpgradeErrorConstructorPreservesNestedCause(t *testing.T) {
 	dependencyErr := errors.New("dependency failed")
