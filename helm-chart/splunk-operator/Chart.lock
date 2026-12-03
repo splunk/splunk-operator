@@ -4,9 +4,9 @@ dependencies:
   version: v1.21.3
 - name: postgresok-helm-cloudnative-pg
   repository: oci://registry-1.docker.io/splunk
-  version: 0.29.1-splunk.1.p44238692.ge3f9db841236
+  version: 0.29.1-splunk.1.p44483704.g4591179d9060
 - name: postgresok-helm-plugin-barman-cloud
   repository: oci://registry-1.docker.io/splunk
-  version: 0.8.1-splunk.1.p44238692.ge3f9db841236
-digest: sha256:24bd66121165e73ac41c210fd74f912684ea635a8482197be9dddda32a63bacc
-generated: "2026-11-27T11:52:09.059999+01:00"
+  version: 0.8.1-splunk.1.p44483704.g4591179d9060
+digest: sha256:c5985b7512d9a1ab007c92ac9a1754b353dcb3791247af986bbe0bfa8f65a347
+generated: "2026-12-03T10:47:42.562309+01:00"
