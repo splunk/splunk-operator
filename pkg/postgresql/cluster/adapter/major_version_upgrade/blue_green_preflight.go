@@ -34,18 +34,22 @@ const (
 	replicationSecretPasswordKey  = "password"
 	sourceDatabasesSQL            = `SELECT datname FROM pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1') ORDER BY datname`
 	sourceRolesSQL                = `SELECT rolname FROM pg_roles ORDER BY rolname`
-	unsupportedDatabaseObjectsSQL = `
-SELECT EXISTS (
-  SELECT 1 FROM pg_largeobject_metadata
-  UNION ALL SELECT 1 FROM pg_matviews
-  UNION ALL SELECT 1 FROM pg_class WHERE relkind IN ('r', 'p') AND (relrowsecurity OR relforcerowsecurity)
-  UNION ALL SELECT 1 FROM pg_class c
+	unsupportedObjectInventorySQL = `
+  SELECT 'large object OID: ' || oid::text AS blocker FROM pg_largeobject_metadata
+  UNION ALL SELECT 'materialized view: ' || format('%I.%I', schemaname, matviewname) FROM pg_matviews
+  UNION ALL SELECT 'row-level security relation: ' || format('%I.%I', n.nspname, c.relname)
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r', 'p') AND (c.relrowsecurity OR c.relforcerowsecurity)
+  UNION ALL SELECT 'relation without replica identity: ' || format('%I.%I', n.nspname, c.relname)
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
   WHERE c.relkind IN ('r', 'p') AND c.relnamespace NOT IN
     (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema'))
     AND (c.relreplident = 'n' OR (c.relreplident = 'd' AND NOT EXISTS
-      (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary)))
-)`
-	foreignObjectsSQL = `
+      (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate))
+      OR (c.relreplident = 'i' AND NOT EXISTS
+      (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident AND i.indisvalid AND i.indimmediate)))`
+	unsupportedDatabaseObjectsSQL = `SELECT EXISTS (` + unsupportedObjectInventorySQL + `)`
+	unsupportedObjectNamesSQL     = unsupportedObjectInventorySQL + ` ORDER BY 1 LIMIT 5`
+	foreignObjectsSQL             = `
 SELECT 'foreign-server:' || srvname FROM pg_foreign_server
 UNION ALL SELECT 'user-mapping:' || umuser::text || '@' || srvname FROM pg_user_mappings
 ORDER BY 1`
@@ -178,12 +182,12 @@ func checkSourceDatabases(ctx context.Context, conn pginfra.Conn, databases []de
 	actual := stringSet(actualDatabases)
 	for _, name := range actualDatabases {
 		if _, ok := declared[name]; !ok {
-			return fmt.Errorf("%w: source database %q is not managed by a PostgresDatabase", mvutypes.ErrUpgradeFlowFailed, name)
+			return sourcePrerequisiteFailure(fmt.Sprintf("Source database %q is not managed by a PostgresDatabase.", name))
 		}
 	}
 	for _, database := range databases {
 		if _, ok := actual[database.name]; !ok {
-			return fmt.Errorf("%w: managed database %q does not exist on the source", mvutypes.ErrUpgradeFlowFailed, database.name)
+			return sourcePrerequisiteFailure(fmt.Sprintf("Managed database %q does not exist on the source.", database.name))
 		}
 	}
 	return nil
@@ -278,12 +282,12 @@ func (p *postgresSourcePreflight) inspectDatabase(ctx context.Context, source *c
 }
 
 func (p *postgresSourcePreflight) checkDatabaseObjects(ctx context.Context, conn pginfra.Conn, source *cnpgv1.Cluster, databaseName, attemptID string) error {
-	var unsupported bool
-	if err := queryOne(ctx, conn, &unsupported, unsupportedDatabaseObjectsSQL); err != nil {
+	blockers, err := queryStrings(ctx, conn, unsupportedObjectNamesSQL)
+	if err != nil {
 		return fmt.Errorf("checking logical-replication inventory for %q: %w", databaseName, err)
 	}
-	if unsupported {
-		return fmt.Errorf("%w: database %q contains large objects, materialized views, row-level security, or relations without replica identity", mvutypes.ErrUpgradeFlowFailed, databaseName)
+	if len(blockers) > 0 {
+		return sourcePrerequisiteFailure(fmt.Sprintf("Source database %q contains unsupported objects (up to five shown): %s.", databaseName, strings.Join(blockers, "; ")))
 	}
 	if err := checkUnloggedTables(ctx, conn, databaseName); err != nil {
 		return err
@@ -310,6 +314,11 @@ func (p *postgresSourcePreflight) checkDatabaseObjects(ctx context.Context, conn
 		return fmt.Errorf("%w: database %q contains unmanaged %s", mvutypes.ErrUpgradeFlowFailed, databaseName, object)
 	}
 	return nil
+}
+
+func sourcePrerequisiteFailure(message string) error {
+	return &mvutypes.ActionableFailure{Cause: mvutypes.ErrUpgradeFlowFailed, Reason: mvutypes.ReasonSourcePrerequisiteFailed,
+		Message: message}
 }
 
 func checkDatabaseExtensions(ctx context.Context, conn pginfra.Conn, database declaredDatabase) error {

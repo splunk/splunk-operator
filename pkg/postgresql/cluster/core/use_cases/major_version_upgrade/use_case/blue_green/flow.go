@@ -264,7 +264,7 @@ func (f Flow) revalidateRestoredCandidate(ctx context.Context, intent mvutypes.I
 	if mvutypes.BlueGreenRebuildRequired(status) {
 		return Outcome{BlueGreen: status, Report: reconciliationTypes.Report{
 			Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed), Reason: mvutypes.ReasonCandidateRebuildRequired,
-			Message: *status.RebuildRequired,
+			Message: *status.RebuildRequired + ". " + mvutypes.ReportFromError(mvutypes.ErrCandidateInvalid).Message,
 		}}, nil
 	}
 	if status.Switchover.StartedAt == nil && status.Switchover.ControlIdentity == nil {

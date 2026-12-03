@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -287,13 +288,47 @@ func TestCompletionBackupRetryPreservesFailedRequestAndPinsRecoveryAnchor(t *tes
 	f, c, sql := completionFixture(t)
 	backup := waitForTargetBackup(t, f, c)
 	backup.Status.Phase = cnpgv1.BackupPhaseFailed
+	backup.Status.Error = diagnosticSecret
 	require.NoError(t, f.runtime.client.Update(t.Context(), backup))
 	firstName := backup.Name
+	out := completionStep(t, f, c)
+	assert.Equal(t, mvutypes.ReasonTargetBackupFailed, out.Report.Reason)
+	assert.Equal(t, string(mvutypes.PostUpgradeBackup), out.Report.Phase)
+	assert.Zero(t, sql.sourceCalls)
 	parent := &platformv1alpha1.PostgresCluster{}
+	require.NoError(t, f.runtime.client.Get(t.Context(), f.runtime.key, parent))
+	failure := meta.FindStatusCondition(parent.Status.PostgresMajorUpgradeStatus[0].Conditions, mvutypes.ConditionMajorUpgradeRetryableFailure)
+	require.NotNil(t, failure)
+	assert.Contains(t, failure.Message, firstName)
+	assert.NotContains(t, failure.Message, diagnosticSecret)
+	gate := meta.FindStatusCondition(f.status().Conditions, mvutypes.ConditionRetryAvailable)
+	require.NotNil(t, gate)
+	assert.Equal(t, metav1.ConditionFalse, gate.Status)
+	assert.Equal(t, mvutypes.ReasonCommittedFailForward, gate.Reason)
+	assert.Contains(t, gate.Message, firstName)
+	assert.Contains(t, gate.Message, "retain")
+	// Reconstruct completion after repairing a credential. The immutable failed
+	// request remains failed until a fresh post-commit timestamp is supplied.
+	secret := &corev1.Secret{}
+	require.NoError(t, f.runtime.client.Get(t.Context(), client.ObjectKey{Namespace: f.runtime.key.Namespace, Name: replicationSecretName(f.runtime.owner.Name, "attempt")}, secret))
+	secret.Data = map[string][]byte{"password": []byte("repaired")}
+	require.NoError(t, f.runtime.client.Update(t.Context(), secret))
+	restarted := *c
+	c = &restarted
+	out = completionStep(t, f, c)
+	assert.Equal(t, mvutypes.ReasonTargetBackupFailed, out.Report.Reason)
+	unchanged := &cnpgv1.Backup{}
+	require.NoError(t, f.runtime.client.Get(t.Context(), client.ObjectKeyFromObject(backup), unchanged))
+	assert.Equal(t, backup.Spec, unchanged.Spec)
+	assert.Equal(t, backup.Status, unchanged.Status)
 	require.NoError(t, f.runtime.client.Get(t.Context(), f.runtime.key, parent))
 	parent.Annotations = map[string]string{mvutypes.AnnotationMajorUpgradeRetryAt: f.status().CommitReceipt.CommittedAt.Add(time.Minute).UTC().Format(time.RFC3339Nano)}
 	require.NoError(t, f.runtime.client.Update(t.Context(), parent))
 	completionStep(t, f, c)
+	completionStep(t, f, c) // The same retry annotation must observe the same request.
+	require.NoError(t, f.runtime.client.Get(t.Context(), f.runtime.key, parent))
+	assert.Nil(t, meta.FindStatusCondition(parent.Status.PostgresMajorUpgradeStatus[0].Conditions, mvutypes.ConditionMajorUpgradeRetryableFailure), "new pending request clears stale failure guidance")
+	assert.NotContains(t, meta.FindStatusCondition(f.status().Conditions, mvutypes.ConditionRetryAvailable).Message, firstName)
 	backups := &cnpgv1.BackupList{}
 	require.NoError(t, f.runtime.reader.List(t.Context(), backups))
 	require.Len(t, backups.Items, 2)
@@ -313,6 +348,86 @@ func TestCompletionBackupRetryPreservesFailedRequestAndPinsRecoveryAnchor(t *tes
 	completionStep(t, f, c)
 	require.NoError(t, f.runtime.reader.List(t.Context(), backups))
 	assert.Len(t, backups.Items, 2, "a verified recovery anchor cannot be replaced by a retry")
+	assert.NotContains(t, f.calls, "restore-blue")
+}
+
+func TestCompletionFailedReplacementKeepsRecordedRecoveryAnchor(t *testing.T) {
+	f, c, sql := completionFixture(t)
+	backup := waitForTargetBackup(t, f, c)
+	completeTargetBackup(t, f, backup)
+	sql.archived = true
+	completionStep(t, f, c)
+	anchor := f.status().Recoverability.DeepCopy()
+	require.Equal(t, backup.Name, *anchor.TargetBackupName)
+	require.NoError(t, f.runtime.client.Delete(t.Context(), backup))
+	completionStep(t, f, c) // Recreate the missing request under its recorded name.
+	require.NoError(t, f.runtime.reader.Get(t.Context(), client.ObjectKeyFromObject(backup), backup))
+	backup.Status.Phase, backup.Status.Error = cnpgv1.BackupPhaseFailed, diagnosticSecret
+	require.NoError(t, f.runtime.client.Update(t.Context(), backup))
+	for name, change := range map[string]func(*cnpgv1.BackupSpec){
+		"target": func(spec *cnpgv1.BackupSpec) { spec.Target = "prefer-standby" },
+		"plugin": func(spec *cnpgv1.BackupSpec) {
+			spec.PluginConfiguration = &cnpgv1.BackupPluginConfiguration{Name: "other", Parameters: map[string]string{"private": diagnosticSecret}}
+		},
+		"snapshot mode":    func(spec *cnpgv1.BackupSpec) { spec.Online = new(false) },
+		"snapshot options": func(spec *cnpgv1.BackupSpec) { spec.OnlineConfiguration = &cnpgv1.OnlineConfiguration{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := backup.DeepCopy()
+			change(&changed.Spec)
+			require.NoError(t, f.runtime.client.Update(t.Context(), changed))
+			out := completionStep(t, f, c)
+			assert.Contains(t, out.Report.Message, "request spec differs")
+			assert.NotContains(t, out.Report.Message, "delete")
+			assert.NotContains(t, out.Report.Message, diagnosticSecret)
+			actual := &cnpgv1.Backup{}
+			require.NoError(t, f.runtime.reader.Get(t.Context(), client.ObjectKeyFromObject(changed), actual))
+			assert.Equal(t, changed.Spec, actual.Spec)
+			assert.Equal(t, changed.Status, actual.Status)
+			assert.Equal(t, anchor, f.status().Recoverability)
+			assert.Zero(t, sql.sourceCalls)
+			backup.ResourceVersion = actual.ResourceVersion
+			require.NoError(t, f.runtime.client.Update(t.Context(), backup))
+		})
+	}
+	parent := &platformv1alpha1.PostgresCluster{}
+	require.NoError(t, f.runtime.reader.Get(t.Context(), f.runtime.key, parent))
+	parent.Annotations = map[string]string{mvutypes.AnnotationMajorUpgradeRetryAt: f.status().CommitReceipt.CommittedAt.Add(time.Minute).UTC().Format(time.RFC3339Nano)}
+	require.NoError(t, f.runtime.client.Update(t.Context(), parent))
+	restarted := *c
+	out := completionStep(t, f, &restarted)
+	assert.Equal(t, mvutypes.ReasonTargetBackupFailed, out.Report.Reason)
+	assert.Contains(t, out.Report.Message, backup.Namespace+"/"+backup.Name)
+	assert.Contains(t, out.Report.Message, "delete only that failed Backup")
+	assert.Contains(t, out.Report.Message, "same name")
+	assert.NotContains(t, out.Report.Message, mvutypes.AnnotationMajorUpgradeRetryAt)
+	assert.NotContains(t, out.Report.Message, diagnosticSecret)
+	require.NoError(t, f.runtime.reader.Get(t.Context(), f.runtime.key, parent))
+	failure := meta.FindStatusCondition(parent.Status.PostgresMajorUpgradeStatus[0].Conditions, mvutypes.ConditionMajorUpgradeRetryableFailure)
+	require.NotNil(t, failure)
+	assert.Equal(t, out.Report.Message, failure.Message)
+	assert.Equal(t, anchor, f.status().Recoverability)
+	assert.False(t, meta.IsStatusConditionTrue(f.status().Conditions, mvutypes.ConditionRetryAvailable))
+	assert.Zero(t, sql.sourceCalls, "failed recovery evidence must block source teardown")
+	// Follow the published action: repair the backend, delete only the failed
+	// owned replacement, then let reconciliation recreate and verify that name.
+	require.NoError(t, f.runtime.client.Delete(t.Context(), backup))
+	completionStep(t, f, &restarted)
+	backups := &cnpgv1.BackupList{}
+	require.NoError(t, f.runtime.reader.List(t.Context(), backups))
+	require.Len(t, backups.Items, 1)
+	backup = &backups.Items[0]
+	require.Equal(t, *anchor.TargetBackupName, backup.Name)
+	completeTargetBackup(t, f, backup)
+	sql.archived = false
+	completionStep(t, f, &restarted)
+	assert.Zero(t, sql.sourceCalls, "a replacement must pass WAL verification too")
+	sql.archived = true
+	out = completionStep(t, f, &restarted)
+	assert.NotEqual(t, mvutypes.ReasonTargetBackupFailed, out.Report.Reason)
+	assert.Equal(t, anchor, f.status().Recoverability)
+	assert.Positive(t, sql.sourceCalls)
+	assert.NotContains(t, f.calls, "restore-blue")
 }
 
 type failingBackupHandoff struct{ calls int }
