@@ -45,7 +45,7 @@ func TestCandidateBaselineReusesReadOnlyPreflightInventory(t *testing.T) {
 
 	err = verifier.VerifySourceBaseline(t.Context(), source, databases, &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt-1"})
 	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
-	assert.Contains(t, err.Error(), "large objects", "candidate verification must rerun the unsupported-object preflight check")
+	assert.Contains(t, err.Error(), "relation without replica identity: public.orders", "candidate verification must rerun the unsupported-object preflight check")
 }
 
 func TestCandidateBaselineAcceptsUnchangedPreparedSource(t *testing.T) {
@@ -400,7 +400,12 @@ func (c sourceInventoryConn) Query(_ context.Context, sql string, args ...any) (
 		return &sourceInventoryRows{}, nil
 	case strings.Contains(sql, "SELECT EXISTS (SELECT 1 FROM pg_namespace"):
 		return &sourceInventoryRows{values: []any{false}}, nil
-	case strings.Contains(sql, "pg_largeobject_metadata"):
+	case sql == unsupportedObjectNamesSQL:
+		if c.unsupported {
+			return &sourceInventoryRows{values: []any{"relation without replica identity: public.orders"}}, nil
+		}
+		return &sourceInventoryRows{}, nil
+	case sql == unsupportedDatabaseObjectsSQL:
 		return &sourceInventoryRows{values: []any{c.unsupported}}, nil
 	case strings.Contains(sql, "SELECT format('%I.%I', n.nspname, c.relname)"):
 		return &sourceInventoryRows{}, nil
