@@ -15,11 +15,6 @@ if [[ -z "${GCR_REPOSITORY}" ]]; then
   export GCR_REPOSITORY="${PRIVATE_REGISTRY}"
 fi
 
-if [[ -z "${GKE_CLUSTER_K8_VERSION}" ]]; then
-  echo "GKE_CLUSTER_K8_VERSION not set. Changing to 1.36"
-  export GKE_CLUSTER_K8_VERSION="1.36"
-fi
-
 function deleteCluster() {
   cluster_location=$(gcloud container clusters list \
     --project "${GCP_PROJECT_ID}" \

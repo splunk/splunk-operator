@@ -47,6 +47,63 @@
   ],
   "customManagers": [
     {
+      "description": "Track managed EKS releases for the disposable test cluster minor",
+      "customType": "regex",
+      "managerFilePatterns": ["/^test\\/env\\.sh$/"],
+      "matchStrings": [
+        "\\$\\{EKS_CLUSTER_K8_VERSION:=(?<currentValue>\\d+\\.\\d+)\\}"
+      ],
+      "depNameTemplate": "amazon-eks",
+      "datasourceTemplate": "endoflife-date",
+      "versioningTemplate": "semver-coerced"
+    },
+    {
+      "description": "Track managed GKE releases for the disposable test cluster minor",
+      "customType": "regex",
+      "managerFilePatterns": ["/^test\\/env\\.sh$/"],
+      "matchStrings": [
+        "\\$\\{GKE_CLUSTER_K8_VERSION:=(?<currentValue>\\d+\\.\\d+)\\}"
+      ],
+      "depNameTemplate": "google-kubernetes-engine",
+      "datasourceTemplate": "endoflife-date",
+      "versioningTemplate": "semver-coerced"
+    },
+    {
+      "description": "Track supported AKS releases for the disposable test cluster version",
+      "customType": "regex",
+      "managerFilePatterns": ["/^test\\/env\\.sh$/"],
+      "matchStrings": [
+        "\\$\\{AKS_CLUSTER_K8_VERSION:=(?<currentValue>\\d+\\.\\d+)\\}"
+      ],
+      "depNameTemplate": "azure-kubernetes-service",
+      "datasourceTemplate": "endoflife-date",
+      "versioningTemplate": "semver-coerced"
+    },
+    {
+      "description": "Track the eksctl binary used to provision EKS test clusters",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.env$/"],
+      "matchStrings": [
+        "(?:^|\\r?\\n)EKSCTL_VERSION=(?<currentValue>v\\d+\\.\\d+\\.\\d+)(?:\\r?\\n|$)"
+      ],
+      "depNameTemplate": "eksctl",
+      "packageNameTemplate": "eksctl-io/eksctl",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    },
+    {
+      "description": "Track the kubectl binary used in CI",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.env$/"],
+      "matchStrings": [
+        "(?:^|\\r?\\n)KUBECTL_VERSION=(?<currentValue>v\\d+\\.\\d+\\.\\d+)(?:\\r?\\n|$)"
+      ],
+      "depNameTemplate": "kubectl",
+      "packageNameTemplate": "kubernetes/kubernetes",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    },
+    {
       "customType": "regex",
       "managerFilePatterns": [
         "/^gitlab-ci\\/includes\\/scs-deploy\\.yml$/",
@@ -128,9 +185,14 @@
     },
     {
       "matchPackageNames": [
+        "!amazon-eks",
+        "!azure-kubernetes-service",
         "!cert-manager",
         "!github.com/cert-manager/cert-manager",
-        "!cert-manager/cert-manager"
+        "!cert-manager/cert-manager",
+        "!eksctl-io/eksctl",
+        "!google-kubernetes-engine",
+        "!kubernetes/kubernetes"
       ],
       "matchUpdateTypes": ["patch", "minor"],
       "automerge": true,
@@ -138,6 +200,41 @@
         "dependency-update",
         "auto-merge-enabled"
       ]
+    },
+    {
+      "description": "Review EKS cluster minor bumps after cloud availability and smoke validation",
+      "matchDatasources": ["endoflife-date"],
+      "matchPackageNames": ["amazon-eks"],
+      "extractVersion": "^(?<version>\\d+\\.\\d+)(?:-eks-\\d+)?$",
+      "automerge": false
+    },
+    {
+      "description": "Review GKE cluster minor bumps after zone availability and smoke validation",
+      "matchDatasources": ["endoflife-date"],
+      "matchPackageNames": ["google-kubernetes-engine"],
+      "extractVersion": "^(?<version>\\d+\\.\\d+)",
+      "automerge": false
+    },
+    {
+      "description": "Review AKS cluster version bumps after region availability and smoke validation",
+      "matchDatasources": ["endoflife-date"],
+      "matchPackageNames": ["azure-kubernetes-service"],
+      "extractVersion": "^(?<version>\\d+\\.\\d+)(?:\\.\\d+)?$",
+      "automerge": false
+    },
+    {
+      "description": "Review eksctl updates against the EKS version used by CI",
+      "matchDatasources": ["github-releases"],
+      "matchPackageNames": ["eksctl-io/eksctl"],
+      "automerge": false
+    },
+    {
+      "description": "Review kubectl updates against the versions used by CI clusters",
+      "matchDatasources": ["github-releases"],
+      "matchPackageNames": ["kubernetes/kubernetes"],
+      "matchDepNames": ["kubectl"],
+      "separateMinorPatch": true,
+      "automerge": false
     },
     {
         "matchPackageNames": ["github.com/cloudnative-pg/cloudnative-pg"],
