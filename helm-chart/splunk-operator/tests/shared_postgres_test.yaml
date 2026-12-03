@@ -58,13 +58,13 @@ tests:
       - equal: {path: spec.postgresVersion, value: "18"}
       - equal:
           path: 'spec.images.postgresql["17"]'
-          value: registry-1.docker.io/splunk/postgresok-postgresql:17.12-splunk.4-ci.e3f9db841236@sha256:60301caf5317a74aaa2d5847fcd329da9d532419e08b70aefb2794d82c1c8bce
+          value: registry-1.docker.io/splunk/postgresok-postgresql:17.12-splunk.4-ci.4591179d9060@sha256:9a82a35a8647069b0b76a97e6f412710e7ec355d9fec372c04b3c7e15f661afd
       - equal:
           path: 'spec.images.postgresql["18"]'
-          value: registry-1.docker.io/splunk/postgresok-postgresql:18.1-splunk.4-ci.e3f9db841236@sha256:70d8e6c26d459bf5ad8821b815a3a594997e0d7bca7f4e9364ede8e34a683881
+          value: registry-1.docker.io/splunk/postgresok-postgresql:18.7-splunk.5-ci.4591179d9060@sha256:a7b07b5ecf967140687460feef00a6c6a35f08f848247c07290fa22a100797f2
       - equal:
           path: spec.images.pgbouncer
-          value: registry-1.docker.io/splunk/postgresok-pgbouncer:pgbouncer-1-26-0-splunk.4-ci.e3f9db841236@sha256:f8af01929141923be0c77ad27ce83099eff305a921717c396bf5e7817ef1c4e2
+          value: registry-1.docker.io/splunk/postgresok-pgbouncer:pgbouncer-1-26-0-splunk.4-ci.4591179d9060@sha256:899a39062ea0e804455fdf7329afa4d5df92fb608498ac98a4c44b3755cab775
   - it: passes storage resources and scheduling to the class
     set:
       sharedPostgres.storageClass: encrypted
