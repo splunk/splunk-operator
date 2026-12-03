@@ -179,6 +179,11 @@ test-testenv: setup/ginkgo ## Run Ginkgo tests for shared integration-test helpe
 test-noah-framework: setup/ginkgo ## Discover the attached Noah Ginkgo suite without requiring a cluster.
 	"$(GOBIN)/ginkgo" --dry-run -v --trace ./test/noah
 
+.PHONY: test-rbac-authorization
+test-rbac-authorization: helm-dependencies kustomize setup-envtest ## Check rendered operator RBAC in an isolated envtest API server.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
+		SOK_RBAC_TEST_KUSTOMIZE=$(KUSTOMIZE) go test -count=1 -v ./test/authorization
+
 .PHONY: test-scs-sanity
 test-scs-sanity: ## Run cluster-free SCS sanity unit tests, skipping the live-cluster Ginkgo entry point.
 	KUBECONFIG=/dev/null go test -skip '^TestSCSSanity$$' ./test/scs_sanity/
