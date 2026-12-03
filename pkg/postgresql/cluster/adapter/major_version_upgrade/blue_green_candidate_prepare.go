@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
@@ -607,7 +608,7 @@ func (p *BlueGreenCandidatePreparer) buildCandidateSubscription(candidateName, d
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: p.key.Namespace, Labels: map[string]string{blueGreenAttemptLabel: attemptID}, OwnerReferences: p.ownerReferences()},
 		Spec: cnpgv1.SubscriptionSpec{
 			ClusterRef: candidateRef(candidateName), Name: name, DBName: databaseName,
-			Parameters:      map[string]string{"copy_data": "true", "create_slot": "true", "enabled": "true", "failover": "true", "slot_name": replicationSlotName(p.key.Name, databaseName)},
+			Parameters:      map[string]string{"copy_data": "true", "create_slot": "true", "enabled": "true", "failover": "true", "slot_name": attemptReplicationSlotName(p.key.Name, databaseName, attemptID)},
 			PublicationName: publicationName(p.key.Name, databaseName), PublicationDBName: databaseName,
 			ExternalClusterName: candidateSourceExternalClusterName, ReclaimPolicy: cnpgv1.SubscriptionReclaimDelete,
 		},
@@ -731,7 +732,12 @@ func subscriptionName(clusterName, databaseName string) string {
 
 // PostgreSQL slot names have a stricter alphabet than Kubernetes object and
 // quoted SQL subscription names. Keep their identities separate.
-func replicationSlotName(clusterName, databaseName string) string {
-	digest := sha256.Sum256([]byte(clusterName + "/" + databaseName))
+func attemptReplicationSlotName(clusterName, databaseName string, attempt string) string {
+	identity := clusterName + "/" + databaseName
+	// Persisted older attempt IDs retain their original SQL/helper contracts.
+	if strings.HasPrefix(attempt, attemptSlotPrefix) {
+		identity += "/" + attempt
+	}
+	digest := sha256.Sum256([]byte(identity))
 	return fmt.Sprintf("sok_bg_%x", digest[:12])
 }

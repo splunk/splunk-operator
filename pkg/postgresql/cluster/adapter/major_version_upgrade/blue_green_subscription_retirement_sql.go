@@ -53,7 +53,7 @@ func (s *postgresSwitchoverSQL) RemoveSubscriptions(ctx context.Context, green *
 		if pod.UID == "" || !instancePodReady(&pod) {
 			return false, nil
 		}
-		conn, err := connectTeardownInstance(ctx, s.client, s.owner, green, pod.Status.PodIP, db.DatabaseName, connect)
+		conn, err := connectTeardownInstance(ctx, s.client, s.owner, green, pod, db.DatabaseName, connect)
 		if missingTeardownDatabase(err) {
 			continue
 		}
