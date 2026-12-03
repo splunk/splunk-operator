@@ -126,9 +126,7 @@ spec:
   readinessProbe:
 {{ toYaml .Values.standalone.readinessProbe | indent 4 }}
 {{- end }}
-{{- with .Values.standalone.storageLayout }}
-  storageLayout: {{ . | quote }}
-{{- end }}
+  storageLayout: {{ .Values.standalone.storageLayout | default "Separate" | quote }}
 {{- with .Values.standalone.singleVolumeStorageConfig }}
   singleVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
