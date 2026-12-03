@@ -27,6 +27,17 @@ Use the lowest level that can prove the behavior:
 `make test` is the combined package and controller test set. Do not use
 in-cluster E2E to prove behavior that unit or envtest coverage can establish.
 
+### Rendered operator RBAC
+
+`make test-rbac-authorization` renders the default namespace-scoped and
+cluster-scoped installs with both Helm and Kustomize. Each profile uses its own
+local envtest API server to check selected permissions for the rendered
+operator ServiceAccount, including cross-namespace Secret GET and all-namespace
+Secret LIST. The target requires Helm and jq and uses the repository's locked
+chart dependencies, Kustomize and envtest assets. The `helm-chart-tests` CI job
+runs this target. Controller denial and recovery specs run with
+`make test-integration`.
+
 ### Shared PostgreSQL Helm lifecycle
 
 Use `make helm-shared-postgresql-test` for the shared-cluster Helm lifecycle suite.
