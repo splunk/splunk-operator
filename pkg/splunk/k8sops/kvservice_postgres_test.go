@@ -63,6 +63,10 @@ func postgresDeploymentFixture(t *testing.T, custom bool) (*enterpriseApi.KVServ
 		pgconninfo.KeyClusterROEndpoint: "postgres-r.test.svc", pgconninfo.KeyPoolerROEndpoint: "postgres-pooler-ro.test.svc", pgconninfo.KeyPoolerRWEndpoint: "postgres-pooler-rw.test.svc", pgconninfo.KeyClusterRWEndpoint: "postgres-rw.test.svc", pgconninfo.KeyDefaultClusterPort: "5432", pgdatabase.ConfigMapKeyAdminUser: "kv-admin",
 	}}
 	admin := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg-admin", Namespace: cr.Namespace}, Data: map[string][]byte{"password": []byte("test-db-password")}}
+	if custom {
+		database.Status.Databases[0].AdminUserSecretRef.Key = "owner-password"
+		admin.Data = map[string][]byte{"owner-password": []byte("test-db-password")}
+	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr, database, connection, admin).Build()
 	return cr, database, c
 }
@@ -92,10 +96,17 @@ func TestKVServicePostgresDeploymentConfiguration(t *testing.T) {
 				assert.Equal(t, pgdatabase.ConfigMapKeyAdminUser, env[name].ValueFrom.ConfigMapKeyRef.Key)
 			}
 			for _, name := range []string{"KVSERVICE_DB_PASSWORD", "KVSERVICE_DB_SERVICE_PASSWORD"} {
-				require.NotNil(t, env[name].ValueFrom, name)
-				assert.Empty(t, env[name].Value, "credentials must remain Secret references")
-				assert.Equal(t, database.Status.Databases[0].AdminUserSecretRef, env[name].ValueFrom.SecretKeyRef)
+				assert.NotContains(t, env, name, "passwords must not enter the process environment")
 			}
+			assert.Equal(t, "/var/run/kvservice/service-password/password", env["KVSERVICE_CMPK_SERVICE_PASSWORD_FILE"].Value)
+			require.Len(t, deployment.Spec.Template.Spec.Volumes, 1)
+			volume := deployment.Spec.Template.Spec.Volumes[0]
+			require.NotNil(t, volume.Secret)
+			assert.Equal(t, "pg-admin", volume.Secret.SecretName)
+			assert.Equal(t, []corev1.KeyToPath{{Key: database.Status.Databases[0].AdminUserSecretRef.Key, Path: "password"}}, volume.Secret.Items)
+			require.NotNil(t, volume.Secret.DefaultMode)
+			assert.EqualValues(t, 0440, *volume.Secret.DefaultMode)
+			assert.Equal(t, []corev1.VolumeMount{{Name: volume.Name, MountPath: "/var/run/kvservice/service-password", ReadOnly: true}}, deployment.Spec.Template.Spec.Containers[0].VolumeMounts)
 			assert.NotContains(t, env, "KVSERVICE_SINGLE_TENANT_PASS4_SYMM_KEY")
 			assert.Len(t, deployment.Spec.Template.Annotations["enterprise.splunk.com/kvservice-postgres-config"], 64)
 			for _, key := range []string{"enterprise.splunk.com/kvservice-postgres-admin-secret"} {
@@ -108,6 +119,7 @@ func TestKVServicePostgresDeploymentConfiguration(t *testing.T) {
 			dependencies, ready, err := ResolveKVServiceSystemDependencies(t.Context(), c, cr, database, database.Status.Databases[0].Name)
 			require.NoError(t, err)
 			require.NotNil(t, ready)
+			assert.True(t, dependencies.ReadEndpointAvailable)
 			require.NoError(t, c.Delete(t.Context(), database))
 			snapshot, err := GetKVServiceDeploymentWithPostgresDependencies(t.Context(), c, cr, dependencies, nil)
 			require.NoError(t, err, "the validated snapshot must not reread the PostgresDatabase")

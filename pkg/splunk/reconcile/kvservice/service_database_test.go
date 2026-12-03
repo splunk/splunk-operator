@@ -86,14 +86,13 @@ func TestServiceDatabaseStartsWithoutTenantsAndIsolatesTenantFailures(t *testing
 			for tenant, namespace := range expected {
 				require.Equal(t, namespace, config.Data[tenant])
 			}
-			require.Len(t, dependencies.Volumes, 2+len(expected))
+			require.Len(t, dependencies.Volumes, 3+len(expected))
 			for _, env := range dependencies.Environment {
 				if env.Name == "KVSERVICE_CMPK_SERVICE_DATABASE" {
 					require.Equal(t, common.KVServiceSystemDatabase, env.Value)
 				}
-				if env.Name == "KVSERVICE_DB_SERVICE_PASSWORD" {
-					require.Equal(t, "kvservicesystem-owner", env.ValueFrom.SecretKeyRef.Name)
-				}
+				require.NotEqual(t, "KVSERVICE_DB_PASSWORD", env.Name)
+				require.NotEqual(t, "KVSERVICE_DB_SERVICE_PASSWORD", env.Name)
 			}
 			for _, status := range cr.Status.Tenants {
 				require.Equal(t, status.Name == "bravo", status.Ready)

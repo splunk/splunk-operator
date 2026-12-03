@@ -279,6 +279,18 @@ its schema independently and retries failures; an API request may also complete
 initialization. Service credentials are never used for tenant operations. Use a
 KVService image supporting independent startup and tenant-local credential retries.
 
+The system-database password is mounted read-only at
+`/var/run/kvservice/service-password/password` with mode `0440`, readable by the
+KVService pod's configured filesystem group. Only its path is passed through
+`KVSERVICE_CMPK_SERVICE_PASSWORD_FILE`; neither `KVSERVICE_DB_PASSWORD` nor
+`KVSERVICE_DB_SERVICE_PASSWORD` is injected. Tenant passwords keep their separate
+Secret-file mounts. Directory mounts allow projected Secret updates, and existing
+Secret watches and revision annotations continue to trigger managed rollouts.
+Use a KVService image with the matching CMP-K password-file support. CMP-K does
+not fall back to environment passwords when the file path is unset or invalid.
+Files do not prevent credentials from entering process memory; protect diagnostics
+and core dumps.
+
 ### Authentication-key rotation
 
 The generated `tenant-verification-keys` Secret holds at most two distinct
