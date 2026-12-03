@@ -102,6 +102,8 @@ func blueGreenAttemptID(intent mvutypes.Intent) (string, bool) {
 	return blueGreenAttemptIDFromHistory(intent)
 }
 
+const attemptSlotPrefix = "s2-"
+
 // The first matching history entry is authoritative, even when incomplete.
 func blueGreenAttemptIDFromHistory(intent mvutypes.Intent) (string, bool) {
 	for i := range slices.Backward(intent.State) {
@@ -118,7 +120,7 @@ func blueGreenAttemptIDFromHistory(intent mvutypes.Intent) (string, bool) {
 			if entry.BlueGreen.RearmedAt == nil {
 				return "", false
 			}
-			return uuid.NewString(), true
+			return attemptSlotPrefix + uuid.NewString(), true
 		}
 		if entry.BlueGreen.Blue == nil {
 			// A scheduling entry owns the attempt identity even if preflight
@@ -132,7 +134,7 @@ func blueGreenAttemptIDFromHistory(intent mvutypes.Intent) (string, bool) {
 		return "", false
 	}
 
-	return uuid.NewString(), true
+	return attemptSlotPrefix + uuid.NewString(), true
 }
 
 func stateWithBlueGreenRearm(entries []platformv1alpha1.PostgresMajorUpgradeStatus, intent mvutypes.Intent) ([]platformv1alpha1.PostgresMajorUpgradeStatus, bool) {

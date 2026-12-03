@@ -475,7 +475,24 @@ reconciliation resumes, and the frozen configuration and database definitions
 are released. Green is retained, fenced, for explicit cleanup; it is never
 reopened. Blue keeps the publisher settings described in
 [Prepare a candidate](#prepare-a-candidate) until that cleanup. A blocked step keeps the attempt in `Cancelling` and retries; the
-condition message names the step.
+condition message names the step. For source-slot blockers it also identifies
+the source instance, slot, and database.
+
+Cancellation checks every owned source instance, including a demoted primary.
+After publisher NOLOGIN and session shutdown, it retires inactive, persistent,
+unsynchronized slots bound to the new `s2-` attempt ID, even after Pod replacement.
+Older attempts retain their SQL contracts. For a legacy fixed name, the
+PostgreSQL owner must verify its database/plugin and that it is obsolete,
+inactive, persistent, and unsynchronized, then retire only that exact slot with
+`pg_drop_replication_slot` on that source. Cancellation resumes without editing
+status or recovery receipts. Standby copy slots block cancellation without a verified live,
+owned green system ID, even when the saved receipt does not match the slot.
+After primary cleanup, in-flight slot-sync worker transactions must drain before
+a fresh all-instance/copy-slot check. Ordinary reads never block this barrier.
+PostgreSQL manages synchronized copies. Active, temporary, physical, unrelated,
+and mismatched slots stay protected. Unreachable instances or changed Pod identities
+keep cancellation blocked. Precommit cleanup uses verified administrative access
+and resumes from SQL state and durable receipts without a postcommit helper.
 
 The admission webhook rejects `cancel: true` after Endpoint Committed. If a
 cancel races the commit, the operator ignores it and continues toward green.

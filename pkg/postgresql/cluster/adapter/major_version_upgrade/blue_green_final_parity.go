@@ -115,18 +115,18 @@ func (s *postgresSwitchoverSQL) verifyStreamAt(ctx context.Context, source, targ
 	ready := true
 	for i := range status.DatabaseReplication {
 		r := &status.DatabaseReplication[i]
-		subscription, copyComplete, err := v.subscriptionState(ctx, target, r.DatabaseName, lsn)
+		subscription, copyComplete, err := v.subscriptionState(ctx, target, r.DatabaseName, lsn, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
-		slots, slotReady, err := v.slotState(ctx, source, r.DatabaseName, lsn, instances, pods)
+		slots, slotReady, err := v.slotState(ctx, source, r.DatabaseName, lsn, instances, pods, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
 		r.SubscriptionHealthy, r.InitialCopyComplete, r.SlotHealthy, r.ReplicaSlots = new(subscription), new(copyComplete), new(slotReady), slots
 		ready = ready && subscription && copyComplete && slotReady
 	}
-	inventory, err := v.verifySourceSlotInventory(ctx, source, databases)
+	inventory, err := v.verifySourceSlotInventory(ctx, source, databases, status.AttemptID)
 	return err == nil && ready && inventory, err
 }
 
@@ -273,7 +273,7 @@ func (s *postgresSwitchoverSQL) verifySupportedObjects(ctx context.Context, conn
 		}
 	} else {
 		var valid bool
-		err = queryOne(ctx, conn, &valid, cutoverSubscriptionInventorySQL, subscriptionName(s.logicalName, db.name), replicationSlotName(s.logicalName, db.name))
+		err = queryOne(ctx, conn, &valid, cutoverSubscriptionInventorySQL, subscriptionName(s.logicalName, db.name), attemptReplicationSlotName(s.logicalName, db.name, id.AttemptID))
 		if err != nil {
 			return err
 		}

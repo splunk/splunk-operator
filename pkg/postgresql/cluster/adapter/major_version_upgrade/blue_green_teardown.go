@@ -51,6 +51,9 @@ type teardownSQL interface {
 type teardownSlotInventory struct {
 	names, databases []string
 	systemID         string
+	role             string
+	attemptScoped    bool
+	subscriberKnown  bool
 }
 
 const teardownSubscriberAnnotation = "platform.splunk.com/blue-green-subscriber"
@@ -84,37 +87,12 @@ func NewBlueGreenReplicationTeardown(c client.Client, reader client.Reader, key 
 // RemoveReplication removes Subscriptions, Publications, blue slots, and
 // green's replication source, in that order.
 func (t *BlueGreenReplicationTeardown) RemoveReplication(ctx context.Context, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
-	if err := t.validate(status); err != nil {
-		return false, err
-	}
-	blue, ready, err := t.blue(ctx, status)
+	stage, ready, err := t.prepareSourceTeardown(ctx, status)
 	if err != nil || !ready {
 		return false, err
 	}
-	green, err := t.AttemptGreen(ctx, status)
-	if err != nil {
-		return false, err
-	}
-	if green == nil && status.Green != nil {
-		gone, err := t.greenInstancesGone(ctx, status)
-		if err != nil || !gone {
-			return false, err
-		}
-	}
-	// CNPG resolves SQL finalizer targets by name, not UID. Retain SQL before
-	// deletion and clean blue ourselves; a delayed finalizer cannot touch a
-	// replacement environment. Green's SQL is removed with green at cleanup.
-	var slots teardownSlotInventory
-	if blue != nil {
-		var recorded bool
-		slots, recorded, err = t.sourceSlotInventory(ctx, status, green)
-		if err != nil || recorded {
-			return false, err
-		}
-		if err := t.sql.StopReplication(ctx, blue, replicationRoleName(status.AttemptID), slots.names); err != nil {
-			return false, err
-		}
-	}
+	blue, green, slots := stage.blue, stage.green, stage.slots
+	// Retain CNPG finalizers until SQL can be retired against exact identities.
 	subscriptionsGone, err := t.deleteOwned(ctx, &cnpgv1.SubscriptionList{}, status, func(object client.Object) error {
 		if green != nil {
 			return t.releaseRetainedFinalizer(ctx, object, cnpgutils.SubscriptionFinalizerName)
@@ -213,6 +191,49 @@ func (t *BlueGreenReplicationTeardown) sourceSlotInventory(ctx context.Context, 
 	return inventory, true, nil
 }
 
+// prepareSourceTeardown shares identity checks and publisher shutdown between
+// replication removal and the final credential-deletion confirmation pass.
+type sourceTeardown struct {
+	blue, green *cnpgv1.Cluster
+	slots       teardownSlotInventory
+}
+
+func (t *BlueGreenReplicationTeardown) prepareSourceTeardown(ctx context.Context, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (sourceTeardown, bool, error) {
+	var stage sourceTeardown
+	if err := t.validate(status); err != nil {
+		return stage, false, err
+	}
+	var err error
+	var ready bool
+	stage.blue, ready, err = t.blue(ctx, status)
+	if err != nil || !ready {
+		return stage, false, err
+	}
+	stage.green, err = t.AttemptGreen(ctx, status)
+	if err != nil {
+		return stage, false, err
+	}
+	if stage.green == nil && status.Green != nil {
+		gone, err := t.greenInstancesGone(ctx, status)
+		if err != nil || !gone {
+			return stage, false, err
+		}
+	}
+	if stage.blue == nil {
+		return stage, true, nil
+	}
+	var recorded bool
+	stage.slots, recorded, err = t.sourceSlotInventory(ctx, status, stage.green)
+	if err != nil || recorded {
+		return stage, false, err
+	}
+	stage.slots.role = replicationRoleName(status.AttemptID)
+	stage.slots.attemptScoped = strings.HasPrefix(status.AttemptID, attemptSlotPrefix)
+	stage.slots.subscriberKnown = stage.green != nil && stage.green.Status.SystemID != ""
+	err = t.sql.StopReplication(ctx, stage.blue, stage.slots.role, stage.slots.names)
+	return stage, err == nil, err
+}
+
 // A missing Cluster alone does not prove that its old instances stopped.
 // Wait for every pod owned by the exact recorded UID, including terminating
 // and unready pods. Preserve finalizers belonging to other controllers.
@@ -306,22 +327,12 @@ func (t *BlueGreenReplicationTeardown) RemoveCredentials(ctx context.Context, st
 	if len(subscriptions.Items) > 0 {
 		return false, fmt.Errorf("%w: attempt credentials cannot be removed while a logical subscription remains", mvutypes.ErrUpgradeFlowFailed)
 	}
-	blue, ready, err := t.blue(ctx, status)
+	stage, ready, err := t.prepareSourceTeardown(ctx, status)
 	if err != nil || !ready {
 		return false, err
 	}
+	blue, slots := stage.blue, stage.slots
 	if blue != nil {
-		green, err := t.AttemptGreen(ctx, status)
-		if err != nil {
-			return false, err
-		}
-		slots, recorded, err := t.sourceSlotInventory(ctx, status, green)
-		if err != nil || recorded {
-			return false, err
-		}
-		if err := t.sql.StopReplication(ctx, blue, replicationRoleName(status.AttemptID), slots.names); err != nil {
-			return false, err
-		}
 		if gone, err := t.sql.RemoveSourceSlots(ctx, blue, slots); err != nil || !gone {
 			return false, err
 		}
@@ -462,7 +473,7 @@ func (t *BlueGreenReplicationTeardown) validateReplicationObject(status *platfor
 			greenName = status.Green.Ref.Name
 		}
 		valid = resource.Spec.ClusterRef.Name == greenName && slices.Contains(t.databaseNames(status), resource.Spec.DBName) &&
-			resource.Spec.Name == subscriptionName(t.key.Name, resource.Spec.DBName) && resource.Spec.Parameters["slot_name"] == replicationSlotName(t.key.Name, resource.Spec.DBName)
+			resource.Spec.Name == subscriptionName(t.key.Name, resource.Spec.DBName) && resource.Spec.Parameters["slot_name"] == attemptReplicationSlotName(t.key.Name, resource.Spec.DBName, status.AttemptID)
 	}
 	if !valid {
 		return fmt.Errorf("%w: %T %s does not match the recorded replication inventory", mvutypes.ErrUpgradeFlowFailed, object, object.GetName())
@@ -556,7 +567,7 @@ func (t *BlueGreenReplicationTeardown) databaseNames(status *platformv1alpha1.Po
 func (t *BlueGreenReplicationTeardown) slotNames(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) []string {
 	names := make([]string, 0, len(status.DatabaseReplication))
 	for _, database := range status.DatabaseReplication {
-		names = append(names, replicationSlotName(t.key.Name, database.DatabaseName))
+		names = append(names, attemptReplicationSlotName(t.key.Name, database.DatabaseName, status.AttemptID))
 	}
 	return names
 }
