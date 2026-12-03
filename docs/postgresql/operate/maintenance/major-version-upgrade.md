@@ -86,7 +86,11 @@ procedure in this document describes the default in-place `pgUpgrade` strategy.
 
 Before the upgrade starts, the operator must establish rollback capability. This usually means a valid backup or recovery artifact exists for the old PostgreSQL major version.
 
-If rollback capability is not ready, the upgrade remains in `PreUpgradeBackup` and retries while the backup is pending or temporarily unavailable. If a CNPG Backup reaches a failed state, the operator records a terminal failure; after correcting the cause, delete the failed backup object for that gate and request a one-time retry.
+If rollback capability is not ready, the upgrade remains in `PreUpgradeBackup` and retries while the backup is pending or temporarily unavailable. A failed backup gate records a terminal failure. Credential repair alone does not reset an immutable failed request.
+
+For a `blueGreen` source-backup failure, status names the failed Backup. Correct the cause, verify its ownership and request spec, delete only that failed request, then request a one-time retry. In-place `pgUpgrade` reports `UpgradeFlowFailed` without naming the Backup in status: find the failed request in the operator logs or list CNPG Backups in the cluster namespace (`kubectl get backups.postgresql.cnpg.io -n <namespace>`) and inspect the owner reference, `spec.cluster.name`, request spec, and failed phase before deleting the exact failed request and retrying.
+
+For a committed `blueGreen` target-backup failure, retain the failed request and request a fresh target Backup with a newer retry timestamp. Green remains authoritative; whole-attempt retry is unavailable. See [Retry after a failure](blue-green-upgrade.md#retry-after-a-failure) for the distinct prerequisite, source-backup, and target-backup actions.
 
 Terminal failures are different. If the operator records a terminal `Failed` condition, it will not retry automatically until an operator explicitly requests retry.
 

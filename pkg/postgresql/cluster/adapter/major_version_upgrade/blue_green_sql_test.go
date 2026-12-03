@@ -63,6 +63,7 @@ func TestBlueGreenSQLAgainstPostgres(t *testing.T) {
 	pgconn, err := pgx.Connect(t.Context(), dsn)
 	require.NoError(t, err)
 	defer pgconn.Close(t.Context())
+	t.Logf("PostgreSQL %s", pgconn.PgConn().ParameterStatus("server_version"))
 	conn := livePreflightSQLConn{Conn: pgconn}
 
 	suffix := time.Now().UnixNano()
@@ -86,6 +87,72 @@ func TestBlueGreenSQLAgainstPostgres(t *testing.T) {
 	_, err = pgconn.Exec(t.Context(), "CREATE DATABASE "+pginfra.QuoteIdentifier(database))
 	require.NoError(t, err)
 	defer func() { _, _ = pgconn.Exec(t.Context(), "DROP DATABASE IF EXISTS "+pginfra.QuoteIdentifier(database)) }()
+	t.Run("prerequisite diagnostics", func(t *testing.T) {
+		config := pgconn.Config().Copy()
+		config.Database = database
+		db, err := pgx.ConnectConfig(t.Context(), config)
+		require.NoError(t, err)
+		defer db.Close(t.Context())
+		conn := livePreflightSQLConn{Conn: db}
+		check := func(want ...string) {
+			t.Helper()
+			var unsupported bool
+			require.NoError(t, queryOne(t.Context(), conn, &unsupported, unsupportedDatabaseObjectsSQL))
+			assert.Equal(t, len(want) > 0, unsupported, "the final-parity boolean contract must match the named inventory")
+			names, err := queryStrings(t.Context(), conn, unsupportedObjectNamesSQL)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, names)
+		}
+		check()
+		_, err = db.Exec(t.Context(), `CREATE TABLE public.deferred_identity (id integer PRIMARY KEY DEFERRABLE)`)
+		require.NoError(t, err)
+		check("relation without replica identity: public.deferred_identity")
+		_, err = db.Exec(t.Context(), `ALTER TABLE public.deferred_identity DROP CONSTRAINT deferred_identity_pkey, ADD PRIMARY KEY (id)`)
+		require.NoError(t, err)
+		check()
+		_, err = db.Exec(t.Context(), `CREATE TABLE public.index_identity (id integer NOT NULL);
+CREATE UNIQUE INDEX identity_index ON public.index_identity (id);
+ALTER TABLE public.index_identity REPLICA IDENTITY USING INDEX identity_index;`)
+		require.NoError(t, err)
+		check()
+		_, err = db.Exec(t.Context(), `DROP INDEX public.identity_index`)
+		require.NoError(t, err)
+		check("relation without replica identity: public.index_identity")
+		_, err = db.Exec(t.Context(), `ALTER TABLE public.index_identity REPLICA IDENTITY FULL`)
+		require.NoError(t, err)
+		check()
+		_, err = db.Exec(t.Context(), `CREATE SCHEMA "Odd schema";
+CREATE TABLE "Odd schema"."Order "" items" (id integer, payload text);
+CREATE TABLE public.supported (id integer PRIMARY KEY);
+CREATE TABLE public.full_identity (id integer);
+ALTER TABLE public.full_identity REPLICA IDENTITY FULL;`)
+		require.NoError(t, err)
+		_, err = db.Exec(t.Context(), `INSERT INTO "Odd schema"."Order "" items" VALUES (1, $1)`, diagnosticSecret)
+		require.NoError(t, err)
+		identity := `relation without replica identity: "Odd schema"."Order "" items"`
+		check(identity)
+		_, err = db.Exec(t.Context(), `CREATE TABLE public.rls (id integer PRIMARY KEY);
+ALTER TABLE public.rls ENABLE ROW LEVEL SECURITY;
+CREATE MATERIALIZED VIEW public.summary AS SELECT 1 AS id;`)
+		require.NoError(t, err)
+		var oid uint32
+		require.NoError(t, db.QueryRow(t.Context(), "SELECT lo_create(0)").Scan(&oid))
+		check(identity, "row-level security relation: public.rls", "materialized view: public.summary", fmt.Sprintf("large object OID: %d", oid))
+		for i := range 6 {
+			_, err = db.Exec(t.Context(), fmt.Sprintf("CREATE TABLE public.blocker_%d (id integer)", i))
+			require.NoError(t, err)
+		}
+		names, err := queryStrings(t.Context(), conn, unsupportedObjectNamesSQL)
+		require.NoError(t, err)
+		assert.Len(t, names, 5, "diagnostics must remain bounded for a large inventory")
+		err = (&postgresSourcePreflight{}).checkDatabaseObjects(t.Context(), conn, nil, database, "attempt")
+		report := mvutypes.ReportFromError(err)
+		assert.Equal(t, mvutypes.ReasonSourcePrerequisiteFailed, report.Reason)
+		assert.NotContains(t, report.Message, diagnosticSecret)
+		var payload string
+		require.NoError(t, db.QueryRow(t.Context(), `SELECT payload FROM "Odd schema"."Order "" items" WHERE id=1`).Scan(&payload))
+		assert.Equal(t, diagnosticSecret, payload, "inspection must preserve source rows")
+	})
 	_, err = pgconn.Exec(t.Context(), "ALTER DATABASE "+pginfra.QuoteIdentifier(database)+" WITH ALLOW_CONNECTIONS false")
 	require.NoError(t, err)
 	names, err := queryStrings(t.Context(), conn, sourceDatabasesSQL)

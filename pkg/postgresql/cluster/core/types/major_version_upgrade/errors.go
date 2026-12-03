@@ -90,6 +90,16 @@ func IsTerminalFlowFailure(err error) bool {
 	return errors.Is(err, ErrUpgradeFlowFailed) || errors.Is(err, ErrCandidateInvalid)
 }
 
+// ActionableFailure carries only vetted identifiers and remediation for status.
+// Dependency errors remain in Cause and must never be interpolated in Message.
+type ActionableFailure struct {
+	Cause           error
+	Reason, Message string
+}
+
+func (e *ActionableFailure) Error() string { return e.Message }
+func (e *ActionableFailure) Unwrap() error { return e.Cause }
+
 func ReportFromError(err error) reconciliationtypes.Report {
 	switch {
 	case err == nil:
@@ -183,20 +193,29 @@ func ReportFromError(err error) reconciliationtypes.Report {
 			Reason: ReasonRollbackCapabilityFailed, Message: reportMessageRollbackCapabilityUnavailable,
 			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrCandidateInvalid):
-		return reconciliationtypes.Report{
+		report := reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonCandidateRebuildRequired, Message: reportMessageCandidateRebuildRequired,
 			Retry: false, Sleep: new(reportSleepNone)}
+		if detail, ok := errors.AsType[*ActionableFailure](err); ok && detail.Reason == ReasonSourcePrerequisiteFailed {
+			report.Message = detail.Message + " " + report.Message
+		}
+		return report
 	case errors.Is(err, ErrCandidatePluginTimedOut):
 		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonCandidatePluginTimedOut, Message: "Green CNPG plugin startup did not recover before its deadline. Check the green Cluster and plugin logs, correct the dependency, then retry or cancel the attempt. Blue remains authoritative.",
 			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeFlowFailed):
-		return reconciliationtypes.Report{
+		report := reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUpgradeFlowFailed, Message: reportMessageUpgradeFlowFailed,
 			Retry: false, Sleep: new(reportSleepNone)}
+		if detail, ok := errors.AsType[*ActionableFailure](err); ok &&
+			(detail.Reason == ReasonSourcePrerequisiteFailed || detail.Reason == ReasonSourceBackupFailed) {
+			report.Reason, report.Message = detail.Reason, detail.Message
+		}
+		return report
 	case errors.Is(err, ErrUpgradeVerificationFailed):
 		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),

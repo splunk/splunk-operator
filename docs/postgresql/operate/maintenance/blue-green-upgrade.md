@@ -335,11 +335,16 @@ ambiguous canonical record never grants permission to restore blue. A receipt
 can recover an earlier commit; it cannot authorize the first green publication.
 
 A failed or delayed target backup or WAL check blocks teardown while green
-continues serving. Correct the backend first. If an immutable backup request
-has failed, set a newer `platform.splunk.com/major-upgrade-retry-at` timestamp
+continues serving. Correct the backend first. Before the controller records
+`recoverability.targetBackupName`, if an immutable backup request has failed,
+set a newer `platform.splunk.com/major-upgrade-retry-at` timestamp
 after the commit time to request a fresh backup within the same attempt. The
 operator preserves earlier requests and anchors. Once recoverability is verified,
-its anchor is fixed; later retry annotations do not replace it.
+its anchor is fixed; later retry annotations do not replace it. If the recorded
+Backup disappears and its replacement fails, verify ownership and the request
+spec, then delete only that exact failed Backup. Reconciliation recreates the
+same name and reverifies backup and WAL before allowing teardown. Keep the
+recorded name and recovery status unchanged.
 
 After recoverability is verified, Subscription retirement does not require a
 previously failed CNPG apply to succeed. The operator records Retain intent,
@@ -417,6 +422,33 @@ until you set a newer
 [`platform.splunk.com/major-upgrade-retry-at` timestamp](major-version-upgrade.md#retrying-after-terminal-failure).
 One timestamp authorizes at most one retry: if the retried attempt fails again,
 set a newer timestamp.
+
+Use the failure reason and exact resource name in status to choose the action:
+
+- `SourcePrerequisiteFailed`: status identifies the blocking database or
+  relation. Before blue is claimed, correct its `PostgresDatabase` management
+  or declaration, or configure a primary key or supported `REPLICA IDENTITY`,
+  then request a one-time attempt retry.
+  After blue is claimed, retry only rechecks unchanged frozen inputs; it
+  cannot authorize declaration or baseline changes. Cancel and complete
+  retained-environment cleanup before making those changes, then start a new
+  attempt. A rebuild-required attempt cannot be retried. Blue remains
+  authoritative, and the operator does not repair schema automatically.
+- `SourceBackupFailed`: correct backup configuration or credentials, verify
+  ownership of the exact failed source `Backup` named in status, delete only
+  that failed request, then request a one-time attempt retry. Credential repair
+  alone cannot reset an immutable failed request. `RetryAvailable=True` means
+  retry permission can be consumed; it does not mean the backup is healthy.
+- `TargetBackupFailed`: after Endpoint Committed, correct backup configuration
+  or credentials. Before `recoverability.targetBackupName` is recorded, set a
+  fresh RFC3339 retry timestamp later than commit.
+  For that retry, retain the failed target `Backup`; the operator creates a new
+  request. Green remains authoritative. `RetryAvailable=False` prohibits whole-attempt retry;
+  it does not prohibit this separate target-backup request before the anchor is
+  recorded. For a failed replacement of a recorded anchor, verify ownership and
+  the request spec and delete only that failed Backup so reconciliation
+  recreates the same name; keep the recorded anchor unchanged. Backup and WAL
+  verification still precede teardown. Never restore blue for this failure.
 
 A retry resumes from the earliest step whose durable evidence is still valid.
 Completed source preparation is not repeated, and the operator never reuses an

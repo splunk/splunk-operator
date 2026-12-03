@@ -21,11 +21,14 @@ import (
 	"errors"
 	"fmt"
 
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	cnpginfra "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	backuptypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/backup"
+	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,6 +68,14 @@ func (r *RollbackCapabilityAdapter) CreateBackup(ctx context.Context, intent mvu
 
 	// Backup names are deterministic per gate and source→target pair, making every reconcile idempotent
 	backupName := fmt.Sprintf("%s-%s", owner.Name, generateBackupName(intent))
+	req := backuptypes.BackupRequest{
+		Name:            backupName,
+		Namespace:       r.key.Namespace,
+		CNPGClusterName: r.key.Name,
+		Target:          "prefer-standby",
+		Method:          r.method,
+		PluginName:      r.pluginName,
+	}
 	result, found, err := r.backend.GetBackup(ctx, owner, backupName, r.key.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("observing rollback backup: %w", err)
@@ -88,18 +99,6 @@ func (r *RollbackCapabilityAdapter) CreateBackup(ctx context.Context, intent mvu
 				readinessErr,
 			)
 		}
-	}
-
-	req := backuptypes.BackupRequest{
-		Name:            backupName,
-		Namespace:       r.key.Namespace,
-		CNPGClusterName: r.key.Name,
-		Target:          "prefer-standby",
-		Method:          r.method,
-		PluginName:      r.pluginName,
-	}
-
-	if !found {
 		if _, err := r.backend.BackupNow(ctx, owner, req); err != nil {
 			return nil, fmt.Errorf("triggering rollback backup: %w", err)
 		}
@@ -113,7 +112,7 @@ func (r *RollbackCapabilityAdapter) CreateBackup(ctx context.Context, intent mvu
 		return nil, mvutypes.ErrBackupStatusMissing
 	}
 	if result.Failed {
-		return nil, fmt.Errorf("%w: rollback backup %s failed: %s", mvutypes.ErrUpgradeFlowFailed, backupName, result.Error)
+		return nil, r.rollbackBackupFailure(ctx, owner, intent, req, result)
 	}
 	if !result.Done {
 		return nil, mvutypes.ErrBackupStatusMissing
@@ -133,4 +132,32 @@ func (r *RollbackCapabilityAdapter) CreateBackup(ctx context.Context, intent mvu
 		BackupStatus: backupStatus,
 		BackupName:   backupName,
 	}, nil
+}
+
+func (r *RollbackCapabilityAdapter) rollbackBackupFailure(ctx context.Context, owner client.Object, intent mvutypes.Intent, req backuptypes.BackupRequest, result backuptypes.BackupResult) error {
+	if intent.Strategy != mvutypes.MajorUpgradeFlowBlueGreen {
+		return fmt.Errorf("%w: rollback backup %s failed: %s", mvutypes.ErrUpgradeFlowFailed, req.Name, result.Error)
+	}
+	// Re-read the immutable request before recommending deletion. The generic
+	// backend result omits target, plugin parameters, and snapshot overrides.
+	backup := &cnpgv1.Backup{}
+	if err := r.client.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: req.Name}, backup); err != nil {
+		return fmt.Errorf("verifying failed source Backup request: %w", err)
+	}
+	want := cnpgv1.BackupSpec{Cluster: cnpgv1.LocalObjectReference{Name: req.CNPGClusterName}, Target: cnpgv1.BackupTarget(req.Target), Method: cnpgv1.BackupMethodVolumeSnapshot}
+	switch req.Method {
+	case backuptypes.BackupMethodVolumeSnapshot:
+	case backuptypes.BackupMethodPlugin:
+		want.Method = cnpgv1.BackupMethodPlugin
+		if req.PluginName != "" {
+			want.PluginConfiguration = &cnpgv1.BackupPluginConfiguration{Name: req.PluginName}
+		}
+	default:
+		return fmt.Errorf("%w: failed source Backup method is unsupported", mvutypes.ErrUpgradeFlowFailed)
+	}
+	if !metav1.IsControlledBy(backup, owner) || backup.DeletionTimestamp != nil || backup.Status.Phase != cnpgv1.BackupPhaseFailed || !equality.Semantic.DeepEqual(backup.Spec, want) {
+		return fmt.Errorf("%w: failed source Backup identity differs from the expected request", mvutypes.ErrUpgradeFlowFailed)
+	}
+	return &mvutypes.ActionableFailure{Cause: mvutypes.ErrUpgradeFlowFailed, Reason: mvutypes.ReasonSourceBackupFailed,
+		Message: fmt.Sprintf("Source Backup %q failed. Correct its backup configuration/credentials, verify this is the attempt's owned failed request and delete only that failed Backup, then set a newer %s timestamp to retry once. Blue remains authoritative.", req.Namespace+"/"+req.Name, mvutypes.AnnotationMajorUpgradeRetryAt)}
 }

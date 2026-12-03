@@ -35,7 +35,6 @@ import (
 	cnpginfra "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -166,6 +165,9 @@ func (c *BlueGreenCompletion) pendingCompletion(status *platformv1alpha1.Postgre
 	if cause != nil {
 		out.Report.Reason = mvutypes.ReasonPostUpgradeBackupNotReady
 		out.Report.Message = fmt.Sprintf("%s: %v", message, cause)
+		if detail, ok := errors.AsType[*mvutypes.ActionableFailure](cause); ok && detail.Reason == mvutypes.ReasonTargetBackupFailed {
+			out.Report.Reason, out.Report.Message = detail.Reason, detail.Message
+		}
 	}
 	return out, nil
 }
@@ -461,29 +463,26 @@ func (c *BlueGreenCompletion) targetBackup(ctx context.Context, intent mvutypes.
 	if mvutypes.BlueGreenRecoverable(status) {
 		name = *status.Recoverability.TargetBackupName
 	}
-	cnpgMethod := cnpgv1.BackupMethodVolumeSnapshot
+	spec := cnpgv1.BackupSpec{Cluster: cnpgv1.LocalObjectReference{Name: green.Name}, Target: cnpgv1.BackupTargetPrimary, Method: cnpgv1.BackupMethodVolumeSnapshot}
 	if plugin != "" {
-		cnpgMethod = cnpgv1.BackupMethodPlugin
+		spec.Method, spec.PluginConfiguration = cnpgv1.BackupMethodPlugin, &cnpgv1.BackupPluginConfiguration{Name: plugin}
 	}
 	backup := &cnpgv1.Backup{}
 	err := s.reader.Get(ctx, client.ObjectKey{Namespace: s.key.Namespace, Name: name}, backup)
 	if apierrors.IsNotFound(err) {
 		backup = &cnpgv1.Backup{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.key.Namespace,
 			Labels: map[string]string{blueGreenAttemptLabel: intent.AttemptID}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(s.owner, platformv1alpha1.GroupVersion.WithKind("PostgresCluster"))}},
-			Spec: cnpgv1.BackupSpec{Cluster: cnpgv1.LocalObjectReference{Name: green.Name}, Target: cnpgv1.BackupTargetPrimary, Method: cnpgMethod}}
-		if plugin != "" {
-			backup.Spec.PluginConfiguration = &cnpgv1.BackupPluginConfiguration{Name: plugin}
-		}
+			Spec: spec}
 		return nil, s.client.Create(ctx, backup)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !backupBelongsToAttempt(backup, s.owner, intent.AttemptID) || backup.Spec.Cluster.Name != green.Name || !backupUsesBackend(backup, cnpgMethod, plugin) {
-		return nil, fmt.Errorf("workflow backup identity or backend differs from the committed attempt")
+	if !backupBelongsToAttempt(backup, s.owner, intent.AttemptID) || !reflect.DeepEqual(backup.Spec, spec) {
+		return nil, fmt.Errorf("target Backup %q identity or request spec differs from the committed attempt", backup.Namespace+"/"+name)
 	}
 	if backup.Status.Phase == cnpgv1.BackupPhaseFailed {
-		return nil, fmt.Errorf("target-major backup %q failed; correct its backend and set a newer post-commit %s timestamp to request a fresh backup", name, mvutypes.AnnotationMajorUpgradeRetryAt)
+		return nil, targetBackupFailure(backup, status)
 	}
 	if backup.Status.Phase != cnpgv1.BackupPhaseCompleted {
 		return nil, nil
@@ -497,13 +496,16 @@ func (c *BlueGreenCompletion) targetBackup(ctx context.Context, intent mvutypes.
 	return backup, nil
 }
 
+func targetBackupFailure(backup *cnpgv1.Backup, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	action := fmt.Sprintf("Correct its backup configuration/credentials and set a fresh %s RFC3339 timestamp later than the endpoint commit to request a new target Backup; retain the failed request.", mvutypes.AnnotationMajorUpgradeRetryAt)
+	if mvutypes.BlueGreenRecoverable(status) {
+		action = "The recorded recovery anchor is fixed; retry timestamps cannot replace it. Correct backup configuration/credentials, verify ownership and the request spec, then delete only that failed Backup. The operator recreates the same name and reverifies backup and WAL before teardown."
+	}
+	return &mvutypes.ActionableFailure{Cause: mvutypes.ErrUpgradeFlowFailed, Reason: mvutypes.ReasonTargetBackupFailed,
+		Message: fmt.Sprintf("Target-major Backup %q failed. %s Green remains authoritative; do not retry the whole attempt or restore blue.", backup.Namespace+"/"+backup.Name, action)}
+}
+
 // backupBelongsToAttempt checks ownership, attempt label, and deletion state.
 func backupBelongsToAttempt(backup *cnpgv1.Backup, owner *platformv1alpha1.PostgresCluster, attemptID string) bool {
 	return backup.DeletionTimestamp == nil && metav1.IsControlledBy(backup, owner) && backup.Labels[blueGreenAttemptLabel] == attemptID
-}
-
-// backupUsesBackend checks the backup method and plugin.
-func backupUsesBackend(backup *cnpgv1.Backup, method cnpgv1.BackupMethod, plugin string) bool {
-	configured := ptr.Deref(backup.Spec.PluginConfiguration, cnpgv1.BackupPluginConfiguration{})
-	return backup.Spec.Method == method && (plugin == "" || configured.Name == plugin)
 }
