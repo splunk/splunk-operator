@@ -85,6 +85,7 @@ func TestValidateKVServiceSpec(t *testing.T) {
 		"KVSERVICE_DB_SERVICE_USER",
 		"KVSERVICE_DB_PASSWORD",
 		"KVSERVICE_DB_SERVICE_PASSWORD",
+		"KVSERVICE_CMPK_SERVICE_PASSWORD_FILE",
 	} {
 		t.Run("reserved "+name, func(t *testing.T) {
 			candidate := cr.DeepCopy()

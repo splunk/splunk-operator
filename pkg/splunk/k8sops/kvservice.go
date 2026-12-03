@@ -152,7 +152,7 @@ func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.Control
 		}
 	}
 	configMapRef := corev1.LocalObjectReference{Name: info.ConfigMapRef.Name}
-	adminUserSecretRef := info.AdminUserSecretRef
+	passwordRuntime := resources.NewKVServiceServicePasswordRuntime(*info.AdminUserSecretRef)
 	env := []corev1.EnvVar{
 		{Name: "KVSERVICE_SINGLE_TENANT_K8S_MODE", Value: "true"},
 		{Name: "KVSERVICE_DB_HOST", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: primaryKey}}},
@@ -161,8 +161,6 @@ func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.Control
 		{Name: "KVSERVICE_SINGLE_TENANT_PRIMARY_PORT", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgconninfo.KeyDefaultClusterPort}}},
 		{Name: "KVSERVICE_DB_ROOT_USER", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgdatabase.ConfigMapKeyAdminUser}}},
 		{Name: "KVSERVICE_DB_SERVICE_USER", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: configMapRef, Key: pgdatabase.ConfigMapKeyAdminUser}}},
-		{Name: "KVSERVICE_DB_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: adminUserSecretRef}},
-		{Name: "KVSERVICE_DB_SERVICE_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: adminUserSecretRef}},
 	}
 	readEndpointAvailable := configMap.Data[replicaKey] != ""
 	if readEndpointAvailable {
@@ -172,7 +170,9 @@ func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.Control
 		)
 	}
 	return &KVServicePostgresDependencies{
-		Environment:             env,
+		Environment:             append(env, passwordRuntime.Environment...),
+		Volumes:                 passwordRuntime.Volumes,
+		VolumeMounts:            passwordRuntime.VolumeMounts,
 		ConfigHash:              hashKVServiceData(configMap.Data, primaryKey, replicaKey, pgconninfo.KeyDefaultClusterPort, pgdatabase.ConfigMapKeyAdminUser),
 		ReadEndpointAvailable:   readEndpointAvailable,
 		AdminUserSecretRevision: kvServiceSecretRevision(adminSecret, info.AdminUserSecretRef.Key),

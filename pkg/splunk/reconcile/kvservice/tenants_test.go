@@ -162,17 +162,21 @@ func TestTenantDeploymentUsesScopedCredentialsAndNoFixedRequestKey(t *testing.T)
 	dependencies, ready := postgres.dependencies, postgres.ready
 	require.NoError(t, err)
 	require.True(t, ready)
-	assert.Len(t, dependencies.VolumeMounts, 4)
-	var servicePasswordRef *corev1.SecretKeySelector
+	assert.Len(t, dependencies.VolumeMounts, 5)
+	var servicePasswordVolume *corev1.SecretVolumeSource
 	for _, env := range dependencies.Environment {
 		assert.NotEqual(t, "KVSERVICE_SINGLE_TENANT_PASS4_SYMM_KEY", env.Name)
-		if env.Name == "KVSERVICE_DB_SERVICE_PASSWORD" && env.ValueFrom != nil {
-			servicePasswordRef = env.ValueFrom.SecretKeyRef
+		assert.NotEqual(t, "KVSERVICE_DB_PASSWORD", env.Name)
+		assert.NotEqual(t, "KVSERVICE_DB_SERVICE_PASSWORD", env.Name)
+	}
+	for _, volume := range dependencies.Volumes {
+		if volume.Name == "cmpk-service-password" {
+			servicePasswordVolume = volume.Secret
 		}
 	}
-	require.NotNil(t, servicePasswordRef, "the reviewed service password setting must survive tenant resolution")
-	require.Equal(t, "kvservicesystem-owner", servicePasswordRef.Name)
-	require.Equal(t, "password", servicePasswordRef.Key)
+	require.NotNil(t, servicePasswordVolume, "the service password mount must survive tenant resolution")
+	require.Equal(t, "kvservicesystem-owner", servicePasswordVolume.SecretName)
+	require.Equal(t, []corev1.KeyToPath{{Key: "password", Path: "password"}}, servicePasswordVolume.Items)
 	encoded, err := json.Marshal(dependencies)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "alpha-db-password")
@@ -603,7 +607,7 @@ func TestTenantInvalidDiscoveryIsolatesOnlyAffectedTenantAndRecovers(t *testing.
 	dependencies, ready := postgres.dependencies, postgres.ready
 	require.NoError(t, err)
 	require.True(t, ready)
-	require.Len(t, dependencies.VolumeMounts, 3)
+	require.Len(t, dependencies.VolumeMounts, 4)
 	config := &corev1.ConfigMap{}
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "splunk-kvs2-kvservice-tenants"}, config))
 	require.Equal(t, map[string]string{"bravo": "ns-b"}, config.Data)

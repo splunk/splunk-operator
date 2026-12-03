@@ -73,6 +73,22 @@ type KVServiceTenantRuntime struct {
 	Environment  []corev1.EnvVar
 }
 
+// NewKVServiceServicePasswordRuntime mounts only the service database password.
+// A directory mount allows Kubernetes to project Secret updates without subPath.
+func NewKVServiceServicePasswordRuntime(secret corev1.SecretKeySelector) KVServiceTenantRuntime {
+	mode := int32(0440)
+	const name = "cmpk-service-password"
+	const directory = "/var/run/kvservice/service-password"
+	return KVServiceTenantRuntime{
+		Volumes: []corev1.Volume{{Name: name, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName: secret.Name, DefaultMode: &mode,
+			Items: []corev1.KeyToPath{{Key: secret.Key, Path: "password"}},
+		}}}},
+		VolumeMounts: []corev1.VolumeMount{{Name: name, MountPath: directory, ReadOnly: true}},
+		Environment:  []corev1.EnvVar{{Name: "KVSERVICE_CMPK_SERVICE_PASSWORD_FILE", Value: directory + "/password"}},
+	}
+}
+
 // NewKVServiceTenantRuntime builds membership, keyring and database password mounts.
 // Directory mounts allow runtime rereads after Kubernetes projects file updates.
 // Reconciliation also requests rollouts for membership and keyring changes.

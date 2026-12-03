@@ -434,8 +434,8 @@ func buildTenantRuntime(
 	runtime := resources.NewKVServiceTenantRuntime(membership, keyring.Name, splcommon.KVServiceSystemDatabase, credentials)
 	// Keep the service-database snapshot separate from the Deployment dependencies.
 	dependencies := *service
-	dependencies.Volumes = runtime.Volumes
-	dependencies.VolumeMounts = runtime.VolumeMounts
+	dependencies.Volumes = append(runtime.Volumes, service.Volumes...)
+	dependencies.VolumeMounts = append(runtime.VolumeMounts, service.VolumeMounts...)
 	dependencies.Environment = append(slices.Clone(service.Environment), runtime.Environment...)
 	hash := func(values []string) string {
 		digest := sha256.Sum256([]byte(strings.Join(values, "\n")))

@@ -211,8 +211,8 @@ func TestKVServiceReadinessAndConfigurationFailure(t *testing.T) {
 	assert.Equal(t, splcommon.KVServiceSystemDatabase, envValue(deployment.Spec.Template.Spec.Containers[0].Env, "KVSERVICE_CMPK_SERVICE_DATABASE"))
 	assert.Empty(t, envValue(deployment.Spec.Template.Spec.Containers[0].Env, "SPLUNK_HOME"))
 	assert.Empty(t, envValue(deployment.Spec.Template.Spec.Containers[0].Env, "SPLUNK_DEFAULTS_URL"))
-	assert.Len(t, deployment.Spec.Template.Spec.Volumes, 4, "tenant map, verification keys, and both tenant password Secrets must be restored")
-	assert.Len(t, deployment.Spec.Template.Spec.Containers[0].VolumeMounts, 4)
+	assert.Len(t, deployment.Spec.Template.Spec.Volumes, 5, "membership, verification keys, system and tenant password Secrets must be restored")
+	assert.Len(t, deployment.Spec.Template.Spec.Containers[0].VolumeMounts, 5)
 	for _, mount := range deployment.Spec.Template.Spec.Containers[0].VolumeMounts {
 		assert.NotEqual(t, "/mnt/splunk-secrets", mount.MountPath)
 	}

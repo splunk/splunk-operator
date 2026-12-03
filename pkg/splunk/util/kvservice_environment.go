@@ -18,6 +18,7 @@ var kvServiceManagedEnvironment = map[string]string{
 	"KVSERVICE_SINGLE_TENANT_K8S_MODE":            "Postgres",
 	"KVSERVICE_SINGLE_TENANT_PASS4_SYMM_KEY":      "Postgres",
 	"KVSERVICE_CMPK_SERVICE_DATABASE":             "Postgres",
+	"KVSERVICE_CMPK_SERVICE_PASSWORD_FILE":        "Postgres",
 	"KVSERVICE_CMPK_TENANT_MAP_DIR":               "Postgres",
 	"KVSERVICE_CMPK_TENANT_PASSWORD_DIR":          "Postgres",
 	"KVSERVICE_CMPK_TENANT_VERIFICATION_KEYS_DIR": "Postgres",
