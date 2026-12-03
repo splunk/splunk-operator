@@ -97,9 +97,7 @@ spec:
   readinessProbe:
 {{ toYaml .Values.monitoringConsole.readinessProbe | indent 4 }}
 {{- end }}
-{{- with .Values.monitoringConsole.storageLayout }}
-  storageLayout: {{ . | quote }}
-{{- end }}
+  storageLayout: {{ .Values.monitoringConsole.storageLayout | default "Separate" | quote }}
 {{- with .Values.monitoringConsole.singleVolumeStorageConfig }}
   singleVolumeStorageConfig:
 {{ toYaml . | indent 4 }}

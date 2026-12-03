@@ -73,9 +73,7 @@ spec:
   readinessProbe:
   {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- with .Values.ingestorCluster.storageLayout }}
-  storageLayout: {{ . | quote }}
-  {{- end }}
+  storageLayout: {{ .Values.ingestorCluster.storageLayout | default "Separate" | quote }}
   {{- with .Values.ingestorCluster.singleVolumeStorageConfig }}
   singleVolumeStorageConfig:
 {{ toYaml . | indent 4 }}

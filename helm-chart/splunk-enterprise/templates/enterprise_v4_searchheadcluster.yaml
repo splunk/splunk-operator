@@ -150,9 +150,7 @@ items:
     readinessProbe:
 {{ toYaml $.Values.searchHeadCluster.readinessProbe | indent 6 }}
   {{- end }}
-  {{- with $.Values.searchHeadCluster.storageLayout }}
-    storageLayout: {{ . | quote }}
-  {{- end }}
+    storageLayout: {{ $.Values.searchHeadCluster.storageLayout | default "Separate" | quote }}
   {{- with $.Values.searchHeadCluster.singleVolumeStorageConfig }}
     singleVolumeStorageConfig:
 {{ toYaml . | indent 6 }}
