@@ -1,0 +1,284 @@
+{
+  "manifest_type": "public-release",
+  "schema_version": 1,
+  "release": {
+    "created_at": "2026-12-03T09:43:12Z",
+    "version": "postgresok-fa0f736e-44515732"
+  },
+  "source": {
+    "ref": "main",
+    "commit": "fa0f736eb8f8974cff7215fa0299aa875cb790c5"
+  },
+  "artifacts": [
+    {
+      "id": "cloudnative-pg",
+      "kind": "image",
+      "version": "v1-30-1-splunk.3-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "a7a814f2c5a67412de95061190772f6f297727c2a6178b0f54fbf766b8d56a59",
+          "commit": "2a35abb4628f209d149825ef3c38011e0701ff2f",
+          "kind": "source-archive",
+          "ref": "v1.30.1",
+          "repository": "https://github.com/cloudnative-pg/cloudnative-pg"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/cloudnative-pg/0001-pin-grpc-1.83.2.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "3f3c27e2061551c924fa752aabab44057ad3293b3bc58bdb9cf1b36796419385"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/cloudnative-pg/0002-x-net-0.62.0.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "80ad93e3bfa744c709e8ea026267f50faec2beed89d45b99e6355f45dd33105b"
+        }
+      ],
+      "public": {
+        "digest": "sha256:d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e055da59ace4064bf20",
+        "reference": "registry-1.docker.io/splunk/postgresok-cnpg:v1-30-1-splunk.3-ci.4591179d9060@sha256:d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e055da59ace4064bf20"
+      }
+    },
+    {
+      "id": "postgresql-17",
+      "kind": "image",
+      "version": "17.12-splunk.4-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "fdd6056ff16a5ef679d160d5339465c8ab48036b29fe63b9fb1c40254dc8e555",
+          "commit": "702b3dc86d35bcc08c8e23cffa3c4d9fe9d32c85",
+          "kind": "source-archive",
+          "ref": "REL_17_12",
+          "repository": "https://github.com/postgres/postgres"
+        },
+        {
+          "commit": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "kind": "splcore-source",
+          "ref": "c54c55427325a089e5ebcf47ad89af50680c7e8e"
+        },
+        {
+          "commit": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "kind": "patch",
+          "path": "thirdparty/postgresql/postgresql-17.4-pgflex-path-env.patch",
+          "ref": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "sha256": "d1ec2860c230e428c239e37ebb8a2efe41b14d7ce3e75b93209107463b81d351"
+        },
+        {
+          "commit": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "kind": "patch",
+          "path": "thirdparty/postgresql/postgres-17.4-ldflags_sl.patch",
+          "ref": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "sha256": "c141c7a181b65c0d3f9612c96394a0cb63a93627d601d96988ea4e59c14d5a7c"
+        },
+        {
+          "commit": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "kind": "patch",
+          "path": "thirdparty/postgresql/postgresql-17.6-prefix_fix.patch",
+          "ref": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "sha256": "e2c0884f7759c4577d1c603452cf5cf264c4f0e177fbc162f38945d5366903f7"
+        },
+        {
+          "commit": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "kind": "patch",
+          "path": "thirdparty/postgresql/postgresql-17.7-tls13-guc.patch",
+          "ref": "c54c55427325a089e5ebcf47ad89af50680c7e8e",
+          "sha256": "dc2bb2c3e3bd3a5e03609898d7930e213aca09b613f55d2ac47ae39c78eca614"
+        }
+      ],
+      "public": {
+        "digest": "sha256:9a82a35a8647069b0b76a97e6f412710e7ec355d9fec372c04b3c7e15f661afd",
+        "reference": "registry-1.docker.io/splunk/postgresok-postgresql:17.12-splunk.4-ci.4591179d9060@sha256:9a82a35a8647069b0b76a97e6f412710e7ec355d9fec372c04b3c7e15f661afd"
+      }
+    },
+    {
+      "id": "postgresql-18",
+      "kind": "image",
+      "version": "18.7-splunk.5-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "45f3415b3de739c02d44e2f753867f20896412ba7856a145e6865dd96a73e2a4",
+          "commit": "f5c41f6681c910b3f69951bf6fb97c6d74605d25",
+          "kind": "source-archive",
+          "ref": "REL_18_7",
+          "repository": "https://github.com/postgres/postgres"
+        },
+        {
+          "archive_sha256": "fd3efd24c83786f90d3cc44e8493392d2dcfe402c898ea6157c20e820d91d7a0",
+          "commit": "0224d2c8916446aaf1d5ccc341ecf1083b68117d",
+          "kind": "build-recipe",
+          "ref": "0224d2c8916446aaf1d5ccc341ecf1083b68117d",
+          "repository": "https://github.com/cloudnative-pg/postgres-containers"
+        }
+      ],
+      "public": {
+        "digest": "sha256:a7b07b5ecf967140687460feef00a6c6a35f08f848247c07290fa22a100797f2",
+        "reference": "registry-1.docker.io/splunk/postgresok-postgresql:18.7-splunk.5-ci.4591179d9060@sha256:a7b07b5ecf967140687460feef00a6c6a35f08f848247c07290fa22a100797f2"
+      }
+    },
+    {
+      "id": "pgbouncer",
+      "kind": "image",
+      "version": "pgbouncer-1-26-0-splunk.4-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "de3f205627b418b581138c37d6d72b2999bf5401f6f5dbe30a4613e2f63b3f1d",
+          "commit": "7d38761c8f6c757238fde9f942cf9fe0cd272ae3",
+          "kind": "source-archive",
+          "ref": "pgbouncer_1_26_0",
+          "repository": "https://github.com/pgbouncer/pgbouncer"
+        }
+      ],
+      "public": {
+        "digest": "sha256:899a39062ea0e804455fdf7329afa4d5df92fb608498ac98a4c44b3755cab775",
+        "reference": "registry-1.docker.io/splunk/postgresok-pgbouncer:pgbouncer-1-26-0-splunk.4-ci.4591179d9060@sha256:899a39062ea0e804455fdf7329afa4d5df92fb608498ac98a4c44b3755cab775"
+      }
+    },
+    {
+      "id": "plugin-barman-cloud",
+      "kind": "image",
+      "version": "v0-15-1-splunk.10-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "71784b3bb10c92e63f61048404a24b7754bcd383a9313588802189a5aced8368",
+          "commit": "6216b7dd552f389952d3de77712d9522a79d9548",
+          "kind": "source-archive",
+          "ref": "v0.15.1",
+          "repository": "https://github.com/cloudnative-pg/plugin-barman-cloud"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0001-x-net-0.62.0.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "ac2978de190050da69bc3f42606da0ede4dd5a75ae61bc559324882716af789d"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0002-otel-go-1.47.0.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "8313fdba5b117ca4c57697ea8b79f98632add730901691086ea3841df60607cd"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0003-pyasn1-0.6.5.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "c68ff4c3e61a893dbd188ccb5d181145354cf0d1f9fbe3177807090fa91b3fae"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0004-otel-python-1.45.2.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "009179e897e7a4c7b98daa8a560442eb8228f8f09b24f65a7ec85371222dcf9a"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0005-certifi-2026.11.20.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "95425f2131f195fad403d746ec128f7c095c3a94f9cd3b69a9aa69bb00fcb931"
+        }
+      ],
+      "public": {
+        "digest": "sha256:a2b31543f9d1f220a1225908061758df1dde17a642bdf05fafff67d54e0058df",
+        "reference": "registry-1.docker.io/splunk/postgresok-plugin-barman-cloud:v0-15-1-splunk.10-ci.4591179d9060@sha256:a2b31543f9d1f220a1225908061758df1dde17a642bdf05fafff67d54e0058df"
+      }
+    },
+    {
+      "id": "plugin-barman-cloud-sidecar",
+      "kind": "image",
+      "version": "v0-15-1-splunk.10-ci.4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "71784b3bb10c92e63f61048404a24b7754bcd383a9313588802189a5aced8368",
+          "commit": "6216b7dd552f389952d3de77712d9522a79d9548",
+          "kind": "source-archive",
+          "ref": "v0.15.1",
+          "repository": "https://github.com/cloudnative-pg/plugin-barman-cloud"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0001-x-net-0.62.0.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "ac2978de190050da69bc3f42606da0ede4dd5a75ae61bc559324882716af789d"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0002-otel-go-1.47.0.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "8313fdba5b117ca4c57697ea8b79f98632add730901691086ea3841df60607cd"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0003-pyasn1-0.6.5.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "c68ff4c3e61a893dbd188ccb5d181145354cf0d1f9fbe3177807090fa91b3fae"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0004-otel-python-1.45.2.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "009179e897e7a4c7b98daa8a560442eb8228f8f09b24f65a7ec85371222dcf9a"
+        },
+        {
+          "commit": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "kind": "patch",
+          "path": "patches/plugin-barman-cloud/0005-certifi-2026.11.20.patch",
+          "ref": "4591179d9060b126abb40eb0c82f81e70978ec06",
+          "sha256": "95425f2131f195fad403d746ec128f7c095c3a94f9cd3b69a9aa69bb00fcb931"
+        }
+      ],
+      "public": {
+        "digest": "sha256:97c5b015aea8882e8d571d100afcfb57f34412937e4fc9ecd1dbe2f5d247c956",
+        "reference": "registry-1.docker.io/splunk/postgresok-plugin-barman-cloud-sidecar:v0-15-1-splunk.10-ci.4591179d9060@sha256:97c5b015aea8882e8d571d100afcfb57f34412937e4fc9ecd1dbe2f5d247c956"
+      }
+    },
+    {
+      "id": "chart-cloudnative-pg",
+      "kind": "chart",
+      "version": "0.29.1-splunk.1.p44483704.g4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "2a145763fe09674f8f553bf4ca421bda25e702afdbc1b73bc457a8919424d8bc",
+          "commit": "effa01d9a7d6fa390712a83bbadad1784940f2f4",
+          "kind": "source-archive",
+          "ref": "cloudnative-pg-v0.29.1",
+          "repository": "https://github.com/cloudnative-pg/charts"
+        }
+      ],
+      "public": {
+        "digest": "sha256:09b9abdcf52957dd983e9e8f5a323173c68bfce7ac96ace6a673f9e2ae9b939d",
+        "reference": "registry-1.docker.io/splunk/postgresok-helm-cloudnative-pg:0.29.1-splunk.1.p44483704.g4591179d9060@sha256:09b9abdcf52957dd983e9e8f5a323173c68bfce7ac96ace6a673f9e2ae9b939d"
+      },
+      "package_sha256": "d0df5bac57a0051dc94911e21eb8b5f5320994ba61f472eb4e8376b6d4596ac1"
+    },
+    {
+      "id": "chart-barman-cloud",
+      "kind": "chart",
+      "version": "0.8.1-splunk.1.p44483704.g4591179d9060",
+      "sources": [
+        {
+          "archive_sha256": "3d680dafcec4c84a697cb76fdfbf6568319d75a7e846465c4dc6f56f1d67c887",
+          "commit": "7eed5c2f629adeb08d894a23ece1aa06225de15a",
+          "kind": "source-archive",
+          "ref": "plugin-barman-cloud-v0.8.1",
+          "repository": "https://github.com/cloudnative-pg/charts"
+        }
+      ],
+      "public": {
+        "digest": "sha256:3e1bf44e501a43c527e68478ac332db7225da3ddcb00d88ca8b559d2b1e3d6be",
+        "reference": "registry-1.docker.io/splunk/postgresok-helm-plugin-barman-cloud:0.8.1-splunk.1.p44483704.g4591179d9060@sha256:3e1bf44e501a43c527e68478ac332db7225da3ddcb00d88ca8b559d2b1e3d6be"
+      },
+      "package_sha256": "3cfe80d211a0d3b43ff336cac49543fd198e15da86fc7b74cda7fcf46e60a88c"
+    }
+  ]
+}
