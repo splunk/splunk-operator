@@ -245,11 +245,11 @@ func (v *postgresCandidateVerifier) VerifyReplication(ctx context.Context, sourc
 		if !found {
 			return false, fmt.Errorf("%w: no candidate replication status for database %q", mvutypes.ErrUpgradeFlowFailed, database.name)
 		}
-		subscriptionReady, copyComplete, err := v.subscriptionState(ctx, target, database.name, sourceLSN)
+		subscriptionReady, copyComplete, err := v.subscriptionState(ctx, target, database.name, sourceLSN, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
-		slots, slotsReady, err := v.slotState(ctx, source, database.name, sourceLSN, healthy, pods)
+		slots, slotsReady, err := v.slotState(ctx, source, database.name, sourceLSN, healthy, pods, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
@@ -260,7 +260,7 @@ func (v *postgresCandidateVerifier) VerifyReplication(ctx context.Context, sourc
 		ready = ready && subscriptionReady && copyComplete && slotsReady
 	}
 	if ready {
-		inventoryReady, err := v.verifySourceSlotInventory(ctx, source, databases)
+		inventoryReady, err := v.verifySourceSlotInventory(ctx, source, databases, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
@@ -295,7 +295,7 @@ func (v *postgresCandidateVerifier) sourceWALPosition(ctx context.Context, sourc
 // verifySourceSlotInventory runs only after initial copy, when PostgreSQL has
 // normally removed table-synchronization slots. A lingering sync slot keeps
 // the candidate pending; any other extra logical slot breaks the inventory.
-func (v *postgresCandidateVerifier) verifySourceSlotInventory(ctx context.Context, source *cnpgv1.Cluster, databases []declaredDatabase) (bool, error) {
+func (v *postgresCandidateVerifier) verifySourceSlotInventory(ctx context.Context, source *cnpgv1.Cluster, databases []declaredDatabase, attempt string) (bool, error) {
 	host, err := pgconninfo.ServiceFQDN(source.GetServiceReadWriteName(), source.Namespace)
 	if err != nil {
 		return false, fmt.Errorf("resolving blue write Service for slot inventory: %w", err)
@@ -314,7 +314,7 @@ func (v *postgresCandidateVerifier) verifySourceSlotInventory(ctx context.Contex
 	}
 	expected := make(map[string]struct{}, len(databases))
 	for _, database := range databases {
-		expected[replicationSlotName(v.logicalName, database.name)+"/"+database.name] = struct{}{}
+		expected[attemptReplicationSlotName(v.logicalName, database.name, attempt)+"/"+database.name] = struct{}{}
 	}
 	pendingSyncSlot := false
 	for _, slot := range actual {
@@ -339,14 +339,14 @@ func (v *postgresCandidateVerifier) healthySourcePods(ctx context.Context, sourc
 const subscriptionApplyErrorsSQL = `SELECT COALESCE((SELECT stats.apply_error_count FROM pg_catalog.pg_stat_subscription_stats stats
   JOIN pg_catalog.pg_subscription sub ON sub.oid = stats.subid WHERE sub.subname = $1), 0)`
 
-func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, target *cnpgv1.Cluster, database, sourceLSN string) (bool, bool, error) {
+func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, target *cnpgv1.Cluster, database, sourceLSN string, attempt string) (bool, bool, error) {
 	conn, err := v.connectTarget(ctx, target, database)
 	if err != nil {
 		return false, false, err
 	}
 	defer conn.Close(ctx)
 	name := subscriptionName(v.logicalName, database)
-	slotName := replicationSlotName(v.logicalName, database)
+	slotName := attemptReplicationSlotName(v.logicalName, database, attempt)
 	var subscriptionHealthy bool
 	if err := queryOne(ctx, conn, &subscriptionHealthy, `SELECT EXISTS (
   SELECT 1 FROM pg_subscription sub
@@ -381,8 +381,8 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
 	return subscriptionHealthy, copyComplete, nil
 }
 
-func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv1.Cluster, database, sourceLSN string, healthy []string, pods map[string]corev1.Pod) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, error) {
-	slotName := replicationSlotName(v.logicalName, database)
+func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv1.Cluster, database, sourceLSN string, healthy []string, pods map[string]corev1.Pod, attempt string) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, error) {
+	slotName := attemptReplicationSlotName(v.logicalName, database, attempt)
 	result := make([]platformv1alpha1.BlueGreenReplicaSlotStatus, 0, len(healthy))
 	standbySlots := make([]string, 0, max(len(healthy)-1, 0))
 	for _, instance := range healthy {
@@ -398,44 +398,54 @@ func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv
 	ready := true
 	for _, instance := range healthy {
 		pod := pods[instance]
-		host := pod.Status.PodIP
-		conn, err := v.connectCluster(ctx, source, host, database)
+		state, settingsReady, err := v.observeReplicaSlot(ctx, source, pod, database, slotName, sourceLSN, standbySlots)
 		if err != nil {
-			return result, false, fmt.Errorf("connecting to blue instance %q for logical-slot verification: %w", instance, err)
-		}
-		settingsReady, err := sourceLogicalSlotSettingsReady(ctx, conn, standbySlots)
-		if err != nil {
-			conn.Close(ctx)
-			return result, false, fmt.Errorf("checking blue logical-slot settings on %q: %w", instance, err)
-		}
-		state, err := logicalSlotState(ctx, conn, slotName, sourceLSN)
-		closeErr := conn.Close(ctx)
-		if err != nil {
-			return result, false, fmt.Errorf("checking blue logical slot %q on %q: %w", slotName, instance, err)
-		}
-		if closeErr != nil {
-			return result, false, fmt.Errorf("closing blue instance connection %q: %w", instance, closeErr)
-		}
-		if state.invalidation != "" && state.invalidation != "missing" {
-			return result, false, fmt.Errorf("%w: blue logical slot %q on %q is invalidated: %s", mvutypes.ErrCandidateInvalid, slotName, instance, state.invalidation)
+			return result, false, err
 		}
 		valid := settingsReady && logicalSlotReady(state, instance == source.Status.CurrentPrimary)
 		now := metav1.Now()
 		replica := platformv1alpha1.BlueGreenReplicaSlotStatus{ReplicaName: instance, ReplicaUID: string(pod.UID), SlotName: slotName, Valid: new(valid), VerifiedAt: &now}
 		if !valid {
-			failure := "logical slot is not yet synchronized and caught up on the standby"
-			if instance == source.Status.CurrentPrimary {
-				failure = "primary logical slot is not active, caught up, and failover-enabled"
-			}
-			if !settingsReady {
-				failure = "source logical-slot synchronization settings have not converged"
-			}
+			failure := replicaSlotFailure(settingsReady, instance == source.Status.CurrentPrimary)
 			replica.Failure = &failure
 		}
 		result = append(result, replica)
 		ready = ready && valid
 	}
 	return result, ready, nil
+}
+
+func (v *postgresCandidateVerifier) observeReplicaSlot(ctx context.Context, source *cnpgv1.Cluster, pod corev1.Pod, database, slotName, sourceLSN string, standbySlots []string) (logicalSlotObservation, bool, error) {
+	var state logicalSlotObservation
+	conn, err := v.connectCluster(ctx, source, pod.Status.PodIP, database)
+	if err != nil {
+		return state, false, fmt.Errorf("connecting to blue instance %q: %w", pod.Name, err)
+	}
+	var settingsReady bool
+	err = withCutoverConn(ctx, conn, func(conn pginfra.Conn) error {
+		settingsReady, err = sourceLogicalSlotSettingsReady(ctx, conn, standbySlots)
+		if err == nil {
+			state, err = logicalSlotState(ctx, conn, slotName, sourceLSN)
+		}
+		return err
+	})
+	if err != nil {
+		return state, false, fmt.Errorf("checking blue logical slot %q on %q: %w", slotName, pod.Name, err)
+	}
+	if state.invalidation != "" && state.invalidation != "missing" {
+		return state, false, fmt.Errorf("%w: blue logical slot %q on %q is invalidated: %s", mvutypes.ErrCandidateInvalid, slotName, pod.Name, state.invalidation)
+	}
+	return state, settingsReady, nil
+}
+
+func replicaSlotFailure(settingsReady, primary bool) string {
+	if !settingsReady {
+		return "source logical-slot synchronization settings have not converged"
+	}
+	if primary {
+		return "primary logical slot is not active, caught up, and failover-enabled"
+	}
+	return "logical slot is not yet synchronized and caught up on the standby"
 }
 
 func sourceLogicalSlotSettingsReady(ctx context.Context, conn pginfra.Conn, standbySlots []string) (bool, error) {

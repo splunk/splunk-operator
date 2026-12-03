@@ -100,13 +100,18 @@ func healthyTeardownCluster(name, uid string, owner metav1.OwnerReference, label
 
 func newTeardownFixture(t *testing.T, extra ...client.Object) *teardownFixture {
 	t.Helper()
+	return newTeardownFixtureForAttempt(t, "attempt", extra...)
+}
+
+func newTeardownFixtureForAttempt(t *testing.T, attemptID string, extra ...client.Object) *teardownFixture {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 	parent := &platformv1alpha1.PostgresCluster{Name: "orders", Namespace: "default", UID: "parent-uid"}
 	owner := *metav1.NewControllerRef(parent, platformv1alpha1.GroupVersion.WithKind("PostgresCluster"))
-	attempt := map[string]string{blueGreenAttemptLabel: "attempt"}
+	attempt := map[string]string{blueGreenAttemptLabel: attemptID}
 	blue := healthyTeardownCluster("blue", "blue-uid", owner, nil)
 	green := healthyTeardownCluster("green", "green-uid", owner, attempt)
 	green.Spec.ExternalClusters = []cnpgv1.ExternalCluster{{Name: candidateImportExternalClusterName}, {Name: candidateSourceExternalClusterName}}
@@ -116,20 +121,20 @@ func newTeardownFixture(t *testing.T, extra ...client.Object) *teardownFixture {
 	// CNPG has reconciled both, so its finalizers own their SQL objects.
 	subscription := &cnpgv1.Subscription{ObjectMeta: owned("orders-sub", "subscription-uid"), Spec: cnpgv1.SubscriptionSpec{
 		ClusterRef: corev1.LocalObjectReference{Name: "green"}, Name: subscriptionName(parent.Name, "orders"), DBName: "orders",
-		ReclaimPolicy: cnpgv1.SubscriptionReclaimRetain, Parameters: map[string]string{"slot_name": replicationSlotName(parent.Name, "orders")}}}
+		ReclaimPolicy: cnpgv1.SubscriptionReclaimRetain, Parameters: map[string]string{"slot_name": attemptReplicationSlotName(parent.Name, "orders", attemptID)}}}
 	subscription.Generation, subscription.Status.ObservedGeneration = 1, 1
 	publication := &cnpgv1.Publication{ObjectMeta: owned("orders-pub", "publication-uid"), Spec: desiredPublicationSpec("blue", "orders", publicationName(parent.Name, "orders"))}
 	publication.Spec.ReclaimPolicy = cnpgv1.PublicationReclaimRetain
 	publication.Generation, publication.Status.ObservedGeneration = 1, 1
 	publication.Status.Applied = new(true)
 	objects := append([]client.Object{parent, blue, green, subscription, publication,
-		&corev1.Secret{Name: replicationSecretName(parent.Name, "attempt"), Namespace: "default", UID: "replication-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
-		&corev1.Secret{Name: controlSecretName(parent.Name, "attempt"), Namespace: "default", UID: "control-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
+		&corev1.Secret{Name: replicationSecretName(parent.Name, attemptID), Namespace: "default", UID: "replication-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
+		&corev1.Secret{Name: controlSecretName(parent.Name, attemptID), Namespace: "default", UID: "control-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
 	}, extra...)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 	f := &teardownFixture{t: t, client: c, sql: &teardownSQLFake{slotsGone: true}, parent: parent}
 	f.teardown = &BlueGreenReplicationTeardown{client: c, reader: c, key: client.ObjectKeyFromObject(parent), owner: parent, sql: f.sql}
-	f.status = &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt",
+	f.status = &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: attemptID,
 		Blue:                &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: blue.Name, UID: blue.UID}},
 		Green:               &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: green.Name, UID: green.UID}},
 		DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{DatabaseName: "orders"}},
@@ -573,14 +578,14 @@ func TestTeardownPersistsSubscriberIdentityForMissingGreenRecovery(t *testing.T)
 }
 
 func TestTeardownInterruptedInitialCopyRemovesSlotsBeforeCredentials(t *testing.T) {
-	f := newTeardownFixture(t)
+	f := newTeardownFixtureForAttempt(t, "s2-attempt")
 	h := newTeardownSQLHarness(t, false)
 	green := &cnpgv1.Cluster{Name: "green", Namespace: "default"}
 	require.True(t, f.exists(green))
 	green.Status.SystemID = "111"
 	require.NoError(t, f.client.Update(t.Context(), green))
 	syncSlot := "pg_10_sync_20_111"
-	mainSlot := replicationSlotName(f.parent.Name, "orders")
+	mainSlot := attemptReplicationSlotName(f.parent.Name, "orders", f.status.AttemptID)
 	h.primary.slots = map[string]bool{mainSlot: false, syncSlot: false}
 	h.primary.syncSlots = map[string]string{syncSlot: "orders"}
 	h.primary.roles = map[string]bool{replicationRoleName(f.status.AttemptID): false, cutoverRoleName(f.status.AttemptID): false}

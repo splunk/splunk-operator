@@ -64,6 +64,8 @@ func TestBlueGreenCandidatePreparerCreatesInitialCopySubscriptions(t *testing.T)
 	assert.Equal(t, replicationSlotName(parent.Name, database.name), subscription.Spec.Parameters["slot_name"])
 	assert.NotEqual(t, subscription.Name, subscription.Spec.Parameters["slot_name"])
 	assert.Equal(t, "attempt-1", subscription.Labels[blueGreenAttemptLabel])
+	versioned := preparer.buildCandidateSubscription(candidate.Name, database.name, subscription.Name, "s2-first")
+	assert.Equal(t, attemptReplicationSlotName(parent.Name, database.name, "s2-first"), versioned.Spec.Parameters["slot_name"])
 	subscription.Spec.Parameters["failover"] = "false"
 	desired := preparer.buildCandidateSubscription(candidate.Name, database.name, subscription.Name, "attempt-1")
 	require.ErrorIs(t, preparer.validateSubscription(subscription, desired, "attempt-1"), mvutypes.ErrCandidateInvalid)
@@ -73,9 +75,14 @@ func TestBlueGreenCandidatePreparerCreatesInitialCopySubscriptions(t *testing.T)
 }
 
 func TestReplicationSlotNameUsesPostgresAlphabet(t *testing.T) {
+	attempt, _ := blueGreenAttemptID(mvutypes.Intent{})
+	assert.True(t, strings.HasPrefix(attempt, attemptSlotPrefix))
 	for _, cluster := range []string{"orders", "123-orders", strings.Repeat("a", 63)} {
 		t.Run(cluster, func(t *testing.T) {
 			name := replicationSlotName(cluster, "orders-data")
+			assert.Equal(t, name, attemptReplicationSlotName(cluster, "orders-data", "legacy-attempt"))
+			assert.NotEqual(t, name, attemptReplicationSlotName(cluster, "orders-data", "s2-first"))
+			assert.NotEqual(t, attemptReplicationSlotName(cluster, "orders-data", "s2-first"), attemptReplicationSlotName(cluster, "orders-data", "s2-second"))
 			assert.Regexp(t, `^[a-z][a-z0-9_]*$`, name)
 			assert.LessOrEqual(t, len(name), postgresIdentifierMaxLength)
 			assert.Equal(t, name, replicationSlotName(cluster, "orders-data"))
@@ -134,4 +141,9 @@ func TestCandidateSubscriptionsRejectSpecDriftWithoutMutation(t *testing.T) {
 			assert.Nil(t, status.DatabaseReplication[0].SubscriptionHealthy)
 		})
 	}
+}
+
+// replicationSlotName builds the fixed-name fixtures for pre-versioned attempts.
+func replicationSlotName(cluster, database string) string {
+	return attemptReplicationSlotName(cluster, database, "legacy")
 }
