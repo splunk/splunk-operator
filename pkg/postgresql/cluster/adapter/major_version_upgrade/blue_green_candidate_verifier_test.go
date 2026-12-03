@@ -122,7 +122,7 @@ func TestCandidateReadyRejectsUnexpectedSourceLogicalSlot(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source, verifier, _ := sourceInventoryTestFixture(t, test.slots, false)
-			ready, err := verifier.verifySourceSlotInventory(t.Context(), source, []declaredDatabase{{name: "orders"}})
+			ready, err := verifier.verifySourceSlotInventory(t.Context(), source, []declaredDatabase{{name: "orders"}}, "legacy")
 			if test.fail {
 				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
 			} else {
@@ -249,7 +249,7 @@ func TestSourceSlotReadinessRequiresRunningNativeSettingsOnEveryInstance(t *test
 				connections[instance] = conn
 				return conn, nil
 			}}
-			proofs, ready, err := v.slotState(t.Context(), source, "orders", "0/16B6C50", instances, pods)
+			proofs, ready, err := v.slotState(t.Context(), source, "orders", "0/16B6C50", instances, pods, "legacy")
 			require.NoError(t, err)
 			assert.Equal(t, pendingInstance == "", ready)
 			require.Len(t, proofs, 2)
@@ -297,7 +297,7 @@ func TestSubscriptionStateRequiresRunningCaughtUpApplyWorkerAndEveryTableCopied(
 			verifier.connect = func(context.Context, string, string, string, string, []byte) (pginfra.Conn, error) {
 				return subscriptionStateConn{applyErrors: test.applyErrors, applyWorker: test.applyWorker, caughtUp: test.caughtUp, tablesCopied: test.tablesCopied, t: t}, nil
 			}
-			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50")
+			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50", "legacy")
 			if test.applyErrors > 0 {
 				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
 				assert.ErrorContains(t, err, "transport", "an aggregate worker error must not be represented as proof of a conflict")

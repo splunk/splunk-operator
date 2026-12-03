@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -39,6 +40,13 @@ import (
 // This opt-in test owns a resource-limited Docker container with two PostgreSQL
 // instances. It never reads kubeconfig or connects to a deployed operator.
 func TestCommittedSourceRetirementAfterPrimaryDemotion(t *testing.T) {
+	testSourceSlotRetirement(t, false)
+}
+func TestCancellationSourceSlotsAfterPrimaryDemotionAgainstPostgres(t *testing.T) {
+	testSourceSlotRetirement(t, true)
+}
+
+func testSourceSlotRetirement(t *testing.T, cancelling bool) {
 	image := os.Getenv("SPLUNK_OPERATOR_TEST_POSTGRES_HA_IMAGE")
 	if image == "" {
 		t.Skip("set SPLUNK_OPERATOR_TEST_POSTGRES_HA_IMAGE to a local PostgreSQL 17+ image; the test creates its own disposable container")
@@ -47,6 +55,9 @@ func TestCommittedSourceRetirementAfterPrimaryDemotion(t *testing.T) {
 	defer cancel()
 	f := newStandbyRetirementFixture(t, ctx, image)
 	sql, blue, status, id, _ := retainedSourceSQLFixture(t)
+	if cancelling {
+		id.AttemptID = "s2-attempt"
+	}
 	const database = "retirement"
 	status.DatabaseReplication = []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{DatabaseName: database}}
 	require.NoError(t, sql.client.Delete(ctx, &corev1.Pod{Name: "orders-blue-3", Namespace: blue.Namespace}))
@@ -68,7 +79,7 @@ func TestCommittedSourceRetirementAfterPrimaryDemotion(t *testing.T) {
 		_, err = primary.Exec(ctx, "CREATE PUBLICATION "+pginfra.QuoteIdentifier(publication)+" FOR ALL TABLES")
 		require.NoError(t, err)
 	}
-	slot := replicationSlotName(id.LogicalName, database)
+	slot := attemptReplicationSlotName(id.LogicalName, database, id.AttemptID)
 	f.startStandby(t, ctx)
 	for _, name := range []string{slot, "unrelated_slot"} {
 		_, err = primary.Exec(ctx, `SELECT pg_create_logical_replication_slot($1,'pgoutput',false,false,true)`, name)
@@ -173,8 +184,22 @@ func TestCommittedSourceRetirementAfterPrimaryDemotion(t *testing.T) {
 	access, err := newBlueGreenAccess(sql.client, sql.client, client.ObjectKeyFromObject(sql.owner), sql.owner, sql)
 	require.NoError(t, err)
 	completion := &postgresCompletionSQL{switchover: sql, access: access}
+	retire := func() (bool, error) { return completion.RemoveSourceReplication(ctx, blue, status) }
+	if cancelling {
+		// Keep an unrelated read open throughout cleanup: only slot-sync cycles may block it.
+		_, err := retired.Exec(ctx, "BEGIN; SELECT 1")
+		require.NoError(t, err)
+		inventory := teardownSlotInventory{names: []string{slot}, databases: []string{database}, role: publisher, attemptScoped: true}
+		retire = func() (bool, error) {
+			restarted := &postgresTeardownSQL{client: sql.client, connectPod: func(ctx context.Context, _ *cnpgv1.Cluster, pod corev1.Pod, database string) (pginfra.Conn, error) {
+				return sql.connect(ctx, pod.Status.PodIP, database, "postgres", "", "", nil)
+			}}
+			return restarted.RemoveSourceSlots(ctx, blue, inventory)
+		}
+	}
+
 	require.EventuallyWithT(t, func(check *assert.CollectT) {
-		done, err := completion.RemoveSourceReplication(ctx, blue, status)
+		done, err := retire()
 		assert.NoError(check, err)
 		assert.True(check, done)
 	}, 10*time.Second, 100*time.Millisecond, "retirement must converge after primary demotion")
@@ -186,15 +211,15 @@ func TestCommittedSourceRetirementAfterPrimaryDemotion(t *testing.T) {
 		assert.True(t, foreignPresent, "retirement must preserve unrelated slots on both instances")
 	}
 	for range 2 {
-		done, err := completion.RemoveSourceReplication(ctx, blue, status)
+		done, err := retire()
 		require.NoError(t, err)
 		assert.True(t, done, "retirement is idempotent")
 	}
 	t.Run("same-name physical slot is rejected", func(t *testing.T) {
 		_, err := retired.Exec(ctx, "SELECT pg_create_physical_replication_slot($1)", slot)
 		require.NoError(t, err)
-		_, err = completion.RemoveSourceReplication(ctx, blue, status)
-		require.ErrorContains(t, err, "replication slot identity changed")
+		_, err = retire()
+		require.ErrorContains(t, err, "slot")
 		var physical bool
 		require.NoError(t, retired.QueryRow(ctx, "SELECT slot_type='physical' FROM pg_replication_slots WHERE slot_name=$1", slot).Scan(&physical))
 		assert.True(t, physical)

@@ -20,8 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -30,13 +32,12 @@ import (
 	pginfra "github.com/splunk/splunk-operator/pkg/postgresql/shared/infrastructure/postgres"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	teardownInactiveSlotsSQL = `SELECT slot_name FROM pg_catalog.pg_replication_slots WHERE slot_name = ANY($1::text[]) AND NOT active`
-	teardownSlotCountSQL     = `SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = ANY($1::text[])`
-	teardownRoleSQL          = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)`
+	teardownRoleSQL = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)`
 	// Attempt roles create nothing; DROP OWNED would delete foreign objects.
 	teardownRoleOwnsSQL = `SELECT EXISTS (
   SELECT 1 FROM pg_catalog.pg_shdepend d JOIN pg_catalog.pg_roles r ON r.oid = d.refobjid
@@ -48,59 +49,65 @@ type environmentConnector func(ctx context.Context, cluster *cnpgv1.Cluster, hos
 
 // postgresTeardownSQL connects as blue's superuser.
 type postgresTeardownSQL struct {
-	client  client.Client
-	connect environmentConnector
+	client     client.Client
+	connect    environmentConnector
+	connectPod func(context.Context, *cnpgv1.Cluster, corev1.Pod, string) (pginfra.Conn, error)
 }
 
 func newPostgresTeardownSQL(c client.Client, logicalName string, owner *platformv1alpha1.PostgresCluster) *postgresTeardownSQL {
 	v := newPostgresCandidateVerifier(c, logicalName, owner)
-	return &postgresTeardownSQL{client: c, connect: func(ctx context.Context, cluster *cnpgv1.Cluster, host, database string) (pginfra.Conn, error) {
-		return connectTeardownInstance(ctx, c, owner, cluster, host, database, v.connectCluster)
+	s := &postgresTeardownSQL{client: c, connectPod: func(ctx context.Context, cluster *cnpgv1.Cluster, pod corev1.Pod, database string) (pginfra.Conn, error) {
+		return connectTeardownInstance(ctx, c, owner, cluster, pod, database, v.connectCluster)
 	}}
+	s.connect = func(ctx context.Context, cluster *cnpgv1.Cluster, host, database string) (pginfra.Conn, error) {
+		_, pods, err := retainedInstancePods(ctx, c, cluster)
+		if err != nil {
+			return nil, err
+		}
+		service, err := pgconninfo.ServiceFQDN(cluster.GetServiceReadWriteName(), cluster.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range pods {
+			if host == service && pod.Name == cluster.Status.CurrentPrimary || host == pod.Status.PodIP {
+				return s.connectPod(ctx, cluster, pod, database)
+			}
+		}
+		return nil, fmt.Errorf("%w: teardown SQL has no owned instance for %q", mvutypes.ErrUpgradeFlowFailed, host)
+	}
+	return s
 }
 
-func connectTeardownInstance(ctx context.Context, c client.Client, owner *platformv1alpha1.PostgresCluster, cluster *cnpgv1.Cluster, host, database string, connect environmentConnector) (pginfra.Conn, error) {
-	// A Service can be repointed to a same-name replacement between the
-	// environment check and connection. Pin an owned instance IP and verify
-	// both identities after connecting, before executing any SQL.
-	_, pods, err := retainedInstancePods(ctx, c, cluster)
-	if err != nil {
+func connectTeardownInstance(ctx context.Context, c client.Client, owner *platformv1alpha1.PostgresCluster, cluster *cnpgv1.Cluster, target corev1.Pod, database string, connect environmentConnector) (pginfra.Conn, error) {
+	if err := verifyTeardownInstance(ctx, c, owner, cluster, target); err != nil {
 		return nil, err
-	}
-	service, err := pgconninfo.ServiceFQDN(cluster.GetServiceReadWriteName(), cluster.Namespace)
-	if err != nil {
-		return nil, err
-	}
-	var target corev1.Pod
-	for _, pod := range pods {
-		if host == service && pod.Name == cluster.Status.CurrentPrimary || host == pod.Status.PodIP {
-			target = pod
-			break
-		}
-	}
-	if target.UID == "" {
-		return nil, fmt.Errorf("%w: teardown SQL has no owned instance for %q", mvutypes.ErrUpgradeFlowFailed, host)
 	}
 	conn, err := connect(ctx, cluster, target.Status.PodIP, database)
 	if err != nil && !missingTeardownDatabase(err) {
 		return nil, err
 	}
-	connectionErr := err
-	liveCluster, livePod := &cnpgv1.Cluster{}, &corev1.Pod{}
-	err = c.Get(ctx, client.ObjectKeyFromObject(cluster), liveCluster)
-	if err == nil {
-		err = c.Get(ctx, client.ObjectKeyFromObject(&target), livePod)
-	}
-	if err == nil && (liveCluster.UID != cluster.UID || !finalizationOwns(owner, liveCluster) || livePod.UID != target.UID || !metav1.IsControlledBy(livePod, cluster) || livePod.Status.PodIP != target.Status.PodIP) {
-		err = fmt.Errorf("%w: teardown SQL environment or instance was replaced", mvutypes.ErrUpgradeFlowFailed)
-	}
-	if err != nil {
+	if identityErr := verifyTeardownInstance(ctx, c, owner, cluster, target); identityErr != nil {
 		if conn != nil {
-			err = errors.Join(err, conn.Close(ctx))
+			identityErr = errors.Join(identityErr, conn.Close(ctx))
 		}
-		return nil, err
+		return nil, identityErr
 	}
-	return conn, connectionErr
+	return conn, err
+}
+
+// Check the caller's original snapshot, never resolve a replacement by its IP.
+func verifyTeardownInstance(ctx context.Context, c client.Client, owner *platformv1alpha1.PostgresCluster, cluster *cnpgv1.Cluster, target corev1.Pod) error {
+	liveCluster, livePod := &cnpgv1.Cluster{}, &corev1.Pod{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), liveCluster); err != nil {
+		return err
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(&target), livePod); err != nil {
+		return err
+	}
+	if target.UID == "" || target.Status.PodIP == "" || liveCluster.UID != cluster.UID || !finalizationOwns(owner, liveCluster) || livePod.UID != target.UID || !metav1.IsControlledBy(livePod, cluster) || livePod.Status.PodIP != target.Status.PodIP {
+		return fmt.Errorf("%w: teardown SQL environment or instance was replaced", mvutypes.ErrUpgradeFlowFailed)
+	}
+	return nil
 }
 
 // StopReplication prevents retained green subscriptions from reconnecting,
@@ -151,7 +158,7 @@ const teardownConsumerCountSQL = `SELECT count(*) FROM pg_catalog.pg_stat_activi
 // its initial-copy slots from other subscribers and unrelated slot types.
 const teardownSyncSlotsSQL = `SELECT slot_name FROM pg_catalog.pg_replication_slots WHERE slot_type = 'logical' AND plugin = 'pgoutput' AND database = ANY($1::text[]) AND slot_name ~ '^pg_[0-9]+_sync_[0-9]+_[0-9]+$'`
 
-func sourceSlotNames(ctx context.Context, conn pginfra.Conn, inventory teardownSlotInventory) ([]string, error) {
+func sourceSlotNames(ctx context.Context, conn pginfra.Conn, inventory teardownSlotInventory, standby bool) ([]string, error) {
 	names := slices.Clone(inventory.names)
 	if len(inventory.databases) == 0 {
 		return names, nil
@@ -164,6 +171,9 @@ func sourceSlotNames(ctx context.Context, conn pginfra.Conn, inventory teardownS
 		return nil, fmt.Errorf("%w: synchronization slots remain without a proved subscriber identity", mvutypes.ErrUpgradeFlowFailed)
 	}
 	for _, slot := range syncSlots {
+		if standby && !inventory.subscriberKnown {
+			return nil, fmt.Errorf("%w: standby table-copy slot %q has no verified live subscriber identity; keep it for PostgreSQL-owner inspection", mvutypes.ErrUpgradeFlowFailed, slot)
+		}
 		if slot[strings.LastIndexByte(slot, '_')+1:] == inventory.systemID {
 			names = append(names, slot)
 		}
@@ -210,55 +220,198 @@ func (s *postgresTeardownSQL) withConn(ctx context.Context, cluster *cnpgv1.Clus
 	return withCutoverConn(ctx, conn, action)
 }
 
-// RemoveSourceSlots drops inactive attempt slots on the primary, then waits
-// until no attempt slot remains on the primary or a ready standby. Active
-// slots still have a consumer and are waited for. Slot synchronization
-// removes standby copies; they are never dropped directly.
+func (s *postgresTeardownSQL) withPodConn(ctx context.Context, cluster *cnpgv1.Cluster, pod corev1.Pod, database string, action func(pginfra.Conn) error) error {
+	conn, err := s.connectPod(ctx, cluster, pod, database)
+	if err != nil {
+		return err
+	}
+	return withCutoverConn(ctx, conn, action)
+}
+
+const teardownSourceSlotsSQL = `SELECT slot_name, COALESCE(database,''), slot_type, COALESCE(plugin,''), active, synced, temporary, failover
+FROM pg_catalog.pg_replication_slots WHERE slot_name=ANY($1::text[]) ORDER BY slot_name`
+
+const teardownPublisherStoppedSQL = `SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=$1 AND rolcanlogin)
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE usename=$1 AND pid<>pg_catalog.pg_backend_pid())`
+
+// A slot-sync cycle holds its local virtual transaction from before reading
+// the primary through applying that list. Drain transactions sampled AFTER
+// primary cleanup before proving standby absence; a second scan alone races it.
+const teardownSyncTransactionsSQL = `SELECT locks.virtualxid::text FROM pg_catalog.pg_locks locks JOIN pg_catalog.pg_stat_activity activity USING (pid)
+WHERE locktype='virtualxid' AND mode='ExclusiveLock' AND granted AND pid<>pg_catalog.pg_backend_pid()
+AND activity.backend_type='slotsync worker'`
+const teardownSyncDrainedSQL = `SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+WHERE locktype='virtualxid' AND mode='ExclusiveLock' AND granted AND virtualxid::text=ANY($1::text[]))`
+
+func waitSourceSlotSync(ctx context.Context, conn pginfra.Conn) error {
+	transactions, err := queryStrings(ctx, conn, teardownSyncTransactionsSQL)
+	if err != nil || len(transactions) == 0 {
+		return err
+	}
+	err = wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, time.Second, true, func(ctx context.Context) (bool, error) {
+		var drained bool
+		err := queryOne(ctx, conn, &drained, teardownSyncDrainedSQL, transactions)
+		return drained, err
+	})
+	if err != nil {
+		return fmt.Errorf("%w: waiting for source slot synchronization: %w", mvutypes.ErrUpgradeFlowPending, err)
+	}
+	return nil
+}
+
+// Recheck identity and safety at the mutation, including a role change or WAL
+// replay after observation. PostgreSQL also rejects active slots and
+// synchronized slots on standbys.
+const teardownDropSourceSlotSQL = `SELECT pg_catalog.pg_drop_replication_slot(slot_name)
+FROM pg_catalog.pg_replication_slots WHERE slot_name=$1 AND database=$2 AND slot_type='logical' AND plugin='pgoutput'
+AND ($3 OR $5) AND NOT active AND NOT temporary AND (NOT pg_catalog.pg_is_in_recovery() OR (NOT synced AND CASE WHEN $3 THEN $5 ELSE failover END))
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=$4 AND rolcanlogin)
+AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE usename=$4 AND pid<>pg_catalog.pg_backend_pid())`
+
+type teardownSourceSlot struct {
+	name, database, kind, plugin        string
+	active, synced, temporary, failover bool
+}
+
+// RemoveSourceSlots verifies every addressable owned instance, including a
+// demoted primary omitted from healthy status. A local standby slot is not a
+// synchronized copy: cancellation must retire it itself after publisher shutdown.
 func (s *postgresTeardownSQL) RemoveSourceSlots(ctx context.Context, source *cnpgv1.Cluster, inventory teardownSlotInventory) (bool, error) {
 	if len(inventory.names) == 0 && len(inventory.databases) == 0 {
 		return true, nil
 	}
-	var remaining int64
-	if err := s.withConn(ctx, source, "", "postgres", func(conn pginfra.Conn) error {
-		slots, err := sourceSlotNames(ctx, conn, inventory)
-		if err != nil {
-			return err
-		}
-		inactive, err := queryStrings(ctx, conn, teardownInactiveSlotsSQL, slots)
-		if err != nil {
-			return err
-		}
-		for _, name := range inactive {
-			if _, err := conn.Exec(ctx, `SELECT pg_catalog.pg_drop_replication_slot($1)`, name); err != nil {
-				return fmt.Errorf("dropping attempt slot %q: %w", name, err)
-			}
-		}
-		return queryOne(ctx, conn, &remaining, teardownSlotCountSQL, slots)
-	}); err != nil {
-		return false, fmt.Errorf("removing attempt slots on blue: %w", err)
-	}
-	if remaining > 0 {
-		return false, nil
-	}
-	standbys, err := readyStandbys(ctx, s.client, source)
+	names, pods, err := retainedInstancePods(ctx, s.client, source)
 	if err != nil {
 		return false, err
 	}
-	for _, standby := range standbys {
-		if err := s.withConn(ctx, source, standby.address, "postgres", func(conn pginfra.Conn) error {
-			slots, err := sourceSlotNames(ctx, conn, inventory)
-			if err != nil {
+	_, removeErr := s.sourceSlotPass(ctx, source, names, pods, inventory, true)
+	primaries, checkErr := s.sourceSlotPass(ctx, source, names, pods, inventory, false)
+	if primaries != 1 {
+		checkErr = errors.Join(checkErr, fmt.Errorf("%w: source slot retirement requires one observed primary; found %d", mvutypes.ErrUpgradeFlowPending, primaries))
+	}
+	_, current, rosterErr := retainedInstancePods(ctx, s.client, source)
+	if rosterErr == nil && !maps.EqualFunc(pods, current, func(before, after corev1.Pod) bool {
+		return before.UID == after.UID && before.Status.PodIP == after.Status.PodIP
+	}) {
+		rosterErr = fmt.Errorf("%w: source instance inventory changed during slot retirement; inspect the current instances again", mvutypes.ErrUpgradeFlowPending)
+	}
+	err = errors.Join(removeErr, checkErr, rosterErr)
+	return err == nil, err
+}
+
+// The second pass runs after every primary mutation and discovers copy slots again.
+func (s *postgresTeardownSQL) sourceSlotPass(ctx context.Context, source *cnpgv1.Cluster, names []string, pods map[string]corev1.Pod, inventory teardownSlotInventory, remove bool) (int, error) {
+	primaries := 0
+	var blocked []error
+	for _, name := range names {
+		pod := pods[name]
+		err := s.withPodConn(ctx, source, pod, "postgres", func(conn pginfra.Conn) error {
+			var standby bool
+			if err := queryOne(ctx, conn, &standby, `SELECT pg_catalog.pg_is_in_recovery()`); err != nil {
 				return err
 			}
-			return queryOne(ctx, conn, &remaining, teardownSlotCountSQL, slots)
-		}); err != nil {
-			return false, fmt.Errorf("checking attempt slots on blue instance %q: %w", standby.name, err)
-		}
-		if remaining > 0 {
-			return false, nil
+			if !standby {
+				primaries++
+			}
+			if remove {
+				return removeInstanceSourceSlots(ctx, conn, inventory, standby)
+			}
+			return sourceSlotsAbsent(ctx, conn, inventory, standby)
+		})
+		if err != nil {
+			blocked = append(blocked, fmt.Errorf("source instance %q: %w", name, err))
 		}
 	}
-	return true, nil
+	return primaries, errors.Join(blocked...)
+}
+
+func readSourceSlots(ctx context.Context, conn pginfra.Conn, names []string) ([]teardownSourceSlot, error) {
+	rows, err := conn.Query(ctx, teardownSourceSlotsSQL, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var slots []teardownSourceSlot
+	for rows.Next() {
+		var slot teardownSourceSlot
+		if err := rows.Scan(&slot.name, &slot.database, &slot.kind, &slot.plugin, &slot.active, &slot.synced, &slot.temporary, &slot.failover); err != nil {
+			return nil, err
+		}
+		slots = append(slots, slot)
+	}
+	return slots, rows.Err()
+}
+
+func removeInstanceSourceSlots(ctx context.Context, conn pginfra.Conn, inventory teardownSlotInventory, standby bool) error {
+	names, err := sourceSlotNames(ctx, conn, inventory, standby)
+	if err != nil {
+		return err
+	}
+	slots, err := readSourceSlots(ctx, conn, names)
+	if err != nil {
+		return err
+	}
+	for _, slot := range slots {
+		if err := removeSourceSlot(ctx, conn, inventory, slot, standby); err != nil {
+			return err
+		}
+	}
+	return nil // The final pass verifies absence after every primary was cleaned.
+}
+
+func removeSourceSlot(ctx context.Context, conn pginfra.Conn, inventory teardownSlotInventory, slot teardownSourceSlot, standby bool) error {
+	index := slices.Index(inventory.names, slot.name)
+	copySlot := index < 0
+	validDatabase := slices.Contains(inventory.databases, slot.database)
+	if !copySlot {
+		validDatabase = index < len(inventory.databases) && inventory.databases[index] == slot.database
+	}
+	if slot.kind != "logical" || slot.plugin != "pgoutput" || !validDatabase || inventory.role == "" {
+		return fmt.Errorf("%w: slot %q in database %q differs from the recorded replication inventory", mvutypes.ErrUpgradeFlowFailed, slot.name, slot.database)
+	}
+	if !copySlot && !inventory.attemptScoped {
+		return fmt.Errorf("%w: legacy slot %q has no attempt identity; have the PostgreSQL owner verify and retire only this obsolete slot, then cancellation resumes", mvutypes.ErrUpgradeFlowFailed, slot.name)
+	}
+	if slot.active || slot.temporary || standby && (slot.synced || !slot.failover && !copySlot) {
+		return nil
+	}
+	var stopped bool
+	if err := queryOne(ctx, conn, &stopped, teardownPublisherStoppedSQL, inventory.role); err != nil {
+		return err
+	}
+	if !stopped {
+		return fmt.Errorf("%w: slot %q in database %q is waiting for publisher %q LOGIN disable and session shutdown to be observed", mvutypes.ErrUpgradeFlowPending, slot.name, slot.database, inventory.role)
+	}
+	owned := inventory.attemptScoped
+	if copySlot {
+		owned = inventory.subscriberKnown
+	}
+	if _, err := conn.Exec(ctx, teardownDropSourceSlotSQL, slot.name, slot.database, copySlot, inventory.role, owned); err != nil {
+		return fmt.Errorf("dropping slot %q in database %q: %w", slot.name, slot.database, err)
+	}
+	return nil
+}
+
+func sourceSlotsAbsent(ctx context.Context, conn pginfra.Conn, inventory teardownSlotInventory, standby bool) error {
+	if standby {
+		if err := waitSourceSlotSync(ctx, conn); err != nil {
+			return err
+		}
+	}
+	names, err := sourceSlotNames(ctx, conn, inventory, standby)
+	if err != nil {
+		return err
+	}
+	remaining, err := readSourceSlots(ctx, conn, names)
+	if err != nil {
+		return err
+	}
+	if len(remaining) > 0 {
+		slot := remaining[0]
+		return fmt.Errorf("%w: slot %q in database %q remains (standby=%t active=%t synced=%t temporary=%t failover=%t); waiting for safe retirement or PostgreSQL slot synchronization", mvutypes.ErrUpgradeFlowPending,
+			slot.name, slot.database, standby, slot.active, slot.synced, slot.temporary, slot.failover)
+	}
+	return nil
 }
 
 // DropAttemptRoles drops the control helpers and reserved schema, revokes the
@@ -343,23 +496,4 @@ func roleExists(ctx context.Context, conn pginfra.Conn, role string) (bool, erro
 	var exists bool
 	err := queryOne(ctx, conn, &exists, teardownRoleSQL, role)
 	return exists, err
-}
-
-// readyStandbys returns blue's ready, addressable standbys using canonical
-// instance discovery. Absent and unready instances cannot be checked; slot
-// synchronization reconciles their copies when they rejoin.
-func readyStandbys(ctx context.Context, reader client.Reader, cluster *cnpgv1.Cluster) ([]cutoverInstanceTarget, error) {
-	names, pods, err := retainedInstancePods(ctx, reader, cluster)
-	if err != nil {
-		return nil, err
-	}
-	var standbys []cutoverInstanceTarget
-	for _, name := range names {
-		pod := pods[name]
-		if name == cluster.Status.CurrentPrimary || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning || !instancePodReady(&pod) {
-			continue
-		}
-		standbys = append(standbys, cutoverInstanceTarget{name: name, address: pod.Status.PodIP})
-	}
-	return standbys, nil
 }

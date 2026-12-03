@@ -56,6 +56,38 @@ type teardownSQLDatabase struct {
 	sessions        int64
 	sessionsLinger  bool
 	stoppedRoles    []string
+	standby         bool
+	login           bool
+	slotDetails     map[string]teardownSourceSlot
+	dropBlocked     bool
+	afterClose      func()
+	queryErrors     map[string]error
+	syncXIDs        []string
+	syncWait        func()
+}
+
+func (db *teardownSQLDatabase) slot(name string) teardownSourceSlot {
+	slot, ok := db.slotDetails[name]
+	if !ok {
+		slot = teardownSourceSlot{name: name, database: "orders", kind: "logical", plugin: "pgoutput", failover: true}
+		if database, copySlot := db.syncSlots[name]; copySlot {
+			slot.database, slot.failover = database, false
+		}
+	}
+	slot.active = db.slots[name]
+	return slot
+}
+
+func (db *teardownSQLDatabase) syncRows(databases []string) [][]any {
+	var rows [][]any
+	for name, database := range db.syncSlots {
+		if slices.Contains(databases, database) {
+			if _, ok := db.slots[name]; ok {
+				rows = append(rows, []any{name})
+			}
+		}
+	}
+	return rows
 }
 
 type teardownSQLTestConn struct {
@@ -66,22 +98,40 @@ type teardownSQLTestConn struct {
 func (c *teardownSQLTestConn) Begin(context.Context) (pginfra.Tx, error) {
 	return nil, fmt.Errorf("unexpected transaction")
 }
-func (c *teardownSQLTestConn) Close(context.Context) error { c.db.closed++; return c.db.closeErr }
+func (c *teardownSQLTestConn) Close(context.Context) error {
+	c.db.closed++
+	after := c.db.afterClose
+	c.db.afterClose = nil
+	if after != nil {
+		after()
+	}
+	return c.db.closeErr
+}
 
 func (c *teardownSQLTestConn) Query(_ context.Context, sql string, args ...any) (pginfra.Rows, error) {
+	if err := c.db.queryErrors[sql]; err != nil {
+		return nil, err
+	}
 	switch sql {
+	case teardownSyncTransactionsSQL:
+		rows := make([][]any, 0, len(c.db.syncXIDs))
+		for _, xid := range c.db.syncXIDs {
+			rows = append(rows, []any{xid})
+		}
+		return &cutoverSQLTestRows{values: rows}, nil
+	case teardownSyncDrainedSQL:
+		if c.db.syncWait != nil {
+			c.db.syncWait()
+		}
+		return &cutoverSQLTestRows{values: [][]any{{len(c.db.syncXIDs) == 0}}}, nil
+	case `SELECT pg_catalog.pg_is_in_recovery()`:
+		return &cutoverSQLTestRows{values: [][]any{{c.db.standby}}}, nil
+	case teardownPublisherStoppedSQL:
+		return &cutoverSQLTestRows{values: [][]any{{!c.db.login && c.db.sessions == 0}}}, nil
 	case teardownConsumerCountSQL:
 		return &cutoverSQLTestRows{values: [][]any{{c.db.sessions}}}, nil
 	case teardownSyncSlotsSQL:
-		var rows [][]any
-		for name, database := range c.db.syncSlots {
-			if slices.Contains(args[0].([]string), database) {
-				if _, ok := c.db.slots[name]; ok {
-					rows = append(rows, []any{name})
-				}
-			}
-		}
-		return &cutoverSQLTestRows{values: rows}, nil
+		return &cutoverSQLTestRows{values: c.db.syncRows(args[0].([]string))}, nil
 	case teardownDatabaseExistsSQL:
 		return &cutoverSQLTestRows{values: [][]any{{c.db.connectErrors[args[0].(string)] == nil}}}, nil
 	case teardownForeignConsumerSQL:
@@ -92,22 +142,15 @@ func (c *teardownSQLTestConn) Query(_ context.Context, sql string, args ...any) 
 			c.db.sessions = 0
 		}
 		return &cutoverSQLTestRows{values: [][]any{{true}}}, nil
-	case teardownInactiveSlotsSQL:
+	case teardownSourceSlotsSQL:
 		var rows [][]any
 		for _, name := range args[0].([]string) {
-			if active, ok := c.db.slots[name]; ok && !active {
-				rows = append(rows, []any{name})
+			if _, ok := c.db.slots[name]; ok {
+				slot := c.db.slot(name)
+				rows = append(rows, []any{slot.name, slot.database, slot.kind, slot.plugin, slot.active, slot.synced, slot.temporary, slot.failover})
 			}
 		}
 		return &cutoverSQLTestRows{values: rows}, nil
-	case teardownSlotCountSQL:
-		var count int64
-		for _, name := range args[0].([]string) {
-			if _, ok := c.db.slots[name]; ok {
-				count++
-			}
-		}
-		return &cutoverSQLTestRows{values: [][]any{{count}}}, nil
 	case teardownRoleSQL:
 		_, exists := c.db.roles[args[0].(string)]
 		return &cutoverSQLTestRows{values: [][]any{{exists}}}, nil
@@ -120,6 +163,10 @@ func (c *teardownSQLTestConn) Query(_ context.Context, sql string, args ...any) 
 func (c *teardownSQLTestConn) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	c.db.execs = append(c.db.execs, c.database+": "+sql)
 	switch {
+	case sql == teardownDropSourceSlotSQL:
+		if !c.db.dropBlocked {
+			delete(c.db.slots, args[0].(string))
+		}
 	case strings.HasPrefix(sql, "SELECT pg_catalog.pg_drop_replication_slot"):
 		delete(c.db.slots, args[0].(string))
 	case strings.HasPrefix(sql, "DROP ROLE "):
@@ -161,10 +208,13 @@ func newTeardownSQLHarness(t *testing.T, standbyReady bool) *teardownSQLHarness 
 	standby := &corev1.Pod{Name: "blue-2", Namespace: "default", UID: "blue-2-uid", Labels: map[string]string{"cnpg.io/cluster": "blue"},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(source, cnpgv1.SchemeGroupVersion.WithKind("Cluster"))},
 		Status:          corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(standby).Build()
+	primary := standby.DeepCopy()
+	primary.Name, primary.UID, primary.Status.PodIP = "blue-1", "blue-1-uid", "10.0.0.1"
+	primary.Status.Conditions[0].Status = corev1.ConditionTrue
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(primary, standby).Build()
 	h := &teardownSQLHarness{source: source, slotNames: []string{"orders_slot"},
 		primary: &teardownSQLDatabase{slots: map[string]bool{}, roles: map[string]bool{}},
-		standby: &teardownSQLDatabase{slots: map[string]bool{}, roles: map[string]bool{}}}
+		standby: &teardownSQLDatabase{slots: map[string]bool{}, roles: map[string]bool{}, standby: true}}
 	h.sql = &postgresTeardownSQL{client: c, connect: func(_ context.Context, _ *cnpgv1.Cluster, host, database string) (pginfra.Conn, error) {
 		db := h.primary
 		if host == "10.0.0.2" {
@@ -176,39 +226,120 @@ func newTeardownSQLHarness(t *testing.T, standbyReady bool) *teardownSQLHarness 
 		}
 		return &teardownSQLTestConn{db: db, database: database}, nil
 	}}
+	h.sql.connectPod = func(ctx context.Context, cluster *cnpgv1.Cluster, pod corev1.Pod, database string) (pginfra.Conn, error) {
+		return h.sql.connect(ctx, cluster, pod.Status.PodIP, database)
+	}
 	return h
+}
+
+func (h *teardownSQLHarness) inventory() teardownSlotInventory {
+	return teardownSlotInventory{names: h.slotNames, databases: []string{"orders"}, role: "attempt_role", attemptScoped: true, subscriberKnown: true}
+}
+
+func TestTeardownRechecksAllInstancesAndCopySlotsAfterPrimaryCleanup(t *testing.T) {
+	for _, slot := range []string{"orders_slot", "pg_10_sync_20_111", "inflight cycle"} {
+		t.Run(slot, func(t *testing.T) {
+			h := newTeardownSQLHarness(t, true)
+			h.primary.standby, h.standby.standby = true, false
+			h.standby.slots["orders_slot"] = false
+			recreate := func() {
+				h.primary.slots[slot] = false
+				h.primary.syncSlots = map[string]string{"pg_10_sync_20_111": "orders"}
+			}
+			if slot == "inflight cycle" {
+				slot = "orders_slot"
+				h.primary.syncXIDs = []string{"1/42"}
+				h.primary.syncWait = func() { recreate(); h.primary.syncXIDs = nil }
+			} else {
+				h.standby.afterClose = recreate
+			}
+
+			inventory := h.inventory()
+			inventory.systemID = "111"
+			gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, inventory)
+			require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+			assert.False(t, gone, "a recreated copy on an already-visited instance must prevent completion")
+		})
+	}
+}
+
+func TestStandbySlotOwnershipUsesControllerIdentity(t *testing.T) {
+	for _, mode := range []string{"gone", "unreported", "gone-mismatched", "unreported-mismatched", "verified"} {
+		t.Run(mode, func(t *testing.T) {
+			f, h := newTeardownFixtureForAttempt(t, "s2-current"), newTeardownSQLHarness(t, true)
+			savedID := "111"
+			if strings.HasSuffix(mode, "-mismatched") {
+				savedID = "222"
+			}
+			f.parent.Annotations = map[string]string{teardownSubscriberAnnotation: f.status.AttemptID + "/green-uid/" + savedID}
+			require.NoError(t, f.client.Update(t.Context(), f.parent))
+			green := &cnpgv1.Cluster{}
+			require.NoError(t, f.client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "green"}, green))
+			if strings.HasPrefix(mode, "gone") {
+				require.NoError(t, f.client.Delete(t.Context(), green))
+			}
+			if mode == "verified" {
+				green.Status.SystemID = "111"
+				require.NoError(t, f.client.Update(t.Context(), green))
+			}
+			stage, ready, err := f.teardown.prepareSourceTeardown(t.Context(), f.status)
+			require.NoError(t, err)
+			require.True(t, ready)
+			pod := &corev1.Pod{}
+			require.NoError(t, h.sql.client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "blue-2"}, pod))
+			replaceTeardownTestObject(t, h.sql.client, pod)
+
+			h.standby.slots = map[string]bool{"pg_10_sync_20_111": false, stage.slots.names[0]: false}
+			h.standby.syncSlots = map[string]string{"pg_10_sync_20_111": "orders"}
+			gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, stage.slots)
+			assert.Equal(t, mode == "verified", gone)
+			if mode == "verified" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "no verified live subscriber identity")
+				assert.Contains(t, h.standby.slots, "pg_10_sync_20_111")
+				assert.Empty(t, h.standby.execs)
+			}
+		})
+	}
 }
 
 func TestTeardownSQLDropsOnlyInactivePrimarySlots(t *testing.T) {
 	h := newTeardownSQLHarness(t, true)
 	h.primary.slots["orders_slot"] = true
 
-	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
-	require.NoError(t, err)
+	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+	assert.ErrorContains(t, err, `source instance "blue-1"`)
+	assert.ErrorContains(t, err, `slot "orders_slot" in database "orders"`)
 	assert.False(t, gone)
 	assert.Empty(t, h.primary.execs, "an active slot still has a consumer and is never dropped")
 
 	h.primary.slots["orders_slot"] = false
 	h.standby.slots["orders_slot"] = false
-	gone, err = h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
-	require.NoError(t, err)
+	slot := h.standby.slot("orders_slot")
+	slot.synced = true
+	h.standby.slotDetails = map[string]teardownSourceSlot{slot.name: slot}
+	gone, err = h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
 	assert.False(t, gone, "a synchronized standby copy is awaited")
-	assert.Equal(t, []string{"postgres: SELECT pg_catalog.pg_drop_replication_slot($1)"}, h.primary.execs)
+	assert.Equal(t, []string{"postgres: " + teardownDropSourceSlotSQL}, h.primary.execs)
 	assert.Empty(t, h.standby.execs, "standby copies are left to slot synchronization")
 
 	delete(h.standby.slots, "orders_slot")
-	gone, err = h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
+	gone, err = h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.NoError(t, err)
 	assert.True(t, gone)
 }
 
-func TestTeardownSQLSkipsStandbysThatAreNotReady(t *testing.T) {
+func TestTeardownSQLChecksAddressableStandbysThatAreNotReady(t *testing.T) {
 	h := newTeardownSQLHarness(t, false)
 	h.standby.slots["orders_slot"] = false
-	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
+	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.NoError(t, err)
 	assert.True(t, gone)
-	assert.Empty(t, h.standby.connected)
+	assert.NotEmpty(t, h.standby.connected)
+	assert.NotContains(t, h.standby.slots, "orders_slot")
 }
 
 func TestTeardownSQLRejectsForeignStandby(t *testing.T) {
@@ -217,7 +348,7 @@ func TestTeardownSQLRejectsForeignStandby(t *testing.T) {
 	require.NoError(t, h.sql.client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "blue-2"}, pod))
 	pod.OwnerReferences = nil
 	require.NoError(t, h.sql.client.Update(t.Context(), pod))
-	_, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
+	_, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
 }
 
@@ -251,7 +382,7 @@ func TestTeardownSQLDropsRolesAndControlSchema(t *testing.T) {
 func TestTeardownSQLReportsConnectionCloseErrors(t *testing.T) {
 	h := newTeardownSQLHarness(t, true)
 	h.primary.closeErr = errors.New("close failed")
-	_, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
+	_, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.ErrorContains(t, err, "close failed")
 	require.ErrorContains(t, h.sql.DropAttemptRoles(t.Context(), h.source, nil, nil), "close failed")
 }
@@ -260,9 +391,10 @@ func TestTeardownSQLChecksOwnedStandbysMissingFromStatus(t *testing.T) {
 	h := newTeardownSQLHarness(t, true)
 	h.source.Status.InstancesStatus = map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {"blue-1"}}
 	h.standby.slots["orders_slot"] = false
-	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames})
+	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.NoError(t, err)
-	assert.False(t, gone, "an owned standby that status no longer lists is still checked")
+	assert.True(t, gone)
+	assert.NotContains(t, h.standby.slots, "orders_slot", "a demoted primary omitted from healthy status is still cleaned")
 }
 
 func TestTeardownSQLRefusesToDropObjectsOwnedByAttemptRole(t *testing.T) {
@@ -318,15 +450,19 @@ func TestTeardownSQLStopsOnlyAttemptConsumers(t *testing.T) {
 }
 
 func TestTeardownSQLPinsInstanceBeforeExecutingSQL(t *testing.T) {
-	for _, replacement := range []string{"none", "cluster", "pod"} {
+	for _, replacement := range []string{"none", "cluster", "pod", "before connect"} {
 		t.Run(replacement, func(t *testing.T) {
 			f := newTeardownFixture(t)
 			source := &cnpgv1.Cluster{Name: "blue", Namespace: "default"}
 			require.True(t, f.exists(source))
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "blue-1", Namespace: "default", UID: "blue-pod", Labels: map[string]string{"cnpg.io/cluster": "blue"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(source, cnpgv1.SchemeGroupVersion.WithKind("Cluster"))}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}}
 			require.NoError(t, f.client.Create(t.Context(), pod))
+			expected := pod.DeepCopy()
+			replaceTeardownTestObject(t, f.client, map[string]client.Object{"before connect": pod}[replacement])
+			connected := false
 			db := &teardownSQLDatabase{}
-			conn, err := connectTeardownInstance(t.Context(), f.client, f.parent, source, "blue-rw.default.svc.cluster.local", "postgres", func(_ context.Context, _ *cnpgv1.Cluster, host, _ string) (pginfra.Conn, error) {
+			conn, err := connectTeardownInstance(t.Context(), f.client, f.parent, source, *expected, "postgres", func(_ context.Context, _ *cnpgv1.Cluster, host, _ string) (pginfra.Conn, error) {
+				connected = true
 				assert.Equal(t, "10.0.0.1", host, "connect directly to the recorded environment's instance")
 				var replaced client.Object
 				switch replacement {
@@ -335,12 +471,7 @@ func TestTeardownSQLPinsInstanceBeforeExecutingSQL(t *testing.T) {
 				case "pod":
 					replaced = pod.DeepCopy()
 				}
-				if replaced != nil {
-					require.NoError(t, f.client.Delete(t.Context(), replaced))
-					replaced.SetUID("replacement")
-					replaced.SetResourceVersion("")
-					require.NoError(t, f.client.Create(t.Context(), replaced))
-				}
+				replaceTeardownTestObject(t, f.client, replaced)
 				return &teardownSQLTestConn{db: db}, nil
 			})
 			if replacement == "none" {
@@ -350,11 +481,25 @@ func TestTeardownSQLPinsInstanceBeforeExecutingSQL(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
 				assert.Nil(t, conn)
-				assert.Equal(t, 1, db.closed)
+				assert.Equal(t, replacement != "before connect", connected)
+				if connected {
+					assert.Equal(t, 1, db.closed)
+				}
 			}
 			assert.Empty(t, db.execs, "identity is checked before any SQL can run")
 		})
 	}
+}
+
+func replaceTeardownTestObject(t *testing.T, c client.Client, object client.Object) {
+	t.Helper()
+	if object == nil {
+		return
+	}
+	require.NoError(t, c.Delete(t.Context(), object))
+	object.SetUID("replacement")
+	object.SetResourceVersion("")
+	require.NoError(t, c.Create(t.Context(), object))
 }
 
 // This uses the existing explicitly disposable PostgreSQL contract; it never
@@ -410,6 +555,7 @@ func TestTeardownSQLAgainstPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.IsType(t, &pgproto3.CopyBothResponse{}, message)
 	h := newTeardownSQLHarness(t, false)
+	require.NoError(t, h.sql.client.Delete(t.Context(), &corev1.Pod{Name: "blue-2", Namespace: "default"}))
 	h.sql.connect = func(ctx context.Context, _ *cnpgv1.Cluster, _, db string) (pginfra.Conn, error) {
 		cfg := config.Copy()
 		cfg.Database = db
@@ -435,7 +581,7 @@ func TestTeardownSQLAgainstPostgres(t *testing.T) {
 	var count int
 	require.NoError(t, blue.QueryRow(t.Context(), "SELECT count(*) FROM pg_catalog.pg_publication WHERE pubname=$1", publication).Scan(&count))
 	assert.Zero(t, count)
-	removed, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: []string{slot}, databases: []string{database}, systemID: systemID})
+	removed, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: []string{slot}, databases: []string{database}, systemID: systemID, role: role, attemptScoped: true})
 	require.NoError(t, err)
 	assert.True(t, removed)
 	require.NoError(t, blue.QueryRow(t.Context(), "SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE slot_name=ANY($1::text[])", []string{slot, syncSlot}).Scan(&count))
@@ -452,9 +598,9 @@ func TestTeardownSQLIncludesOnlyOwnedSynchronizationSlots(t *testing.T) {
 	inactive, active, foreign, otherDB, physical := "pg_10_sync_20_111", "pg_10_sync_21_111", "pg_10_sync_20_222", "pg_10_sync_22_111", "pg_10_sync_23_111"
 	h.primary.slots = map[string]bool{"orders_slot": false, inactive: false, active: true, foreign: false, otherDB: false, physical: false}
 	h.primary.syncSlots = map[string]string{inactive: "orders", active: "orders", foreign: "orders", otherDB: "other"}
-	inventory := teardownSlotInventory{names: h.slotNames, databases: []string{"orders"}, systemID: "111"}
+	inventory := teardownSlotInventory{names: h.slotNames, databases: []string{"orders"}, systemID: "111", role: "attempt_role", attemptScoped: true, subscriberKnown: true}
 	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, inventory)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
 	assert.False(t, gone, "an active initial-copy slot must keep teardown pending")
 	assert.NotContains(t, h.primary.slots, inactive)
 	for _, name := range []string{active, foreign, otherDB, physical} {
@@ -463,8 +609,11 @@ func TestTeardownSQLIncludesOnlyOwnedSynchronizationSlots(t *testing.T) {
 	h.primary.slots[active] = false
 	h.standby.slots[inactive] = false
 	h.standby.syncSlots = map[string]string{inactive: "orders"}
+	slot := h.standby.slot(inactive)
+	slot.synced = true
+	h.standby.slotDetails = map[string]teardownSourceSlot{inactive: slot}
 	gone, err = h.sql.RemoveSourceSlots(t.Context(), h.source, inventory)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
 	assert.False(t, gone, "discover synchronized copies even when the primary slot is already gone")
 	assert.Contains(t, h.standby.slots, inactive, "standby copies must never be dropped directly")
 	assert.Empty(t, h.standby.execs)
@@ -482,7 +631,7 @@ func TestTeardownSQLRefusesUnidentifiedSynchronizationSlots(t *testing.T) {
 	name := "pg_10_sync_20_111"
 	h.primary.slots[name] = false
 	h.primary.syncSlots = map[string]string{name: "orders"}
-	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, teardownSlotInventory{names: h.slotNames, databases: []string{"orders"}})
+	gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
 	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
 	assert.False(t, gone)
 	assert.Contains(t, h.primary.slots, name)
@@ -497,4 +646,95 @@ func TestTeardownSQLWaitsForCopyWorkerSessionsToExit(t *testing.T) {
 	assert.Equal(t, []string{"attempt_role"}, h.primary.stoppedRoles)
 	h.primary.sessionsLinger = false
 	require.NoError(t, h.sql.StopReplication(t.Context(), h.source, "attempt_role", h.slotNames))
+}
+
+func TestCancellationStandbySlotSafety(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		change  func(*teardownSQLHarness, *teardownSourceSlot)
+		err     error
+		removed bool
+		unowned bool
+	}{
+		{name: "inactive local failover slot", removed: true},
+		{name: "legacy unowned slot", unowned: true, err: mvutypes.ErrUpgradeFlowFailed},
+		{name: "active", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.standby.slots["orders_slot"] = true }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "synchronized", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.synced = true }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "temporary", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.temporary = true }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "not failover", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.failover = false }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "wrong database", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.database = "foreign" }, err: mvutypes.ErrUpgradeFlowFailed},
+		{name: "physical", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.kind, s.plugin = "physical", "" }, err: mvutypes.ErrUpgradeFlowFailed},
+		{name: "plugin", change: func(_ *teardownSQLHarness, s *teardownSourceSlot) { s.plugin = "test_decoding" }, err: mvutypes.ErrUpgradeFlowFailed},
+		{name: "publisher LOGIN", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.standby.login = true }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "publisher session", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.standby.sessions = 1 }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "no primary", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.primary.standby = true }, err: mvutypes.ErrUpgradeFlowPending, removed: true},
+		{name: "two primaries", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.standby.standby = false }, err: mvutypes.ErrUpgradeFlowPending, removed: true},
+		{name: "unreachable", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) {
+			h.standby.connectErrors = map[string]error{"postgres": mvutypes.ErrUpgradeFlowPending}
+		}, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "unreadable", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) {
+			h.standby.queryErrors = map[string]error{teardownSourceSlotsSQL: mvutypes.ErrUpgradeFlowPending}
+		}, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "drop has no effect", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.standby.dropBlocked = true }, err: mvutypes.ErrUpgradeFlowPending},
+		{name: "stale primary status", change: func(h *teardownSQLHarness, _ *teardownSourceSlot) { h.source.Status.CurrentPrimary = "blue-2" }, removed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newTeardownSQLHarness(t, true)
+			h.standby.slots = map[string]bool{"orders_slot": false, "unrelated_slot": true}
+			slot := h.standby.slot("orders_slot")
+			if test.change != nil {
+				test.change(h, &slot)
+			}
+			h.standby.slotDetails = map[string]teardownSourceSlot{slot.name: slot}
+			inventory := h.inventory()
+			inventory.attemptScoped = !test.unowned
+			gone, err := h.sql.RemoveSourceSlots(t.Context(), h.source, inventory)
+			require.ErrorIs(t, err, test.err)
+			assert.Equal(t, test.err == nil, gone)
+			_, remains := h.standby.slots["orders_slot"]
+			assert.Equal(t, !test.removed, remains)
+			assert.True(t, h.standby.slots["unrelated_slot"], "preserve unrelated active consumers")
+			assert.Empty(t, h.standby.stoppedRoles)
+		})
+	}
+}
+
+func TestCancellationSlotCleanupRejectsChangedInstanceInventory(t *testing.T) {
+	for _, change := range []string{"new addressable instance", "replaced instance", "changed address"} {
+		t.Run(change, func(t *testing.T) {
+			h := newTeardownSQLHarness(t, true)
+			h.primary.afterClose = func() {
+				ctx := t.Context()
+				pod := &corev1.Pod{}
+				require.NoError(t, h.sql.client.Get(ctx, client.ObjectKey{Namespace: "default", Name: "blue-1"}, pod))
+				switch change {
+				case "new addressable instance":
+					pod.Name, pod.UID, pod.ResourceVersion, pod.Status.PodIP = "blue-3", "blue-3-uid", "", "10.0.0.3"
+					require.NoError(t, h.sql.client.Create(ctx, pod))
+				case "replaced instance":
+					replaceTeardownTestObject(t, h.sql.client, pod)
+				case "changed address":
+					pod.Status.PodIP = "10.0.0.3"
+					require.NoError(t, h.sql.client.Status().Update(ctx, pod))
+				}
+			}
+			done, err := h.sql.RemoveSourceSlots(t.Context(), h.source, h.inventory())
+			require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+			assert.False(t, done, "changed instance identities must be inspected before recording SQL absence")
+		})
+	}
+}
+
+func TestCancellationSlotCleanupRejectsIncompleteCatalogResults(t *testing.T) {
+	for name, values := range map[string][][]any{
+		"scan failure":   {{"orders_slot"}},
+		"terminal error": {{"orders_slot", "orders", "logical", "pgoutput", false, false, false, true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := &cutoverSQLTestConn{query: func(string, []any) ([][]any, error) { return values, nil },
+				rowError: func(string, []any) error { return errors.New("incomplete slot catalog") }}
+			require.Error(t, removeInstanceSourceSlots(t.Context(), conn, teardownSlotInventory{names: []string{"orders_slot"}, role: "attempt_role"}, false))
+			assert.Empty(t, conn.execs, "partial evidence cannot authorize removal")
+		})
+	}
 }

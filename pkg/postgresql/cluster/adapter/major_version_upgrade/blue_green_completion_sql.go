@@ -36,7 +36,7 @@ const controlRetireReplicationFunction = "cutover_retire_replication"
 // retireReplicationHelper defines no-argument, attempt-only source cleanup.
 func retireReplicationHelper(id cutoverIdentity, database string) cutoverHelper {
 	publication := quoteSQLStringLiteral(publicationName(id.LogicalName, database))
-	slot := quoteSQLStringLiteral(replicationSlotName(id.LogicalName, database))
+	slot := quoteSQLStringLiteral(attemptReplicationSlotName(id.LogicalName, database, id.AttemptID))
 	role := quoteSQLStringLiteral(replicationRoleName(id.AttemptID))
 	return cutoverHelper{controlRetireReplicationFunction, `DECLARE pub text := ` + publication + `; slot text := ` + slot + `; consumer integer; BEGIN
 IF session_user <> ` + quoteSQLStringLiteral(id.Role) + ` THEN RAISE EXCEPTION 'invalid cutover identity'; END IF;
@@ -169,7 +169,7 @@ func (p *postgresCompletionSQL) observeSource(ctx context.Context, blue *cnpgv1.
 			return false, nil
 		}
 		for _, database := range databases {
-			conn, err := connectTeardownInstance(ctx, p.switchover.client, p.switchover.owner, blue, pod.Status.PodIP, database, func(ctx context.Context, cluster *cnpgv1.Cluster, host, database string) (pginfra.Conn, error) {
+			conn, err := connectTeardownInstance(ctx, p.switchover.client, p.switchover.owner, blue, pod, database, func(ctx context.Context, cluster *cnpgv1.Cluster, host, database string) (pginfra.Conn, error) {
 				return p.switchover.connectCluster(ctx, cluster, host, database, id)
 			})
 			if err != nil {
