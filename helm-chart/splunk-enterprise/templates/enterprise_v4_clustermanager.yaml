@@ -114,9 +114,7 @@ spec:
   readinessProbe:
 {{ toYaml .Values.clusterManager.readinessProbe | indent 4 }}
 {{- end }}
-{{- with .Values.clusterManager.storageLayout }}
-  storageLayout: {{ . | quote }}
-{{- end }}
+  storageLayout: {{ .Values.clusterManager.storageLayout | default "Separate" | quote }}
 {{- with .Values.clusterManager.singleVolumeStorageConfig }}
   singleVolumeStorageConfig:
 {{ toYaml . | indent 4 }}
