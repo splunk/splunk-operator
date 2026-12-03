@@ -1,0 +1,64 @@
+suite: Enterprise storage layouts
+templates:
+  - templates/enterprise_v4_clustermanager.yaml
+  - templates/enterprise_v4_standalone.yaml
+  - templates/enterprise_v4_licensemanager.yaml
+  - templates/enterprise_v4_indexercluster.yaml
+  - templates/enterprise_v4_ingestorcluster.yaml
+  - templates/enterprise_v4_monitoringconsole.yaml
+  - templates/enterprise_v4_searchheadcluster.yaml
+set:
+  splunk-operator.enabled: false
+  clusterManager.enabled: true
+  standalone.enabled: true
+  licenseManager.enabled: true
+  indexerCluster.enabled: true
+  ingestorCluster.enabled: true
+  monitoringConsole.enabled: true
+  searchHeadCluster.enabled: true
+tests:
+  # Recursive spec paths also match the IndexerCluster and SearchHeadCluster List items.
+  - it: renders Separate when storageLayout is omitted
+    asserts: &separateStorage
+      - equal:
+          path: $..spec.storageLayout
+          value: Separate
+      - exists:
+          path: $..spec.etcVolumeStorageConfig
+      - exists:
+          path: $..spec.varVolumeStorageConfig
+
+  - it: preserves an explicit Separate storageLayout
+    set:
+      clusterManager.storageLayout: Separate
+      standalone.storageLayout: Separate
+      licenseManager.storageLayout: Separate
+      indexerCluster.storageLayout: Separate
+      ingestorCluster.storageLayout: Separate
+      monitoringConsole.storageLayout: Separate
+      searchHeadCluster.storageLayout: Separate
+    asserts: *separateStorage
+
+  - it: preserves Single and renders the shared volume configuration
+    set:
+      clusterManager: &singleStorage
+        storageLayout: Single
+        singleVolumeStorageConfig:
+          storageCapacity: 150Gi
+      standalone: *singleStorage
+      licenseManager: *singleStorage
+      indexerCluster: *singleStorage
+      ingestorCluster: *singleStorage
+      monitoringConsole: *singleStorage
+      searchHeadCluster: *singleStorage
+    asserts:
+      - equal:
+          path: $..spec.storageLayout
+          value: Single
+      - equal:
+          path: $..spec.singleVolumeStorageConfig.storageCapacity
+          value: 150Gi
+      - notExists:
+          path: $..spec.etcVolumeStorageConfig
+      - notExists:
+          path: $..spec.varVolumeStorageConfig

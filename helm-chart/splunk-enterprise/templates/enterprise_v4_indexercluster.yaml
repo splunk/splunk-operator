@@ -135,9 +135,7 @@ items:
     readinessProbe:
 {{ toYaml $.Values.indexerCluster.readinessProbe | indent 6 }}
   {{- end }}
-  {{- with $.Values.indexerCluster.storageLayout }}
-    storageLayout: {{ . | quote }}
-  {{- end }}
+    storageLayout: {{ $.Values.indexerCluster.storageLayout | default "Separate" | quote }}
   {{- with $.Values.indexerCluster.singleVolumeStorageConfig }}
     singleVolumeStorageConfig:
 {{ toYaml . | indent 6 }}
