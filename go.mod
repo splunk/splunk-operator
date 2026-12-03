@@ -15,9 +15,9 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/aws/aws-sdk-go-v2 v1.49.0
-	github.com/aws/aws-sdk-go-v2/config v1.33.25
+	github.com/aws/aws-sdk-go-v2/config v1.33.26
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
-	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.33
+	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.34
 	github.com/aws/aws-sdk-go-v2/service/kms v1.63.3
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.53.3
@@ -31,7 +31,7 @@ require (
 	github.com/joho/godotenv v1.5.1
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0
 	github.com/minio/minio-go/v7 v7.4.1
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0

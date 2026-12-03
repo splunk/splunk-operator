@@ -41,6 +41,9 @@ func MarkBlueGreenRebuildRequired(status *platformv1alpha1.PostgresBlueGreenUpgr
 		return false
 	}
 	reason := cause.Error()
+	if detail, ok := errors.AsType[*ActionableFailure](cause); ok && detail.Reason == ReasonSourcePrerequisiteFailed {
+		reason = detail.Message
+	}
 	if len(reason) > maxRebuildReasonLength {
 		reason = reason[:maxRebuildReasonLength-len("…")] + "…"
 	}

@@ -224,7 +224,9 @@ func TestSourcePreflightInspectsInventoryWithoutMutation(t *testing.T) {
 		{name: "maintenance object", change: func(source, _ *preflightSQLTestConn, _ *declaredDatabase) {
 			source.results[5] = []any{"maintenance-object:public.stray"}
 		}, wantError: "unsupported maintenance-object"},
-		{name: "unsupported relation", change: func(_, database *preflightSQLTestConn, _ *declaredDatabase) { database.results[0] = []any{true} }, wantError: "contains large objects"},
+		{name: "unsupported relation", change: func(_, database *preflightSQLTestConn, _ *declaredDatabase) {
+			database.results[0] = []any{"relation without replica identity: public.orders"}
+		}, wantError: "relation without replica identity: public.orders"},
 		{name: "foreign object", change: func(_, database *preflightSQLTestConn, _ *declaredDatabase) {
 			database.results[2] = []any{"foreign-server:stray"}
 		}, wantError: "unsupported foreign-server"},
@@ -248,7 +250,7 @@ func TestSourcePreflightInspectsInventoryWithoutMutation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sourceConn := &preflightSQLTestConn{results: [][]any{{true}, {"orders"}, {"postgres"}, {}, {}, {}}}
-			databaseConn := &preflightSQLTestConn{results: [][]any{{false}, {}, {}, {}, {"plpgsql"}, {false}, {"schema-hash"}, {"access-hash"}}}
+			databaseConn := &preflightSQLTestConn{results: [][]any{{}, {}, {}, {}, {"plpgsql"}, {false}, {"schema-hash"}, {"access-hash"}}}
 			declaration := declaredDatabase{name: "orders"}
 			if tt.change != nil {
 				tt.change(sourceConn, databaseConn, &declaration)
@@ -317,7 +319,7 @@ func TestSourcePreflightReportsCatalogReadFailures(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sourceConn := &preflightSQLTestConn{results: [][]any{{true}, {"orders"}, {"postgres"}, {}, {}, {}}}
-			databaseConn := &preflightSQLTestConn{results: [][]any{{false}, {}, {}, {}, {"plpgsql"}, {false}, {"schema"}, {"access"}}}
+			databaseConn := &preflightSQLTestConn{results: [][]any{{}, {}, {}, {}, {"plpgsql"}, {false}, {"schema"}, {"access"}}}
 			if tt.sourceRead != 0 {
 				sourceConn.queryErrors = make([]error, tt.sourceRead)
 				sourceConn.queryErrors[tt.sourceRead-1] = errors.New("catalog read failed")
