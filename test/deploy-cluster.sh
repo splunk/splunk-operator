@@ -2,7 +2,7 @@
 
 scriptdir=$(dirname "$0")
 topdir=${scriptdir}/..
-source ${scriptdir}/env.sh
+source "${scriptdir}/env.sh" || exit 1
 
 action=${1:-up}
 

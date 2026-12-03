@@ -3,7 +3,7 @@
 scriptdir=$(dirname "$0")
 topdir=${scriptdir}/..
 
-source ${scriptdir}/env.sh
+source "${scriptdir}/env.sh" || exit 1
 
 PRIVATE_SPLUNK_OPERATOR_IMAGE=$(bash ${scriptdir}/get-private-registry-operator.sh | tail -1)
 PRIVATE_SPLUNK_ENTERPRISE_IMAGE=$(bash ${scriptdir}/get-private-registry-enterprise.sh) || exit $?

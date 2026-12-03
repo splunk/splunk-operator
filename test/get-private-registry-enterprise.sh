@@ -5,7 +5,7 @@ topdir=${scriptdir}/..
 
 # Keep stdout reserved for the final image reference so callers can safely use
 # command substitution without parsing Docker output.
-source ${scriptdir}/env.sh >&2
+source "${scriptdir}/env.sh" >&2 || exit 1
 
 PRIVATE_SPLUNK_ENTERPRISE_IMAGE=${SPLUNK_ENTERPRISE_IMAGE}
 

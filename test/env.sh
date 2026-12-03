@@ -11,11 +11,11 @@
 : "${COMMIT_HASH:=}"
 # AWS specific variables
 : "${ECR_REGISTRY:=}"
-# CSPL-2920 - default instance type, use .env to set specific types to use in workflows
 : "${EKS_INSTANCE_TYPE:=m5.2xlarge}"
+: "${EKS_INSTANCE_TYPE_ARM64:=c6g.4xlarge}"
 : "${VPC_PUBLIC_SUBNET_STRING:=}"
 : "${VPC_PRIVATE_SUBNET_STRING:=}"
-: "${EKS_CLUSTER_K8_VERSION:=1.36}"
+: "${EKS_CLUSTER_K8_VERSION:=1.37}"
 # Below env variables required to run license master test cases
 : "${ENTERPRISE_LICENSE_S3_PATH:=test_licenses/}"
 : "${TEST_S3_BUCKET:=splk-test-data-bucket}"
@@ -24,6 +24,7 @@
 : "${AWS_S3_REGION:=us-west-2}"
 # Azure specific variables
 : "${AZURE_REGION:=}"
+: "${AKS_CLUSTER_K8_VERSION:=1.37}"
 : "${AZURE_TEST_CONTAINER:=}"
 : "${AZURE_INDEXES_CONTAINER:=}"
 : "${AZURE_ENTERPRISE_LICENSE_PATH:=}"
@@ -36,6 +37,7 @@
 : "${AZURE_STORAGE_ACCOUNT_KEY:=}"
 : "${AZURE_MANAGED_ID_ENABLED:=}"
 # GCP specific variables
+: "${GKE_CLUSTER_K8_VERSION:=1.37}"
 : "${GCP_REGION:=us-west2}"
 : "${GCP_TEST_CONTAINER:=}"
 : "${GCP_INDEXES_CONTAINER:=}"
@@ -57,34 +59,34 @@
 : "${DEPLOYMENT_TYPE:=manifest}"
 : "${TEST_CLUSTER_PLATFORM:=eks}"
 
-# Docker registry to use to push the test images to and pull from in the cluster
-if [ -z "${PRIVATE_REGISTRY}" ]; then
-    case ${CLUSTER_PROVIDER} in
-      kind)
-        PRIVATE_REGISTRY=localhost:5000
-        ;;
-      eks)
-        if [ -z "${ECR_REGISTRY}" ]; then
-          echo "Please define ECR_REGISTRY that specified where images are pushed and pulled from."
-          exit 1
-        fi
-        PRIVATE_REGISTRY="${ECR_REGISTRY}"
-        ;;
-      azure)
-        if [ -z "${AZURE_CONTAINER_REGISTRY_LOGIN_SERVER}" ]; then
-          echo "Please define AZURE_CONTAINER_REGISTRY_LOGIN_SERVER that specified where images are pushed and pulled from."
-          exit 1
-        fi
-        PRIVATE_REGISTRY="${AZURE_CONTAINER_REGISTRY_LOGIN_SERVER}"
-         echo "${PRIVATE_REGISTRY}"
-        ;;
-      gcp)
-        if [ -z "${GCP_CONTAINER_REGISTRY_LOGIN_SERVER}" ]; then
-          echo "Please define GCP_CONTAINER_REGISTRY_LOGIN_SERVER that specified where images are pushed and pulled from."
-          exit 1
-        fi
-        PRIVATE_REGISTRY="${GCP_CONTAINER_REGISTRY_LOGIN_SERVER}"
-         echo "${PRIVATE_REGISTRY}"
-        ;;
-    esac
+# Resolve the registry for test images when the caller has not set it.
+if [ -z "${PRIVATE_REGISTRY:-}" ]; then
+  case "${CLUSTER_PROVIDER}" in
+    kind)
+      PRIVATE_REGISTRY=localhost:5000
+      ;;
+    eks)
+      if [ -z "${ECR_REGISTRY}" ]; then
+        echo "Please define ECR_REGISTRY that specified where images are pushed and pulled from." >&2
+        return 1
+      fi
+      PRIVATE_REGISTRY="${ECR_REGISTRY}"
+      ;;
+    azure)
+      if [ -z "${AZURE_CONTAINER_REGISTRY_LOGIN_SERVER}" ]; then
+        echo "Please define AZURE_CONTAINER_REGISTRY_LOGIN_SERVER that specified where images are pushed and pulled from." >&2
+        return 1
+      fi
+      PRIVATE_REGISTRY="${AZURE_CONTAINER_REGISTRY_LOGIN_SERVER}"
+      echo "${PRIVATE_REGISTRY}"
+      ;;
+    gcp)
+      if [ -z "${GCP_CONTAINER_REGISTRY_LOGIN_SERVER}" ]; then
+        echo "Please define GCP_CONTAINER_REGISTRY_LOGIN_SERVER that specified where images are pushed and pulled from." >&2
+        return 1
+      fi
+      PRIVATE_REGISTRY="${GCP_CONTAINER_REGISTRY_LOGIN_SERVER}"
+      echo "${PRIVATE_REGISTRY}"
+      ;;
+  esac
 fi

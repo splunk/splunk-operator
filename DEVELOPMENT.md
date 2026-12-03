@@ -11,8 +11,9 @@ truth instead of extending this file with a command catalog.
 - Read the nearest implementation and tests before editing.
 - For code under `pkg/splunk/`, read `pkg/splunk/README.md` and the selected
   package's `doc.go` before placing logic.
-- Use `.env` for versions used by CI and the `Makefile` for current build,
-  generation, test, image, and deployment entry points.
+- Use `.env` for shared tool and image pins, `test/env.sh` for test
+  infrastructure defaults, and the `Makefile` for current build, generation,
+  test, image, and deployment entry points.
 
 ## Keep the change at its owner
 
