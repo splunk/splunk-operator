@@ -15,11 +15,6 @@ if [[ -z "${ECR_REPOSITORY}" ]]; then
   export ECR_REPOSITORY="${PRIVATE_REGISTRY}"
 fi
 
-if [[ -z "${EKS_CLUSTER_K8_VERSION}" ]]; then
-  echo "EKS_CLUSTER_K8_VERSION not set. Changing to 1.36"
-  export EKS_CLUSTER_K8_VERSION="1.36"
-fi
-
 # Wait for the aws-ebs-csi-driver addon to leave CREATING/UPDATING state before
 # attempting an update. EKS returns 409 ResourceInUseException when UpdateAddon
 # is called while the addon is still converging.
@@ -192,7 +187,7 @@ function createCluster() {
   found=$(eksctl get cluster --name "${TEST_CLUSTER_NAME}" -v 0)
   if [ -z "${found}" ]; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) eks-bootstrap:cluster-create:start"
-    eksctl create cluster --name=${TEST_CLUSTER_NAME} --nodes=${CLUSTER_WORKERS} --vpc-public-subnets=${EKS_VPC_PUBLIC_SUBNET_STRING} --vpc-private-subnets=${EKS_VPC_PRIVATE_SUBNET_STRING} --instance-types=${EKS_INSTANCE_TYPE} --version=${EKS_CLUSTER_K8_VERSION}
+    eksctl create cluster --name=${TEST_CLUSTER_NAME} --nodes=${CLUSTER_WORKERS} --vpc-public-subnets=${EKS_VPC_PUBLIC_SUBNET_STRING} --vpc-private-subnets=${EKS_VPC_PRIVATE_SUBNET_STRING} --instance-types=${EKS_INSTANCE_TYPE} --version="${EKS_CLUSTER_K8_VERSION}"
     if [ $? -ne 0 ]; then
       echo "Unable to create cluster - ${TEST_CLUSTER_NAME}"
       return 1

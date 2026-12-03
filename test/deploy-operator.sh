@@ -3,7 +3,7 @@
 scriptdir=$(dirname "$0")
 topdir=${scriptdir}/..
 
-source ${scriptdir}/env.sh
+source "${scriptdir}/env.sh" || exit 1
 
 # Check if exactly 2 arguments are supplied
 if [ "$#" -ne 2 ]; then

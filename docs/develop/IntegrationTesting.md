@@ -1031,7 +1031,7 @@ kubectl get all,pvc --all-namespaces -o json | \
 | `SPLUNK_OPERATOR_IMAGE` | `splunk/splunk-operator:latest` | Operator image used in tests |
 | `SPLUNK_ENTERPRISE_IMAGE` | `splunk/splunk:latest` | Splunk Enterprise image |
 | `CLUSTER_PROVIDER` | `eks` | Cluster type: `kind`, `eks`, `azure`, `gcp` |
-| `PRIVATE_REGISTRY` | `localhost:5000` (kind) | Registry the cluster pulls images from |
+| `PRIVATE_REGISTRY` | Provider registry, or `localhost:5000` for kind | Registry the cluster pulls images from. `test/env.sh` resolves it from the provider settings when unset. |
 | `DEPLOYMENT_TYPE` | `manifest` | `manifest` or `helm` |
 
 ### Test Selection
@@ -1046,6 +1046,8 @@ kubectl get all,pvc --all-namespaces -o json | \
 ### Cloud Provider Credentials
 
 Cloud provider variables below are used to create Kubernetes Secrets in each test namespace for SmartStore, App Framework, and index tests. In CI, these are populated from repository secrets. For local runs, export them in your shell or source them from a `.env` file.
+
+Disposable EKS, GKE, and AKS test clusters use the Kubernetes minor defaults in `test/env.sh`. CI can override each provider independently with `PIPELINE_EKS_CLUSTER_K8_VERSION`, `PIPELINE_GKE_CLUSTER_K8_VERSION`, or `PIPELINE_AKS_CLUSTER_K8_VERSION`.
 
 Credential validation runs whenever a `TestCaseEnv` is created with `CLUSTER_PROVIDER=eks`, `azure`, or `gcp`, regardless of which test suite is running. This means that even a smoke suite fails during setup when its selected cloud provider's required credentials are missing. Tests using `CLUSTER_PROVIDER=kind` (or another non-cloud provider) do not create these cloud Secrets and can leave the variables unset.
 
