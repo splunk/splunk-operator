@@ -36,6 +36,16 @@ nack:
   crds:
     create: false
 
+# Required when PostgreSQL is enabled and cloudnative-pg.enabled is false.
+# Helm verifies this external controller before applying release resources.
+postgresql:
+  cnpgController:
+    name: ""
+    namespace: ""
+    # CNPG version declaration for custom tags/digest-only external images.
+    # Applies to controller and bootstrap; exact upstream tags need no override.
+    version: ""
+
 # Splunk Operator configurations
 splunkOperator:
 
