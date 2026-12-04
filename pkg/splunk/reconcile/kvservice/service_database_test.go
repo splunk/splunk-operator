@@ -24,6 +24,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
@@ -171,18 +172,18 @@ func TestTenantStatusIsUnknownWhenEvaluationCannotRun(t *testing.T) {
 			t.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
 			cr, _, c := postgresReadinessFixture(t)
 			ctx := t.Context()
-			previous := []enterpriseApi.KVServiceTenantStatus{{Name: "alpha", Namespace: "ns-a", Ready: true, Reason: enterpriseApi.KVServiceTenantReady}}
+			previous := []servicesApi.KVServiceTenantStatus{{Name: "alpha", Namespace: "ns-a", Ready: true, Reason: servicesApi.KVServiceTenantReady}}
 			cr.Status.Tenants = previous
 			require.NoError(t, c.Status().Update(ctx, cr))
 			guarded := c
 			if failure == "reservation" {
 				ring := &corev1.Secret{}
 				require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: common.KVServiceTenantVerificationKeysName}, ring))
-				ring.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(&enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "previous", UID: "previous"}}, enterpriseApi.GroupVersion.WithKind("KVService"))}
+				ring.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(&servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "previous", UID: "previous"}}, servicesApi.GroupVersion.WithKind("KVService"))}
 				require.NoError(t, c.Update(ctx, ring))
 			} else if failure == "list" {
 				guarded = interceptor.NewClient(c, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					if _, services := list.(*enterpriseApi.KVServiceList); services {
+					if _, services := list.(*servicesApi.KVServiceList); services {
 						return errors.New("list unavailable")
 					}
 					return c.List(ctx, list, opts...)
@@ -239,7 +240,7 @@ func TestTenantTransitionEventsWaitForSuccessfulStatusWrite(t *testing.T) {
 	require.NoError(t, c.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns-a", Name: "splunk-ns-a-secret"}}))
 	writeErr := errors.New("status unavailable")
 	guarded := interceptor.NewClient(c, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-		if _, service := obj.(*enterpriseApi.KVService); service && subresource == "status" {
+		if _, service := obj.(*servicesApi.KVService); service && subresource == "status" {
 			return writeErr
 		}
 		return c.SubResource(subresource).Update(ctx, obj, opts...)
@@ -259,7 +260,7 @@ func TestTenantTransitionEventsWaitForSuccessfulStatusWrite(t *testing.T) {
 }
 
 func TestNoTenantsConditionDoesNotBlockService(t *testing.T) {
-	cr := &enterpriseApi.KVService{}
+	cr := &servicesApi.KVService{}
 	setTenantCondition(cr, true)
 	condition := meta.FindStatusCondition(cr.Status.Conditions, "TenantsReady")
 	require.Equal(t, metav1.ConditionTrue, condition.Status)

@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package v4
+package v4_test
 
 import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,8 +46,8 @@ func TestCommonWorkloadSpecSerialization(t *testing.T) {
 	var expected map[string]any
 	require.NoError(t, json.Unmarshal([]byte(manifest), &expected))
 	for name, spec := range map[string]any{
-		"enterprise": &CommonSplunkSpec{},
-		"kvservice":  &KVServiceSpec{},
+		"enterprise": &enterpriseApi.CommonSplunkSpec{},
+		"kvservice":  &servicesApi.KVServiceSpec{},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(manifest), spec))
@@ -65,7 +68,7 @@ func TestCommonWorkloadSpecSerialization(t *testing.T) {
 		})
 	}
 
-	var enterprise CommonSplunkSpec
+	var enterprise enterpriseApi.CommonSplunkSpec
 	require.NoError(t, json.Unmarshal([]byte(manifest), &enterprise))
 	copy := enterprise.DeepCopy()
 	copy.PodAnnotations["custom"] = "changed"
@@ -91,9 +94,9 @@ func TestKVServiceOptionalNumericFieldsSerialization(t *testing.T) {
 		{name: "explicit value", value: ptr.To(int32(3)), want: "3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			spec := KVServiceSpec{
+			spec := servicesApi.KVServiceSpec{
 				Replicas: tc.value,
-				Autoscaling: &KVServiceAutoscalingSpec{
+				Autoscaling: &servicesApi.KVServiceAutoscalingSpec{
 					MinReplicas: tc.value, MaxReplicas: tc.value,
 					TargetAverageUtilizationCPU: tc.value, TargetAverageUtilizationMemory: tc.value,
 				},
@@ -114,8 +117,8 @@ func TestKVServiceOptionalNumericFieldsSerialization(t *testing.T) {
 }
 
 func TestKVServiceSpecExcludesEnterpriseSettings(t *testing.T) {
-	kvservice := reflect.TypeOf(KVServiceSpec{})
-	enterprise := reflect.TypeOf(CommonSplunkSpec{})
+	kvservice := reflect.TypeOf(servicesApi.KVServiceSpec{})
+	enterprise := reflect.TypeOf(enterpriseApi.CommonSplunkSpec{})
 	// Check every Enterprise-specific field, including legacy API fields.
 	for i := 0; i < enterprise.NumField(); i++ {
 		field := enterprise.Field(i).Name
@@ -133,7 +136,7 @@ func TestKVServiceSpecExcludesEnterpriseSettings(t *testing.T) {
 
 func TestEnterpriseInlineDefaultsRemainSupported(t *testing.T) {
 	const manifest = `{"defaults":"splunk:\n  hec:\n    enable: false\n"}`
-	var spec CommonSplunkSpec
+	var spec enterpriseApi.CommonSplunkSpec
 	require.NoError(t, json.Unmarshal([]byte(manifest), &spec))
 	assert.Equal(t, "splunk:\n  hec:\n    enable: false\n", spec.Defaults)
 	encoded, err := json.Marshal(spec)

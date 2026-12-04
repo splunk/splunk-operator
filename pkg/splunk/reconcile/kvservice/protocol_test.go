@@ -15,6 +15,8 @@
 package kvservice
 
 import (
+	"testing"
+
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/stretchr/testify/require"
@@ -24,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"testing"
 )
 
 func TestKVServiceClientProtocolDiagnosticsAndRecovery(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -35,9 +36,9 @@ import (
 
 func TestKVServiceAdmissionManagedEnvironment(t *testing.T) {
 	for _, name := range []string{"KVSERVICE_CMPK_TENANT_MAP_DIR", "KVSERVICE_CMPK_TENANT_VERIFICATION_KEYS_DIR", "KVSERVICE_DB_PASSWORD", "KVSERVICE_DB_SERVICE_PASSWORD", "KVSERVICE_CMPK_SERVICE_PASSWORD_FILE"} {
-		obj := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{
+		obj := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{
 			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{ExtraEnv: []corev1.EnvVar{{Name: name, Value: "override"}}},
-			Postgres:           enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
+			Postgres:           servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
 		}}
 		require.NotEmpty(t, ValidateKVServiceUpdate(obj, obj))
 	}
@@ -52,9 +53,9 @@ func TestKVServiceAdmissionReservesTLSOverridesOnlyWithHTTPS(t *testing.T) {
 	for _, name := range []string{"TLS_CERTIFICATE", "TLS_PRIVATE_KEY", "TLS_HOST", "TLS_PORT"} {
 		t.Run(name, func(t *testing.T) {
 			for _, withCerts := range []bool{false, true} {
-				obj := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{
+				obj := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{
 					CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{ExtraEnv: []corev1.EnvVar{{Name: name, Value: "override"}}},
-					Postgres:           enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
+					Postgres:           servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
 				}}
 				if withCerts {
 					obj.Spec.Scheme = "https"
@@ -90,7 +91,7 @@ func TestKVServiceAdmissionProbeOverrides(t *testing.T) {
 		{"negative threshold", &enterpriseApi.Probe{FailureThreshold: -1}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			obj := &enterpriseApi.KVService{}
+			obj := &servicesApi.KVService{}
 			obj.Spec.LivenessProbe, obj.Spec.ReadinessProbe = test.probe, test.probe
 			original := obj.DeepCopy()
 			errs := validateKVServiceSpec(obj)
@@ -106,7 +107,7 @@ func TestKVServiceAdmissionAllowsTerminatingCleanupWithoutSpecChange(t *testing.
 	t.Cleanup(func() {
 		require.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.CertManagement): previous}))
 	})
-	old := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Finalizers: []string{"cleanup"}}}
+	old := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Finalizers: []string{"cleanup"}}}
 	old.Spec.Scheme = "https"
 	old.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "tls"}}}
 	obj := old.DeepCopy()
@@ -124,7 +125,7 @@ func TestKVServiceAdmissionAllowsTerminatingCleanupWithoutSpecChange(t *testing.
 func TestKVServiceAdmissionCertificateNames(t *testing.T) {
 	for _, name := range []string{"", "Bad_Name"} {
 		t.Run(name, func(t *testing.T) {
-			obj := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{Scheme: "https"}}
+			obj := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{Scheme: "https"}}
 			obj.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: name}}}
 			require.ErrorContains(t, validateKVServiceSpec(obj).ToAggregate(), "spec.certs[0].secretRef.name")
 			obj.Spec.Scheme = "http"
@@ -140,8 +141,8 @@ func TestKVServiceAdmissionFeatureGate(t *testing.T) {
 	t.Cleanup(func() {
 		require.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.KVService): oldKV, string(config.PostgresController): oldPG}))
 	})
-	obj := &enterpriseApi.KVService{TypeMeta: metav1.TypeMeta{APIVersion: enterpriseApi.GroupVersion.String(), Kind: "KVService"},
-		ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}, Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	obj := &servicesApi.KVService{TypeMeta: metav1.TypeMeta{APIVersion: servicesApi.GroupVersion.String(), Kind: "KVService"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}, Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	raw, err := json.Marshal(obj)
 	require.NoError(t, err)
 	for _, kvEnabled := range []bool{false, true} {
@@ -149,7 +150,7 @@ func TestKVServiceAdmissionFeatureGate(t *testing.T) {
 			require.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.KVService): kvEnabled, string(config.PostgresController): pgEnabled}))
 			for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update, admissionv1.Delete} {
 				request := &admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{Operation: operation, Namespace: obj.Namespace,
-					Resource: metav1.GroupVersionResource{Group: enterpriseApi.GroupVersion.Group, Version: enterpriseApi.GroupVersion.Version, Resource: "kvservices"},
+					Resource: metav1.GroupVersionResource{Group: servicesApi.GroupVersion.Group, Version: servicesApi.GroupVersion.Version, Resource: "kvservices"},
 					Object:   runtime.RawExtension{Raw: raw}, OldObject: runtime.RawExtension{Raw: raw}}}
 				_, err := Validate(request, DefaultValidators)
 				if operation == admissionv1.Create && (!kvEnabled || !pgEnabled) {
@@ -168,8 +169,9 @@ func TestKVServiceSingletonAdmission(t *testing.T) {
 	})
 	scheme := runtime.NewScheme()
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
-	obj := &enterpriseApi.KVService{TypeMeta: metav1.TypeMeta{APIVersion: enterpriseApi.GroupVersion.String(), Kind: "KVService"},
-		ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "shared"}, Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	require.NoError(t, servicesApi.AddToScheme(scheme))
+	obj := &servicesApi.KVService{TypeMeta: metav1.TypeMeta{APIVersion: servicesApi.GroupVersion.String(), Kind: "KVService"},
+		ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "shared"}, Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	require.Error(t, ValidateKVServiceCreateWithContext(obj, nil).ToAggregate())
 	raw, err := json.Marshal(obj)
 	require.NoError(t, err)
@@ -188,7 +190,7 @@ func TestKVServiceSingletonAdmission(t *testing.T) {
 			cached := fake.NewClientBuilder().WithScheme(scheme).Build()
 			live := fake.NewClientBuilder().WithScheme(scheme).Build()
 			if tc.namespace != "" {
-				existing := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: tc.namespace}}
+				existing := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: tc.namespace}}
 				if tc.terminating {
 					now := metav1.Now()
 					existing.DeletionTimestamp, existing.Finalizers = &now, []string{"test/pending-cleanup"}

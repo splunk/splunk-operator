@@ -23,6 +23,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/internal/controller/common"
 	"github.com/splunk/splunk-operator/pkg/config"
 	metrics "github.com/splunk/splunk-operator/pkg/splunk/client/metrics"
@@ -67,9 +68,9 @@ type KVServiceReconciler struct {
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;delete
 
-// +kubebuilder:rbac:groups=enterprise.splunk.com,resources=kvservices,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=enterprise.splunk.com,resources=kvservices/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=enterprise.splunk.com,resources=kvservices/finalizers,verbs=update
+// +kubebuilder:rbac:groups=services.splunk.com,resources=kvservices,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=services.splunk.com,resources=kvservices/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=services.splunk.com,resources=kvservices/finalizers,verbs=update
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=platform.splunk.com,resources=postgresdatabases,verbs=get;list;watch;create;update
 
@@ -92,7 +93,7 @@ func (r *KVServiceReconciler) mapConfigMapToKVServices(ctx context.Context, obj 
 	if !ok {
 		return nil
 	}
-	var list enterpriseApi.KVServiceList
+	var list servicesApi.KVServiceList
 	if err := r.List(ctx, &list, client.InNamespace(cm.Namespace)); err != nil {
 		log.FromContext(ctx).Error(err, "could not list KVServices for ConfigMap", "configMap", cm.Name)
 		return nil
@@ -121,7 +122,7 @@ func kvServicePeerChangedPredicate() predicate.Predicate {
 }
 
 func (r *KVServiceReconciler) mapKVServicePeers(ctx context.Context, obj client.Object) []reconcile.Request {
-	if _, ok := obj.(*enterpriseApi.KVService); !ok {
+	if _, ok := obj.(*servicesApi.KVService); !ok {
 		return nil
 	}
 	services, err := k8sops.ListKVServices(ctx, r.Client, client.InNamespace(obj.GetNamespace()))
@@ -143,9 +144,9 @@ func (r *KVServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Recorder = mgr.GetEventRecorder("kvservice-controller")
 	}
 	builder := ctrl.NewControllerManagedBy(mgr).
-		For(&enterpriseApi.KVService{}).
+		For(&servicesApi.KVService{}).
 		Owns(&autoscalingv2.HorizontalPodAutoscaler{}).
-		Watches(&enterpriseApi.KVService{}, handler.EnqueueRequestsFromMapFunc(r.mapKVServicePeers),
+		Watches(&servicesApi.KVService{}, handler.EnqueueRequestsFromMapFunc(r.mapKVServicePeers),
 			ctrlbuilder.WithPredicates(kvServicePeerChangedPredicate())).
 		WithEventFilter(predicate.Or(
 			common.GenerationChangedPredicate(),
@@ -164,31 +165,31 @@ func (r *KVServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestForOwner(
 				mgr.GetScheme(),
 				mgr.GetRESTMapper(),
-				&enterpriseApi.KVService{},
+				&servicesApi.KVService{},
 			)).
 		Watches(&corev1.Secret{},
 			handler.EnqueueRequestForOwner(
 				mgr.GetScheme(),
 				mgr.GetRESTMapper(),
-				&enterpriseApi.KVService{},
+				&servicesApi.KVService{},
 			)).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestForOwner(
 				mgr.GetScheme(),
 				mgr.GetRESTMapper(),
-				&enterpriseApi.KVService{},
+				&servicesApi.KVService{},
 			)).
 		Watches(&corev1.ConfigMap{},
 			handler.EnqueueRequestForOwner(
 				mgr.GetScheme(),
 				mgr.GetRESTMapper(),
-				&enterpriseApi.KVService{},
+				&servicesApi.KVService{},
 			)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToKVServices))
 
 	if config.DefaultMutableFeatureGate.Enabled(config.CertManagement) {
 		builder = builder.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(
-			certs.CertSecretMapper(mgr.GetClient(), &enterpriseApi.KVServiceList{})))
+			certs.CertSecretMapper(mgr.GetClient(), &servicesApi.KVServiceList{})))
 	}
 	if config.DefaultMutableFeatureGate.Enabled(config.PostgresController) {
 		if err := mgr.GetFieldIndexer().IndexField(context.Background(), &platformApi.PostgresDatabase{}, k8sops.KVServiceDatabaseDependencyIndex, k8sops.KVServiceDatabaseDependencies); err != nil {

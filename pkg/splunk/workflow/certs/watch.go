@@ -24,6 +24,7 @@ import (
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 )
 
@@ -97,10 +98,10 @@ func certSecretReferencedBy(secretName string, cr client.Object) bool {
 }
 
 // crListItems extracts the individual items from any typed CR list.
-// Supports all 10 SOK enterprise CR list types.
+// Supports the SOK Enterprise and KVService CR list types.
 func crListItems(list client.ObjectList) []client.Object {
 	switch l := list.(type) {
-	case *enterpriseApi.KVServiceList:
+	case *servicesApi.KVServiceList:
 		items := make([]client.Object, len(l.Items))
 		for i := range l.Items {
 			items[i] = &l.Items[i]

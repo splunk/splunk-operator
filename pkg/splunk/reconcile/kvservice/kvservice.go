@@ -22,6 +22,7 @@ import (
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
@@ -47,7 +48,7 @@ func Apply(ctx context.Context, c splcommon.ControllerClient, key types.Namespac
 		}
 	}()
 
-	cr := &enterpriseApi.KVService{}
+	cr := &servicesApi.KVService{}
 	if err := c.Get(ctx, key, cr); err != nil {
 		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
@@ -55,8 +56,8 @@ func Apply(ctx context.Context, c splcommon.ControllerClient, key types.Namespac
 		return reconcile.Result{}, fmt.Errorf("load KVService: %w", err)
 	}
 	logger.InfoContext(ctx, "start", "crVersion", cr.GetResourceVersion(), "generation", cr.Generation)
-	cr.SetGroupVersionKind(enterpriseApi.GroupVersion.WithKind("KVService"))
-	if cr.Annotations[enterpriseApi.KVServicePausedAnnotation] == "true" && cr.DeletionTimestamp == nil {
+	cr.SetGroupVersionKind(servicesApi.GroupVersion.WithKind("KVService"))
+	if cr.Annotations[servicesApi.KVServicePausedAnnotation] == "true" && cr.DeletionTimestamp == nil {
 		if cr.Status.Phase == "" {
 			cr.Status.Phase = enterpriseApi.PhasePending
 		}
@@ -69,7 +70,7 @@ func Apply(ctx context.Context, c splcommon.ControllerClient, key types.Namespac
 	}
 	return ApplyKVService(ctx, c, recorder, cr)
 }
-func setConditions(cr *enterpriseApi.KVService, paused bool, message string) {
+func setConditions(cr *servicesApi.KVService, paused bool, message string) {
 	state := splcommon.SetPhaseAndConditions(cr.Status.Conditions, splcommon.PhaseConditionInput{
 		Phase: cr.Status.Phase, IsPaused: paused, Message: message, Generation: cr.Generation,
 	})
@@ -78,14 +79,14 @@ func setConditions(cr *enterpriseApi.KVService, paused bool, message string) {
 }
 
 // ApplyKVService reconciles config and workloads and records status for every outcome.
-func ApplyKVService(ctx context.Context, c splcommon.ControllerClient, recorder events.EventRecorder, cr *enterpriseApi.KVService) (result reconcile.Result, err error) {
+func ApplyKVService(ctx context.Context, c splcommon.ControllerClient, recorder events.EventRecorder, cr *servicesApi.KVService) (result reconcile.Result, err error) {
 	logger := logging.FromContext(ctx).With("func", "ApplyKVService")
 	logger.DebugContext(ctx, "reconciling KVService", "generation", cr.Generation, "replicas", ptr.Deref(cr.Spec.Replicas, 0))
 	previousPhase := cr.Status.Phase
 	previousConditions := slices.Clone(cr.Status.Conditions)
 	previousTenants := slices.Clone(cr.Status.Tenants)
 	result.RequeueAfter = 5 * time.Second
-	cr.SetGroupVersionKind(enterpriseApi.GroupVersion.WithKind("KVService"))
+	cr.SetGroupVersionKind(servicesApi.GroupVersion.WithKind("KVService"))
 	cr.Status.Phase = enterpriseApi.PhaseError
 	var statusMessage string
 	var tenantsEvaluated bool
@@ -216,11 +217,11 @@ func ApplyKVService(ctx context.Context, c splcommon.ControllerClient, recorder 
 	return result, nil
 }
 
-func recordTenantEvents(ctx context.Context, publisher *k8sops.K8EventPublisher, cr *enterpriseApi.KVService, previous []enterpriseApi.KVServiceTenantStatus) {
+func recordTenantEvents(ctx context.Context, publisher *k8sops.K8EventPublisher, cr *servicesApi.KVService, previous []servicesApi.KVServiceTenantStatus) {
 	if cr.Status.Tenants == nil {
 		return
 	}
-	old := make(map[string]enterpriseApi.KVServiceTenantStatus, len(previous))
+	old := make(map[string]servicesApi.KVServiceTenantStatus, len(previous))
 	for _, tenant := range previous {
 		old[tenant.Namespace] = tenant
 	}
@@ -239,7 +240,7 @@ func recordTenantEvents(ctx context.Context, publisher *k8sops.K8EventPublisher,
 
 // Preserve last-known tenant details on early returns without claiming they were
 // evaluated in this reconciliation. Namespace changes do not bump CR generation.
-func setTenantCondition(cr *enterpriseApi.KVService, evaluated bool) {
+func setTenantCondition(cr *servicesApi.KVService, evaluated bool) {
 	condition := metav1.Condition{
 		Type:               "TenantsReady",
 		Status:             metav1.ConditionUnknown,

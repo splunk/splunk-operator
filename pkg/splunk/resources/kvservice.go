@@ -17,7 +17,7 @@ package resources
 import (
 	"strconv"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
@@ -66,7 +66,7 @@ func WithKVServiceEnabled(enabled bool) StatefulSetOption {
 }
 
 // GetKVServiceService builds the Service without API calls.
-func GetKVServiceService(cr splcommon.MetaObject, spec *enterpriseApi.KVServiceSpec) *corev1.Service {
+func GetKVServiceService(cr splcommon.MetaObject, spec *servicesApi.KVServiceSpec) *corev1.Service {
 
 	instanceType := splcommon.SplunkKVService
 	var service *corev1.Service
@@ -105,7 +105,7 @@ func GetKVServiceService(cr splcommon.MetaObject, spec *enterpriseApi.KVServiceS
 }
 
 // NewKVServiceDeployment builds the desired Deployment without API calls.
-func NewKVServiceDeployment(cr *enterpriseApi.KVService) *appsv1.Deployment {
+func NewKVServiceDeployment(cr *servicesApi.KVService) *appsv1.Deployment {
 	spec := cr.Spec.DeepCopy()
 	instanceType := splcommon.SplunkKVService
 
@@ -175,18 +175,18 @@ func NewKVServiceDeployment(cr *enterpriseApi.KVService) *appsv1.Deployment {
 	return deployment
 }
 
-func kvServiceProtocol(spec *enterpriseApi.KVServiceSpec) string {
+func kvServiceProtocol(spec *servicesApi.KVServiceSpec) string {
 	if spec.Scheme == "https" {
 		return "https"
 	}
 	return "http"
 }
 
-func kvServicePortName(spec *enterpriseApi.KVServiceSpec) string {
+func kvServicePortName(spec *servicesApi.KVServiceSpec) string {
 	return splutil.GetPortName("kvservice", kvServiceProtocol(spec))
 }
 
-func getKVServiceContainerPort(spec *enterpriseApi.KVServiceSpec) corev1.ContainerPort {
+func getKVServiceContainerPort(spec *servicesApi.KVServiceSpec) corev1.ContainerPort {
 	return corev1.ContainerPort{
 		Name:          kvServicePortName(spec),
 		ContainerPort: splcommon.KVServicePort,
@@ -194,7 +194,7 @@ func getKVServiceContainerPort(spec *enterpriseApi.KVServiceSpec) corev1.Contain
 	}
 }
 
-func getKVServiceServicePort(spec *enterpriseApi.KVServiceSpec) corev1.ServicePort {
+func getKVServiceServicePort(spec *servicesApi.KVServiceSpec) corev1.ServicePort {
 	return corev1.ServicePort{
 		Name:       kvServicePortName(spec),
 		Port:       splcommon.KVServicePort,
@@ -203,7 +203,7 @@ func getKVServiceServicePort(spec *enterpriseApi.KVServiceSpec) corev1.ServicePo
 	}
 }
 
-func kvServiceProbeScheme(spec *enterpriseApi.KVServiceSpec) corev1.URIScheme {
+func kvServiceProbeScheme(spec *servicesApi.KVServiceSpec) corev1.URIScheme {
 	if spec.Scheme == "https" {
 		return corev1.URISchemeHTTPS
 	}
@@ -211,7 +211,7 @@ func kvServiceProbeScheme(spec *enterpriseApi.KVServiceSpec) corev1.URIScheme {
 }
 
 // ConfigureKVServiceHTTPProbes applies configured TLS scheme and probe timing settings.
-func ConfigureKVServiceHTTPProbes(template *corev1.PodTemplateSpec, spec *enterpriseApi.KVServiceSpec) {
+func ConfigureKVServiceHTTPProbes(template *corev1.PodTemplateSpec, spec *servicesApi.KVServiceSpec) {
 
 	kvserviceLivenessProbe := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
@@ -297,7 +297,7 @@ func configureKVServiceSecurity(podTemplateSpec *corev1.PodTemplateSpec) {
 }
 
 // configureKVServicePortsAndVolumes adds user-defined ports and volume mounts.
-func configureKVServicePortsAndVolumes(podTemplateSpec *corev1.PodTemplateSpec, spec *enterpriseApi.KVServiceSpec) {
+func configureKVServicePortsAndVolumes(podTemplateSpec *corev1.PodTemplateSpec, spec *servicesApi.KVServiceSpec) {
 	// Add the ports from the KVService Service template.
 	if spec.ServiceTemplate.Spec.Ports != nil {
 		for idx := range podTemplateSpec.Spec.Containers {
@@ -328,7 +328,7 @@ func configureKVServicePortsAndVolumes(podTemplateSpec *corev1.PodTemplateSpec, 
 }
 
 // SetKVServiceVolumeDefaults sets default modes for KVService Secret and ConfigMap volumes.
-func SetKVServiceVolumeDefaults(spec *enterpriseApi.KVServiceSpec) {
+func SetKVServiceVolumeDefaults(spec *servicesApi.KVServiceSpec) {
 	if spec.Volumes == nil {
 		spec.Volumes = []corev1.Volume{}
 	}

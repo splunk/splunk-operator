@@ -515,7 +515,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices
   verbs:
@@ -527,13 +527,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices/finalizers
   verbs:
   - update
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices/status
   verbs:

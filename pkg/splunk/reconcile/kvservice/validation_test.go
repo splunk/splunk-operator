@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	"github.com/stretchr/testify/assert"
@@ -31,12 +32,12 @@ func TestValidateKVServiceSpec(t *testing.T) {
 	t.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
 	ctx := context.TODO()
 	c := spltest.NewMockClient()
-	cr := &enterpriseApi.KVService{
+	cr := &servicesApi.KVService{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "stack1",
 			Namespace: "test",
 		},
-		Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}},
+		Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}},
 	}
 
 	err := validateKVServiceSpec(ctx, c, cr)
@@ -59,14 +60,14 @@ func TestValidateKVServiceSpec(t *testing.T) {
 		t.Error("invalid image pull policy must fail validation")
 	}
 	cr.Spec.ImagePullPolicy = "IfNotPresent"
-	for name, spec := range map[string]enterpriseApi.KVServiceSpec{
+	for name, spec := range map[string]servicesApi.KVServiceSpec{
 		"liveness timing":  {LivenessProbe: &enterpriseApi.Probe{TimeoutSeconds: -1}},
 		"readiness timing": {ReadinessProbe: &enterpriseApi.Probe{PeriodSeconds: -1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec.Spec = cr.Spec.Spec
 			spec.Postgres = cr.Spec.Postgres
-			invalid := &enterpriseApi.KVService{ObjectMeta: cr.ObjectMeta, Spec: spec}
+			invalid := &servicesApi.KVService{ObjectMeta: cr.ObjectMeta, Spec: spec}
 			if err := validateKVServiceSpec(ctx, c, invalid); err == nil {
 				t.Error("negative probe timing must fail validation")
 			}
@@ -108,7 +109,7 @@ func TestValidateKVServiceCertsFeatureGate(t *testing.T) {
 	t.Cleanup(func() {
 		assert.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.CertManagement): previous}))
 	})
-	cr := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	cr := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	cr.Spec.Scheme = "https"
 	cr.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "postgres-ca"}}}
 	err := validateKVServiceSpec(context.Background(), spltest.NewMockClient(), cr)
@@ -125,8 +126,8 @@ func TestKVServiceReservesTLSOverridesOnlyWithHTTPS(t *testing.T) {
 	for _, name := range []string{"TLS_CERTIFICATE", "TLS_PRIVATE_KEY", "TLS_HOST", "TLS_PORT"} {
 		t.Run(name, func(t *testing.T) {
 			for _, withCerts := range []bool{false, true} {
-				cr := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{
-					Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
+				cr := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{
+					Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
 				}}
 				cr.Spec.ExtraEnv = []corev1.EnvVar{{Name: name, Value: "override"}}
 				if withCerts {
@@ -146,6 +147,6 @@ func TestKVServiceReservesTLSOverridesOnlyWithHTTPS(t *testing.T) {
 }
 
 func TestValidateKVServiceHTTPSRequiresCertificate(t *testing.T) {
-	cr := &enterpriseApi.KVService{Spec: enterpriseApi.KVServiceSpec{Scheme: "https"}}
+	cr := &servicesApi.KVService{Spec: servicesApi.KVServiceSpec{Scheme: "https"}}
 	assert.ErrorContains(t, validateKVServiceSpec(t.Context(), spltest.NewMockClient(), cr), "spec.scheme https requires a serving certificate")
 }

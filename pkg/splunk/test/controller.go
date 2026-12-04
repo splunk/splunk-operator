@@ -24,6 +24,7 @@ import (
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -80,8 +81,8 @@ func enterpriseObjCopier(dst, src *client.Object) bool {
 		*dstP.(*enterpriseApi.MonitoringConsole) = *srcP.(*enterpriseApi.MonitoringConsole)
 	case *enterpriseApi.NoahCluster:
 		*dstP.(*enterpriseApi.NoahCluster) = *srcP.(*enterpriseApi.NoahCluster)
-	case *enterpriseApi.KVService:
-		*dstP.(*enterpriseApi.KVService) = *srcP.(*enterpriseApi.KVService)
+	case *servicesApi.KVService:
+		*dstP.(*servicesApi.KVService) = *srcP.(*servicesApi.KVService)
 	default:
 		return false
 	}
@@ -145,8 +146,8 @@ func enterpriseObjListCopier(dst, src *client.ObjectList) bool {
 		*dstP.(*enterpriseApi.StandaloneList) = *srcP.(*enterpriseApi.StandaloneList)
 	case *enterpriseApi.MonitoringConsoleList:
 		*dstP.(*enterpriseApi.MonitoringConsoleList) = *srcP.(*enterpriseApi.MonitoringConsoleList)
-	case *enterpriseApi.KVServiceList:
-		*dstP.(*enterpriseApi.KVServiceList) = *srcP.(*enterpriseApi.KVServiceList)
+	case *servicesApi.KVServiceList:
+		*dstP.(*servicesApi.KVServiceList) = *srcP.(*servicesApi.KVServiceList)
 	default:
 		return false
 	}
@@ -641,6 +642,7 @@ func (c *MockClient) CheckCalls(t *testing.T, testname string, wantCalls map[str
 
 func setupScheme(scheme *runtime.Scheme) {
 	enterpriseApi.AddToScheme(scheme)
+	servicesApi.AddToScheme(scheme)
 	enterpriseApiV3.AddToScheme(scheme)
 	appsv1.AddToScheme(scheme)
 	corev1.AddToScheme(scheme)
@@ -777,11 +779,11 @@ func testReconcileForResource(t *testing.T, c *MockClient, methodPlus string, re
 		cr.SetGroupVersionKind(gvk)
 		c.Create(context.Background(), cr)
 
-	case *enterpriseApi.KVService:
-		cr := resource.(*enterpriseApi.KVService)
+	case *servicesApi.KVService:
+		cr := resource.(*servicesApi.KVService)
 		gvk := schema.GroupVersionKind{
-			Group:   "enterprise.splunk.com",
-			Version: "v4",
+			Group:   servicesApi.GroupVersion.Group,
+			Version: servicesApi.GroupVersion.Version,
 			Kind:    "KVService",
 		}
 		cr.SetGroupVersionKind(gvk)

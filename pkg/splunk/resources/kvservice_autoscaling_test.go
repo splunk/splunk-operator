@@ -17,7 +17,7 @@ package resources
 import (
 	"testing"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,15 +34,15 @@ func TestGetKVServiceHorizontalPodAutoscaler(t *testing.T) {
 		wantScaleDownStabilizationSeconds int32 = 600
 	)
 
-	cr := &enterpriseApi.KVService{
-		TypeMeta: metav1.TypeMeta{APIVersion: "enterprise.splunk.com/v4", Kind: "KVService"},
+	cr := &servicesApi.KVService{
+		TypeMeta: metav1.TypeMeta{APIVersion: "services.splunk.com/v1", Kind: "KVService"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "stack1",
 			Namespace: "test",
 			UID:       "kvservice-uid",
 		},
-		Spec: enterpriseApi.KVServiceSpec{
-			Autoscaling: &enterpriseApi.KVServiceAutoscalingSpec{
+		Spec: servicesApi.KVServiceSpec{
+			Autoscaling: &servicesApi.KVServiceAutoscalingSpec{
 				MinReplicas: ptr.To(wantMinReplicas), MaxReplicas: ptr.To(wantMaxReplicas),
 				TargetAverageUtilizationCPU: ptr.To(wantCPUUtilization), TargetAverageUtilizationMemory: ptr.To(wantMemoryUtilization),
 			},
@@ -56,8 +56,8 @@ func TestGetKVServiceHorizontalPodAutoscaler(t *testing.T) {
 	if hpa.Name != "splunk-stack1-kvservice-hpa" {
 		t.Errorf("HPA name = %q; want splunk-stack1-kvservice-hpa", hpa.Name)
 	}
-	if hpa.Spec.ScaleTargetRef.APIVersion != "enterprise.splunk.com/v4" || hpa.Spec.ScaleTargetRef.Kind != "KVService" || hpa.Spec.ScaleTargetRef.Name != "stack1" {
-		t.Errorf("HPA scale target = %#v; want enterprise.splunk.com/v4 KVService stack1", hpa.Spec.ScaleTargetRef)
+	if hpa.Spec.ScaleTargetRef.APIVersion != "services.splunk.com/v1" || hpa.Spec.ScaleTargetRef.Kind != "KVService" || hpa.Spec.ScaleTargetRef.Name != "stack1" {
+		t.Errorf("HPA scale target = %#v; want services.splunk.com/v1 KVService stack1", hpa.Spec.ScaleTargetRef)
 	}
 	if hpa.Spec.MinReplicas == nil || *hpa.Spec.MinReplicas != wantMinReplicas || hpa.Spec.MaxReplicas != wantMaxReplicas {
 		t.Errorf("HPA replica bounds = %v..%d; want %d..%d", hpa.Spec.MinReplicas, hpa.Spec.MaxReplicas, wantMinReplicas, wantMaxReplicas)

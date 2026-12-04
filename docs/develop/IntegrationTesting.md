@@ -24,8 +24,11 @@ Use the lowest level that can prove the behavior:
 | Controller envtest | Reconciliation against the envtest API server and etcd; no workload pods | `make test-integration` |
 | In-cluster E2E | A built operator, real CRDs, storage, images, and Splunk Enterprise workloads on Kubernetes | Compile with `go test -run '^$' ./test/<suite>`; execute the selected suite as described below |
 
-`make test` is the combined package and controller test set. Do not use
-in-cluster E2E to prove behavior that unit or envtest coverage can establish.
+`make test` combines API schema, package and controller tests. API tests use
+envtest to check admission, defaults and subresources, including KVService at
+`services.splunk.com/v1`. The shared `test/testenv/` framework registers this API
+alongside the Enterprise and PostgreSQL APIs. Do not use in-cluster E2E to prove
+behavior that unit or envtest coverage can establish.
 
 ### Rendered operator RBAC
 

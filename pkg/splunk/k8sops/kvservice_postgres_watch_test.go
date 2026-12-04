@@ -17,8 +17,11 @@ package k8sops
 import (
 	"context"
 	"errors"
+	"testing"
+
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -27,12 +30,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"testing"
 )
 
 func TestKVServicePostgresDependencyMappings(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, platformApi.AddToScheme(scheme))
 	database := func(name, owner string) *platformApi.PostgresDatabase {
 		return &platformApi.PostgresDatabase{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shared", Annotations: map[string]string{splcommon.KVServiceTenantDatabaseOwnerAnnotation: "shared/" + owner}},
@@ -111,9 +114,10 @@ func TestKVServiceDependencyMappingHandlesListFailure(t *testing.T) {
 func TestDatabaseCollisionRepairWakesBlockedConsumer(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, platformApi.AddToScheme(scheme))
-	blocked := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Namespace: "shared"}}
-	other := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "other"}}
+	blocked := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "blocked", Namespace: "shared"}}
+	other := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "other"}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(blocked, other).Build()
 	mapper := KVServicePostgresMapper{Client: c}
 	for _, annotation := range []string{"", "shared/previous-manager"} {

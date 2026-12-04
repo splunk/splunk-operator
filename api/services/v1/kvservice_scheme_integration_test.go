@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package v4
+package v1
 
 import (
 	"context"
 	"testing"
+
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -45,7 +47,7 @@ func TestKVServiceSchemeSchema(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cr := &KVService{ObjectMeta: metav1.ObjectMeta{GenerateName: "kvservice-scheme-", Namespace: "default"}, Spec: KVServiceSpec{Scheme: tt.scheme, Postgres: KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 			if tt.certs {
-				cr.Spec.Certs = []CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "serving-cert"}}}
+				cr.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "serving-cert"}}}
 			}
 			// Use an unstructured object so omission and an explicit empty value
 			// exercise distinct API requests despite Scheme being a required Go string.

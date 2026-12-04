@@ -6,7 +6,7 @@ kind: ValidatingWebhookConfiguration
 metadata:
   name: kvservice-validation
 webhooks:
-- name: vkvservice.enterprise.splunk.com
+- name: vkvservice.services.splunk.com
   admissionReviewVersions:
   - v1
   clientConfig:
@@ -20,9 +20,9 @@ webhooks:
   timeoutSeconds: 5
   rules:
   - apiGroups:
-    - enterprise.splunk.com
+    - services.splunk.com
     apiVersions:
-    - v4
+    - v1
     operations:
     - CREATE
     - UPDATE

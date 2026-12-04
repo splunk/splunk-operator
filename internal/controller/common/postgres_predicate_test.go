@@ -17,8 +17,8 @@ package common
 import (
 	"testing"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,8 +67,8 @@ func TestPostgresStatusChangedPredicate(t *testing.T) {
 		},
 		{
 			name: "KVService status update",
-			old:  &enterpriseApi.KVService{},
-			new:  &enterpriseApi.KVService{},
+			old:  &servicesApi.KVService{},
+			new:  &servicesApi.KVService{},
 			want: false,
 		},
 	}

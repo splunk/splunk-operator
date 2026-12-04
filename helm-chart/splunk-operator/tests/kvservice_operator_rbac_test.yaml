@@ -30,19 +30,19 @@ tests:
       - contains:
           path: rules
           content:
-            apiGroups: [enterprise.splunk.com]
+            apiGroups: [services.splunk.com]
             resources: [kvservices]
             verbs: [create, delete, get, list, patch, update, watch]
       - contains:
           path: rules
           content:
-            apiGroups: [enterprise.splunk.com]
+            apiGroups: [services.splunk.com]
             resources: [kvservices/status]
             verbs: [get, patch, update]
       - contains:
           path: rules
           content:
-            apiGroups: [enterprise.splunk.com]
+            apiGroups: [services.splunk.com]
             resources: [kvservices/finalizers]
             verbs: [update]
   - it: grants runtime permissions in namespace-only mode

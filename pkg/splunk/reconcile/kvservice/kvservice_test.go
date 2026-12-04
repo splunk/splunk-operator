@@ -27,6 +27,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
@@ -55,7 +56,7 @@ func TestKVServiceAutoscalingReconciliation(t *testing.T) {
 	ctx := t.Context()
 	cr, _, c := postgresReadinessFixture(t)
 	cr.Spec.Replicas = ptr.To(int32(2))
-	cr.Spec.Autoscaling = &enterpriseApi.KVServiceAutoscalingSpec{
+	cr.Spec.Autoscaling = &servicesApi.KVServiceAutoscalingSpec{
 		MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(60)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 	}
 	require.NoError(t, c.Update(ctx, cr))
@@ -99,7 +100,7 @@ func TestKVServiceAutoscalingReconciliation(t *testing.T) {
 	// An HPA ownership conflict must prevent a Ready status.
 	foreign := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: hpaKey.Name, Namespace: hpaKey.Namespace}}
 	require.NoError(t, c.Create(ctx, foreign))
-	cr.Spec.Autoscaling = &enterpriseApi.KVServiceAutoscalingSpec{
+	cr.Spec.Autoscaling = &servicesApi.KVServiceAutoscalingSpec{
 		MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(60)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 	}
 	require.NoError(t, c.Update(ctx, cr))
@@ -119,7 +120,7 @@ func TestKVServiceDisablesAutoscalingWhileServiceDatabaseIsUnready(t *testing.T)
 	ctx := t.Context()
 	cr, database, c := postgresReadinessFixture(t)
 	cr.Spec.Replicas = ptr.To(int32(4))
-	cr.Spec.Autoscaling = &enterpriseApi.KVServiceAutoscalingSpec{
+	cr.Spec.Autoscaling = &servicesApi.KVServiceAutoscalingSpec{
 		MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(60)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 	}
 	require.NoError(t, c.Update(ctx, cr))
@@ -227,7 +228,7 @@ func TestKVServiceReadinessAndConfigurationFailure(t *testing.T) {
 	if result.RequeueAfter != 0 {
 		t.Errorf("ready Deployment still polls: %v", result)
 	}
-	current := &enterpriseApi.KVService{}
+	current := &servicesApi.KVService{}
 	if err := c.Get(ctx, key, current); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +250,7 @@ func TestKVServiceReadinessAndConfigurationFailure(t *testing.T) {
 			if err := c.Get(ctx, key, current); err != nil {
 				t.Fatal(err)
 			}
-			current.Annotations = map[string]string{enterpriseApi.KVServicePausedAnnotation: "true"}
+			current.Annotations = map[string]string{servicesApi.KVServicePausedAnnotation: "true"}
 			if err := c.Update(ctx, current); err != nil {
 				t.Fatal(err)
 			}
@@ -268,9 +269,9 @@ func TestKVServiceReadinessAndConfigurationFailure(t *testing.T) {
 				t.Errorf("paused status missing: %+v", current.Status)
 			}
 			if annotation.remove {
-				delete(current.Annotations, enterpriseApi.KVServicePausedAnnotation)
+				delete(current.Annotations, servicesApi.KVServicePausedAnnotation)
 			} else {
-				current.Annotations[enterpriseApi.KVServicePausedAnnotation] = annotation.value
+				current.Annotations[servicesApi.KVServicePausedAnnotation] = annotation.value
 			}
 			if err := c.Update(ctx, current); err != nil {
 				t.Fatal(err)
@@ -332,7 +333,7 @@ func TestKVServicePostgresPreservesTenantPendingMessage(t *testing.T) {
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: tenant + "-database"}, database))
 		assert.Equal(t, cr.Spec.Postgres.ClusterRef, database.Spec.ClusterRef)
 	}
-	current := &enterpriseApi.KVService{}
+	current := &servicesApi.KVService{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, current))
 	assert.Equal(t, enterpriseApi.PhasePending, current.Status.Phase)
 	ready := meta.FindStatusCondition(current.Status.Conditions, string(enterpriseApi.ConditionReady))
@@ -362,7 +363,10 @@ func TestKVServicePausedStatus(t *testing.T) {
 	if err := enterpriseApi.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "paused", Namespace: "test", Generation: 9, Annotations: map[string]string{enterpriseApi.KVServicePausedAnnotation: "true"}}}
+	if err := servicesApi.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "paused", Namespace: "test", Generation: 9, Annotations: map[string]string{servicesApi.KVServicePausedAnnotation: "true"}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cr).WithObjects(cr).Build()
 	key := types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}
 	result, err := Apply(ctx, c, key, events.NewFakeRecorder(10))
@@ -423,7 +427,7 @@ func TestKVServiceCertificateMountsAndRotation(t *testing.T) {
 	assert.True(t, found, "KVService container must receive the certificate mount")
 	before := deployment.Spec.Template.DeepCopy()
 
-	requests := certs.CertSecretMapper(c, &enterpriseApi.KVServiceList{})(ctx, secret)
+	requests := certs.CertSecretMapper(c, &servicesApi.KVServiceList{})(ctx, secret)
 	if assert.Len(t, requests, 1, "certificate Secret updates must enqueue KVService") {
 		assert.Equal(t, key, requests[0].NamespacedName)
 	}

@@ -22,6 +22,7 @@ import (
 	"strconv"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
@@ -31,7 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func reconcileKVServiceCertificates(ctx context.Context, c client.Client, cr *enterpriseApi.KVService) (*certs.CertMountConfig, []corev1.EnvVar, error) {
+func reconcileKVServiceCertificates(ctx context.Context, c client.Client, cr *servicesApi.KVService) (*certs.CertMountConfig, []corev1.EnvVar, error) {
 	if cr.Spec.Scheme != "https" {
 		return nil, nil, nil
 	}

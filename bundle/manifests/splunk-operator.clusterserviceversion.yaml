@@ -100,42 +100,6 @@ metadata:
         },
         {
           "apiVersion": "enterprise.splunk.com/v4",
-          "kind": "KVService",
-          "metadata": {
-            "labels": {
-              "app.kubernetes.io/managed-by": "kustomize",
-              "app.kubernetes.io/name": "splunk-operator"
-            },
-            "name": "kvservice-sample"
-          },
-          "spec": {
-            "autoscaling": {
-              "maxReplicas": 10,
-              "minReplicas": 2,
-              "targetAverageUtilizationCPU": 60,
-              "targetAverageUtilizationMemory": 60
-            },
-            "postgres": {
-              "clusterRef": {
-                "name": "postgresql-cluster-dev"
-              }
-            },
-            "replicas": 2,
-            "resources": {
-              "limits": {
-                "cpu": "8",
-                "memory": "16Gi"
-              },
-              "requests": {
-                "cpu": "4",
-                "memory": "4Gi"
-              }
-            },
-            "scheme": "http"
-          }
-        },
-        {
-          "apiVersion": "enterprise.splunk.com/v4",
           "kind": "LicenseManager",
           "metadata": {
             "finalizers": [
@@ -357,18 +321,54 @@ metadata:
               }
             ]
           }
+        },
+        {
+          "apiVersion": "services.splunk.com/v1",
+          "kind": "KVService",
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/managed-by": "kustomize",
+              "app.kubernetes.io/name": "splunk-operator"
+            },
+            "name": "kvservice-sample"
+          },
+          "spec": {
+            "autoscaling": {
+              "maxReplicas": 10,
+              "minReplicas": 2,
+              "targetAverageUtilizationCPU": 60,
+              "targetAverageUtilizationMemory": 60
+            },
+            "postgres": {
+              "clusterRef": {
+                "name": "postgresql-cluster-dev"
+              }
+            },
+            "replicas": 2,
+            "resources": {
+              "limits": {
+                "cpu": "8",
+                "memory": "16Gi"
+              },
+              "requests": {
+                "cpu": "4",
+                "memory": "4Gi"
+              }
+            },
+            "scheme": "http"
+          }
         }
       ]
     capabilities: Seamless Upgrades
     categories: Big Data, Logging & Tracing, Monitoring, Security, AI/Machine Learning
     containerImage: splunk/splunk-operator@sha256:c4e0d314622699496f675760aad314520d050a66627fdf33e1e21fa28ca85d50
-    createdAt: "2026-11-16T20:03:04Z"
+    createdAt: "2026-12-03T19:30:23Z"
     description: The Splunk Operator for Kubernetes enables you to quickly and easily
       deploy Splunk Enterprise on your choice of private or public cloud provider.
       The Operator simplifies scaling and management of Splunk Enterprise by automating
       administrative workflows using Kubernetes best practices.
     olm.properties: '[{"type": "olm.maxOpenShiftVersion", "value": "4.22"}]'
-    operators.operatorframework.io/builder: operator-sdk-v1.42.0
+    operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/splunk/splunk-operator
   name: splunk-operator.v3.2.0
@@ -405,10 +405,10 @@ spec:
       name: ingestorclusters.enterprise.splunk.com
       version: v4
     - description: KVService is the Schema for the kvservices API
-      displayName: KV Service
+      displayName: KVService
       kind: KVService
-      name: kvservices.enterprise.splunk.com
-      version: v4
+      name: kvservices.services.splunk.com
+      version: v1
     - description: LicenseManager is the Schema for a Splunk Enterprise license manager.
       displayName: License Manager
       kind: LicenseManager
@@ -616,7 +616,6 @@ spec:
           - clustermasters
           - indexerclusters
           - ingestorclusters
-          - kvservices
           - licensemanagers
           - licensemasters
           - monitoringconsoles
@@ -639,7 +638,6 @@ spec:
           - clustermasters/finalizers
           - indexerclusters/finalizers
           - ingestorclusters/finalizers
-          - kvservices/finalizers
           - licensemanagers/finalizers
           - licensemasters/finalizers
           - monitoringconsoles/finalizers
@@ -656,7 +654,6 @@ spec:
           - clustermasters/status
           - indexerclusters/status
           - ingestorclusters/status
-          - kvservices/status
           - licensemanagers/status
           - licensemasters/status
           - monitoringconsoles/status
@@ -777,6 +774,40 @@ spec:
           verbs:
           - get
         - apiGroups:
+          - services.splunk.com
+          resources:
+          - kvservices
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - services.splunk.com
+          resources:
+          - kvservices/finalizers
+          verbs:
+          - update
+        - apiGroups:
+          - services.splunk.com
+          resources:
+          - kvservices/status
+          verbs:
+          - get
+          - patch
+          - update
+        - apiGroups:
+          - snapshot.storage.k8s.io
+          resources:
+          - volumesnapshots
+          verbs:
+          - get
+          - list
+          - patch
+        - apiGroups:
           - authentication.k8s.io
           resources:
           - tokenreviews
@@ -788,14 +819,6 @@ spec:
           - subjectaccessreviews
           verbs:
           - create
-        - apiGroups:
-          - snapshot.storage.k8s.io
-          resources:
-          - volumesnapshots
-          verbs:
-          - get
-          - list
-          - patch
         serviceAccountName: splunk-operator-controller-manager
       deployments:
       - label:
@@ -1009,13 +1032,13 @@ spec:
     containerPort: 443
     deploymentName: splunk-operator-controller-manager
     failurePolicy: Ignore
-    generateName: vkvservice.enterprise.splunk.com
+    generateName: vkvservice.services.splunk.com
     matchPolicy: Exact
     rules:
     - apiGroups:
-      - enterprise.splunk.com
+      - services.splunk.com
       apiVersions:
-      - v4
+      - v1
       operations:
       - CREATE
       - UPDATE

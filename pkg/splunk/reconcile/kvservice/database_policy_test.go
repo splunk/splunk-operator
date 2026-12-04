@@ -15,22 +15,23 @@
 package kvservice
 
 import (
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	"testing"
+
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"testing"
 )
 
 func TestClassifyTenantDatabaseRetentionAndOwnership(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared", UID: "current"}, Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared", UID: "current"}, Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	for _, tc := range []struct {
 		name     string
 		modify   func(*platformApi.PostgresDatabase)
-		services []enterpriseApi.KVService
+		services []servicesApi.KVService
 		adopt    bool
 		err      string
 	}{
@@ -40,7 +41,7 @@ func TestClassifyTenantDatabaseRetentionAndOwnership(t *testing.T) {
 		}, adopt: true},
 		{name: "previous manager still exists", modify: func(db *platformApi.PostgresDatabase) {
 			db.Annotations[splcommon.KVServiceTenantDatabaseOwnerAnnotation] = "shared/previous"
-		}, services: []enterpriseApi.KVService{{ObjectMeta: metav1.ObjectMeta{Name: "previous"}}}, err: "not managed"},
+		}, services: []servicesApi.KVService{{ObjectMeta: metav1.ObjectMeta{Name: "previous"}}}, err: "not managed"},
 		{name: "foreign namespace annotation", modify: func(db *platformApi.PostgresDatabase) {
 			db.Annotations[splcommon.KVServiceTenantDatabaseOwnerAnnotation] = "foreign/previous"
 		}, err: "not managed"},
@@ -52,15 +53,15 @@ func TestClassifyTenantDatabaseRetentionAndOwnership(t *testing.T) {
 		{name: "labels cannot override another live manager", modify: func(db *platformApi.PostgresDatabase) {
 			db.Annotations[splcommon.KVServiceTenantDatabaseOwnerAnnotation] = "shared/previous"
 			db.Labels = map[string]string{"app.kubernetes.io/managed-by": "splunk-operator", "app.kubernetes.io/instance": "splunk-kvs-kvservice"}
-		}, services: []enterpriseApi.KVService{{ObjectMeta: metav1.ObjectMeta{Name: "previous"}}}, err: "not managed"},
+		}, services: []servicesApi.KVService{{ObjectMeta: metav1.ObjectMeta{Name: "previous"}}}, err: "not managed"},
 		{name: "different cluster", modify: func(db *platformApi.PostgresDatabase) { db.Spec.ClusterRef.Name = "other" }, err: "incompatible"},
 		{name: "wrong database", modify: func(db *platformApi.PostgresDatabase) { db.Spec.Databases[0].Name = "other" }, err: "incompatible"},
 		{name: "delete policy", modify: func(db *platformApi.PostgresDatabase) { db.Spec.Databases[0].DeletionPolicy = "Delete" }, err: "incompatible"},
 		{name: "foreign controller", modify: func(db *platformApi.PostgresDatabase) {
-			db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(&enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other"}}, enterpriseApi.GroupVersion.WithKind("KVService"))}
+			db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(&servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other"}}, servicesApi.GroupVersion.WithKind("KVService"))}
 		}, err: "controller reference"},
 		{name: "current GC owner is not repaired", modify: func(db *platformApi.PostgresDatabase) {
-			db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, enterpriseApi.GroupVersion.WithKind("KVService"))}
+			db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, servicesApi.GroupVersion.WithKind("KVService"))}
 		}, err: "controller reference"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,7 +100,7 @@ func TestSystemDatabaseConflictHasSystemRepairAdvice(t *testing.T) {
 			case "unmanaged":
 				db.Annotations = nil
 			case "controller":
-				db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, enterpriseApi.GroupVersion.WithKind("KVService"))}
+				db.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, servicesApi.GroupVersion.WithKind("KVService"))}
 			case "configuration":
 				db.Spec.ClusterRef.Name = "other"
 			}
