@@ -19,8 +19,8 @@ import (
 	"fmt"
 	"strings"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -54,8 +54,8 @@ func KVServiceDatabaseDependencies(obj client.Object) []string {
 type KVServicePostgresMapper struct{ Client client.Client }
 
 // ListKVServices centralizes cached KVService listing and preserves API errors for callers.
-func ListKVServices(ctx context.Context, c client.Reader, opts ...client.ListOption) ([]enterpriseApi.KVService, error) {
-	var list enterpriseApi.KVServiceList
+func ListKVServices(ctx context.Context, c client.Reader, opts ...client.ListOption) ([]servicesApi.KVService, error) {
+	var list servicesApi.KVServiceList
 	if err := c.List(ctx, &list, opts...); err != nil {
 		return nil, fmt.Errorf("list KVServices: %w", err)
 	}

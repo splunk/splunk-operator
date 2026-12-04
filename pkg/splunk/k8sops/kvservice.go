@@ -22,8 +22,8 @@ import (
 	"slices"
 	"strconv"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	pgdatabase "github.com/splunk/splunk-operator/pkg/postgresql/database/core"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
@@ -53,14 +53,14 @@ type KVServicePostgresDependencies struct {
 
 // GetKVServiceDeploymentWithPostgresDependencies builds a Deployment using the
 // dependency snapshot already validated by the KVService reconciler.
-func GetKVServiceDeploymentWithPostgresDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, postgresDependencies *KVServicePostgresDependencies, extraEnv []corev1.EnvVar) (*appsv1.Deployment, error) {
+func GetKVServiceDeploymentWithPostgresDependencies(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService, postgresDependencies *KVServicePostgresDependencies, extraEnv []corev1.EnvVar) (*appsv1.Deployment, error) {
 	if postgresDependencies == nil {
 		return nil, fmt.Errorf("validated PostgreSQL dependencies are required for KVService %q", cr.Name)
 	}
 	return getKVServiceDeployment(ctx, c, cr, postgresDependencies, extraEnv)
 }
 
-func getKVServiceDeployment(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, postgresDependencies *KVServicePostgresDependencies, extraEnv []corev1.EnvVar) (*appsv1.Deployment, error) {
+func getKVServiceDeployment(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService, postgresDependencies *KVServicePostgresDependencies, extraEnv []corev1.EnvVar) (*appsv1.Deployment, error) {
 	desired := resources.NewKVServiceDeployment(cr)
 	current := &appsv1.Deployment{}
 	err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: desired.Name}, current)
@@ -126,7 +126,7 @@ func kvServiceSecretRevision(secret *corev1.Secret, key string) string {
 
 // ResolveKVServiceSystemDependencies resolves the shared cluster routes and the
 // credentials used to connect to the service database.
-func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
+func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
 	connection, err := resolveKVServiceDatabaseConnection(ctx, c, cr, database, databaseName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve system database connection for %q: %w", databaseName, err)
@@ -181,7 +181,7 @@ func ResolveKVServiceSystemDependencies(ctx context.Context, c splcommon.Control
 
 // ResolveKVServiceTenantDependencies resolves database-scoped credentials. Tenant
 // endpoints are not consumed: the workload uses the service database's shared routes.
-func ResolveKVServiceTenantDependencies(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
+func ResolveKVServiceTenantDependencies(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*KVServicePostgresDependencies, *platformApi.DatabaseInfo, error) {
 	connection, err := resolveKVServiceDatabaseConnection(ctx, c, cr, database, databaseName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve tenant database connection for %q: %w", databaseName, err)
@@ -201,7 +201,7 @@ type kvServiceDatabaseConnection struct {
 	info        *platformApi.DatabaseInfo
 }
 
-func resolveKVServiceDatabaseConnection(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*kvServiceDatabaseConnection, error) {
+func resolveKVServiceDatabaseConnection(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService, database *platformApi.PostgresDatabase, databaseName string) (*kvServiceDatabaseConnection, error) {
 	infoIndex := slices.IndexFunc(database.Status.Databases, func(info platformApi.DatabaseInfo) bool {
 		return info.Name == databaseName
 	})
@@ -230,9 +230,9 @@ func resolveKVServiceDatabaseConnection(ctx context.Context, c splcommon.Control
 }
 
 // UpdateKVServiceStatus retries conflicts without overwriting concurrent spec updates.
-func UpdateKVServiceStatus(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService) error {
+func UpdateKVServiceStatus(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest := &enterpriseApi.KVService{}
+		latest := &servicesApi.KVService{}
 		if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, latest); err != nil {
 			return fmt.Errorf("get KVService %q for status update: %w", cr.Name, err)
 		}
@@ -249,7 +249,7 @@ func UpdateKVServiceStatus(ctx context.Context, c splcommon.ControllerClient, cr
 func DeleteKVServiceCR(ctx context.Context, c splcommon.ControllerClient, cr splcommon.MetaObject) error {
 	logger := logging.FromContext(ctx).With("func", "DeleteKVServiceCR", "kind", cr.GetObjectKind().GroupVersionKind().Kind, "name", cr.GetName(), "namespace", cr.GetNamespace())
 
-	kvService := &enterpriseApi.KVService{}
+	kvService := &servicesApi.KVService{}
 	namespacedName := types.NamespacedName{
 		Namespace: cr.GetNamespace(),
 		Name:      splcommon.KVServiceCrName,
@@ -299,7 +299,7 @@ func removeOwnerReference(ownerRefs []metav1.OwnerReference, cr splcommon.MetaOb
 }
 
 // configureKVServiceConfigMapRevisions stamps content hashes for customer-provided ConfigMap volumes.
-func configureKVServiceConfigMapRevisions(ctx context.Context, client splcommon.ControllerClient, podTemplateSpec *corev1.PodTemplateSpec, cr *enterpriseApi.KVService) {
+func configureKVServiceConfigMapRevisions(ctx context.Context, client splcommon.ControllerClient, podTemplateSpec *corev1.PodTemplateSpec, cr *servicesApi.KVService) {
 	logger := logging.FromContext(ctx).With("func", "configureKVServiceConfigMapRevisions")
 	spec := &cr.Spec
 	// Stamp splcommon.ConfigMapRevAnnotationPrefix+<vol-name> annotation for each user-supplied

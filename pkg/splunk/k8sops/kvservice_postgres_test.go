@@ -19,6 +19,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	pgdatabase "github.com/splunk/splunk-operator/pkg/postgresql/database/core"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	"github.com/stretchr/testify/assert"
@@ -34,17 +35,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func postgresDeploymentFixture(t *testing.T, custom bool) (*enterpriseApi.KVService, *platformApi.PostgresDatabase, client.Client) {
+func postgresDeploymentFixture(t *testing.T, custom bool) (*servicesApi.KVService, *platformApi.PostgresDatabase, client.Client) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, platformApi.AddToScheme(scheme))
-	cr := &enterpriseApi.KVService{
-		TypeMeta:   metav1.TypeMeta{APIVersion: enterpriseApi.GroupVersion.String(), Kind: "KVService"},
+	cr := &servicesApi.KVService{
+		TypeMeta:   metav1.TypeMeta{APIVersion: servicesApi.GroupVersion.String(), Kind: "KVService"},
 		ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test", UID: types.UID("kv-id")},
-		Spec:       enterpriseApi.KVServiceSpec{Replicas: ptr.To(int32(1)), Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}},
+		Spec:       servicesApi.KVServiceSpec{Replicas: ptr.To(int32(1)), Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}},
 	}
 	cr.Spec.Image = "kvstore/kvservice:test"
 	cr.Spec.ImagePullPolicy = "IfNotPresent"
@@ -262,7 +264,7 @@ func TestKVServicePostgresDependencyReadinessAndReadErrors(t *testing.T) {
 	}
 }
 
-func serviceDeployment(t *testing.T, c client.Client, cr *enterpriseApi.KVService, database *platformApi.PostgresDatabase) (*appsv1.Deployment, error) {
+func serviceDeployment(t *testing.T, c client.Client, cr *servicesApi.KVService, database *platformApi.PostgresDatabase) (*appsv1.Deployment, error) {
 	t.Helper()
 	snapshot, info, err := ResolveKVServiceSystemDependencies(t.Context(), c, cr, database, database.Status.Databases[0].Name)
 	require.NoError(t, err)

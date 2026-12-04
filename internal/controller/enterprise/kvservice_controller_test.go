@@ -41,6 +41,7 @@ import (
 
 	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -48,9 +49,9 @@ import (
 
 var _ = Describe("KVService Controller", func() {
 	It("routes peer events within the hosting namespace without status loops", func() {
-		survivor := &enterprisev4.KVService{ObjectMeta: metav1.ObjectMeta{Name: "survivor", Namespace: "shared"}}
-		peer := &enterprisev4.KVService{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: "shared"}}
-		elsewhere := &enterprisev4.KVService{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "other"}}
+		survivor := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "survivor", Namespace: "shared"}}
+		peer := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: "shared"}}
+		elsewhere := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "other"}}
 		c := fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(survivor, peer, elsewhere).Build()
 		r := &KVServiceReconciler{Client: c}
 		Expect(r.mapKVServicePeers(context.Background(), peer)).To(Equal([]reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(survivor)}}))
@@ -64,19 +65,19 @@ var _ = Describe("KVService Controller", func() {
 	DescribeTable("records paused status with a valid phase",
 		func(initialPhase enterprisev4.Phase) {
 			ctx := context.Background()
-			resource := &enterprisev4.KVService{
+			resource := &servicesApi.KVService{
 				ObjectMeta: metav1.ObjectMeta{
 					GenerateName: "paused-status-",
 					Namespace:    "default",
-					Annotations:  map[string]string{enterprisev4.KVServicePausedAnnotation: "true"},
+					Annotations:  map[string]string{servicesApi.KVServicePausedAnnotation: "true"},
 				},
-				Spec: enterprisev4.KVServiceSpec{
+				Spec: servicesApi.KVServiceSpec{
 					Scheme: "http",
 					CommonWorkloadSpec: enterprisev4.CommonWorkloadSpec{
 						Spec: enterprisev4.Spec{ImagePullPolicy: "IfNotPresent"},
 					},
 					Replicas: ptr.To(int32(1)),
-					Postgres: enterprisev4.KVServicePostgresSpec{
+					Postgres: servicesApi.KVServicePostgresSpec{
 						ClusterRef: corev1.LocalObjectReference{Name: "paused-postgres"},
 					},
 				},
@@ -96,7 +97,7 @@ var _ = Describe("KVService Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(splcommon.PauseRetryDelay))
 
-			current := &enterprisev4.KVService{}
+			current := &servicesApi.KVService{}
 			Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
 			expectedPhase := initialPhase
 			if expectedPhase == "" {
@@ -121,7 +122,7 @@ var _ = Describe("KVService Controller", func() {
 		ctx := context.Background()
 
 		var typeNamespacedName types.NamespacedName
-		kvservice := &enterprisev4.KVService{}
+		kvservice := &servicesApi.KVService{}
 
 		BeforeEach(func() {
 			Expect(os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")).To(Succeed())
@@ -154,9 +155,9 @@ var _ = Describe("KVService Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "kvservice-test-sa", Namespace: backendNamespace.Name},
 			})
 			By("creating the KVService with a required PostgreSQL cluster reference")
-			kvservice = &enterprisev4.KVService{
+			kvservice = &servicesApi.KVService{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: backendNamespace.Name},
-				Spec: enterprisev4.KVServiceSpec{
+				Spec: servicesApi.KVServiceSpec{
 					Scheme: "http",
 					CommonWorkloadSpec: enterprisev4.CommonWorkloadSpec{
 						Spec:                        enterprisev4.Spec{ImagePullPolicy: "IfNotPresent"},
@@ -165,7 +166,7 @@ var _ = Describe("KVService Controller", func() {
 					},
 					ReadinessProbe: &enterprisev4.Probe{TimeoutSeconds: 7},
 					Replicas:       ptr.To(int32(1)),
-					Postgres: enterprisev4.KVServicePostgresSpec{
+					Postgres: servicesApi.KVServicePostgresSpec{
 						ClusterRef: corev1.LocalObjectReference{Name: clusterName},
 					},
 				},
@@ -263,7 +264,7 @@ var _ = Describe("KVService Controller", func() {
 				Eventually(done, 30*time.Second).Should(Receive(Succeed()))
 			})
 			isConflicted := func(key types.NamespacedName) bool {
-				current := &enterprisev4.KVService{}
+				current := &servicesApi.KVService{}
 				if err := k8sClient.Get(ctx, key, current); err != nil {
 					return false
 				}

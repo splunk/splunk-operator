@@ -31,6 +31,7 @@ import (
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 )
 
 var (
@@ -42,6 +43,7 @@ func init() {
 	_ = enterpriseApiV3.AddToScheme(scheme)
 	_ = enterpriseApi.AddToScheme(scheme)
 	_ = platformApi.AddToScheme(scheme)
+	_ = servicesApi.AddToScheme(scheme)
 	codecs = serializer.NewCodecFactory(scheme)
 }
 

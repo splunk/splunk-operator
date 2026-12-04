@@ -17,8 +17,8 @@ package resources
 import (
 	"maps"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/util"
 	corev1 "k8s.io/api/core/v1"
@@ -26,16 +26,16 @@ import (
 )
 
 // NewKVServiceTenantConfig builds the non-sensitive runtime membership projection.
-func NewKVServiceTenantConfig(cr *enterpriseApi.KVService, mapping map[string]string) *corev1.ConfigMap {
+func NewKVServiceTenantConfig(cr *servicesApi.KVService, mapping map[string]string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Name: "splunk-" + cr.Name + "-kvservice-tenants", Namespace: cr.Namespace,
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cr, enterpriseApi.GroupVersion.WithKind("KVService"))},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cr, servicesApi.GroupVersion.WithKind("KVService"))},
 	}, Data: maps.Clone(mapping)}
 }
 
 // NewKVServiceTenantDatabase retains both the database CR and SQL data when its
 // KVService is deleted. The annotation records management without a GC owner.
-func NewKVServiceTenantDatabase(cr *enterpriseApi.KVService, tenant string) *platformApi.PostgresDatabase {
+func NewKVServiceTenantDatabase(cr *servicesApi.KVService, tenant string) *platformApi.PostgresDatabase {
 	return &platformApi.PostgresDatabase{ObjectMeta: metav1.ObjectMeta{
 		Name: util.KVServiceTenantDatabaseName(tenant), Namespace: cr.Namespace,
 		Annotations: map[string]string{common.KVServiceTenantDatabaseOwnerAnnotation: cr.Namespace + "/" + cr.Name},
@@ -46,17 +46,17 @@ func NewKVServiceTenantDatabase(cr *enterpriseApi.KVService, tenant string) *pla
 }
 
 // NewKVServiceSystemDatabase uses the same retention policy as tenant databases.
-func NewKVServiceSystemDatabase(cr *enterpriseApi.KVService) *platformApi.PostgresDatabase {
+func NewKVServiceSystemDatabase(cr *servicesApi.KVService) *platformApi.PostgresDatabase {
 	db := NewKVServiceTenantDatabase(cr, common.KVServiceSystemDatabase)
 	db.Name = common.KVServiceSystemDatabaseResource
 	return db
 }
 
 // NewKVServiceTenantKeyring builds the namespace-shared request keyring.
-func NewKVServiceTenantKeyring(cr *enterpriseApi.KVService) *corev1.Secret {
+func NewKVServiceTenantKeyring(cr *servicesApi.KVService) *corev1.Secret {
 	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: common.KVServiceTenantVerificationKeysName, Namespace: cr.Namespace,
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cr, enterpriseApi.GroupVersion.WithKind("KVService"))},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cr, servicesApi.GroupVersion.WithKind("KVService"))},
 	}, Type: corev1.SecretTypeOpaque}
 }
 

@@ -21,6 +21,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	pgdatabase "github.com/splunk/splunk-operator/pkg/postgresql/database/core"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
@@ -50,7 +51,7 @@ func TestGetKVServiceDeployment(t *testing.T) {
 	}
 	c.AddObject(serviceAccount)
 
-	cr := &enterpriseApi.KVService{
+	cr := &servicesApi.KVService{
 		TypeMeta: metav1.TypeMeta{
 			Kind: "KVService",
 		},
@@ -60,8 +61,8 @@ func TestGetKVServiceDeployment(t *testing.T) {
 		},
 	}
 	cr.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "enterprise.splunk.com",
-		Version: "v4",
+		Group:   "services.splunk.com",
+		Version: "v1",
 		Kind:    "KVService",
 	})
 	cr.Spec.Image = "kvstore/kvservice:test"
@@ -153,8 +154,9 @@ func TestKVServiceConfigurationAndConfigMapRollouts(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
-	cr := &enterpriseApi.KVService{
-		TypeMeta:   metav1.TypeMeta{Kind: "KVService", APIVersion: enterpriseApi.GroupVersion.String()},
+	require.NoError(t, servicesApi.AddToScheme(scheme))
+	cr := &servicesApi.KVService{
+		TypeMeta:   metav1.TypeMeta{Kind: "KVService", APIVersion: servicesApi.GroupVersion.String()},
 		ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test", UID: "kvservice-id"},
 	}
 	cr.Spec.ExtraEnv = []corev1.EnvVar{{Name: "KVSERVICE_DB_HOST", Value: "postgres"}}
@@ -263,7 +265,7 @@ func TestResolveKVServicePostgresDependenciesRejectsMissingRequiredValues(t *tes
 				adminSecret,
 				namespaceSecret,
 			})
-			cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test"}}
+			cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test"}}
 
 			_, ready, err := ResolveKVServiceSystemDependencies(t.Context(), mockClient, cr, database, "kvstore")
 			missingKey := tt.configKey

@@ -10,7 +10,7 @@ metadata:
   name: {{ include "splunk-operator.operator.fullname" . }}-kvservice-viewer-role
 rules:
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices
   verbs:
@@ -18,7 +18,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices/status
   verbs:

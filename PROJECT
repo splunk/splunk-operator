@@ -176,4 +176,13 @@ resources:
   kind: PostgresDatabase
   path: github.com/splunk/splunk-operator/api/platform/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: splunk.com
+  group: services
+  kind: KVService
+  path: github.com/splunk/splunk-operator/api/services/v1
+  version: v1
 version: "3"

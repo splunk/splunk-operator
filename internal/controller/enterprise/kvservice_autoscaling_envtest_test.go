@@ -19,7 +19,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,11 +47,11 @@ var _ = Describe("KVService autoscaling schema", Label("integration"), func() {
 			spec["autoscaling"] = settings
 		}
 		return &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": enterpriseApi.GroupVersion.String(),
+			"apiVersion": servicesApi.GroupVersion.String(),
 			"kind":       "KVService",
 			"metadata": map[string]any{
 				"name": "autoscaling", "namespace": namespace.Name,
-				"annotations": map[string]any{enterpriseApi.KVServicePausedAnnotation: "true"},
+				"annotations": map[string]any{servicesApi.KVServicePausedAnnotation: "true"},
 			},
 			"spec": spec,
 		}}
@@ -73,31 +73,31 @@ var _ = Describe("KVService autoscaling schema", Label("integration"), func() {
 		Entry("memory target above one hundred", map[string]any{"targetAverageUtilizationMemory": int64(101)}, "targetAverageUtilizationMemory"),
 	)
 
-	DescribeTable("accepts valid settings and applies defaults", func(ctx SpecContext, settings map[string]any, expected *enterpriseApi.KVServiceAutoscalingSpec) {
+	DescribeTable("accepts valid settings and applies defaults", func(ctx SpecContext, settings map[string]any, expected *servicesApi.KVServiceAutoscalingSpec) {
 		resource := resourceFor(settings)
 		Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resource), current)).To(Succeed())
 		Expect(current.Spec.Autoscaling).To(Equal(expected))
 		Expect(current.Spec.Replicas).To(Equal(ptr.To(int32(2))))
 	},
-		Entry("autoscaling omitted", map[string]any(nil), (*enterpriseApi.KVServiceAutoscalingSpec)(nil)),
-		Entry("empty autoscaling object", map[string]any{}, &enterpriseApi.KVServiceAutoscalingSpec{
+		Entry("autoscaling omitted", map[string]any(nil), (*servicesApi.KVServiceAutoscalingSpec)(nil)),
+		Entry("empty autoscaling object", map[string]any{}, &servicesApi.KVServiceAutoscalingSpec{
 			MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(60)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 		}),
 		Entry("partial autoscaling object", map[string]any{
 			"minReplicas": int64(3), "targetAverageUtilizationCPU": int64(70),
-		}, &enterpriseApi.KVServiceAutoscalingSpec{
+		}, &servicesApi.KVServiceAutoscalingSpec{
 			MinReplicas: ptr.To(int32(3)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(70)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 		}),
 		Entry("lower boundaries", map[string]any{
 			"minReplicas": int64(2), "maxReplicas": int64(2), "targetAverageUtilizationCPU": int64(1), "targetAverageUtilizationMemory": int64(1),
-		}, &enterpriseApi.KVServiceAutoscalingSpec{
+		}, &servicesApi.KVServiceAutoscalingSpec{
 			MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(2)), TargetAverageUtilizationCPU: ptr.To(int32(1)), TargetAverageUtilizationMemory: ptr.To(int32(1)),
 		}),
 		Entry("upper boundaries", map[string]any{
 			"minReplicas": int64(10), "maxReplicas": int64(10), "targetAverageUtilizationCPU": int64(100), "targetAverageUtilizationMemory": int64(100),
-		}, &enterpriseApi.KVServiceAutoscalingSpec{
+		}, &servicesApi.KVServiceAutoscalingSpec{
 			MinReplicas: ptr.To(int32(10)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(100)), TargetAverageUtilizationMemory: ptr.To(int32(100)),
 		}),
 	)
@@ -110,9 +110,9 @@ var _ = Describe("KVService autoscaling schema", Label("integration"), func() {
 		err := k8sClient.Update(ctx, resource)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a CRD validation error, got %v", err)
 		Expect(err).To(MatchError(ContainSubstring("minReplicas must be less than or equal to maxReplicas")))
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resource), current)).To(Succeed())
-		Expect(current.Spec.Autoscaling).To(Equal(&enterpriseApi.KVServiceAutoscalingSpec{
+		Expect(current.Spec.Autoscaling).To(Equal(&servicesApi.KVServiceAutoscalingSpec{
 			MinReplicas: ptr.To(int32(2)), MaxReplicas: ptr.To(int32(10)), TargetAverageUtilizationCPU: ptr.To(int32(60)), TargetAverageUtilizationMemory: ptr.To(int32(60)),
 		}))
 	})
