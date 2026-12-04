@@ -41,6 +41,30 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 )
 
+func TestSplunkProvisionInitSecurityContext(t *testing.T) {
+	const image = "example.invalid/splunk-provision@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	t.Setenv("SPLUNK_PROVISION_IMAGE", image)
+	c := spltest.NewMockClient()
+	c.AddObject(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: splutil.GetProbeConfigMapName("test"), Namespace: "test"}})
+	cr := &enterpriseApi.SearchHeadCluster{ObjectMeta: metav1.ObjectMeta{
+		Name: "example", Namespace: "test",
+		Annotations: map[string]string{enterpriseApi.SplunkProvisionAnnotation: "true"},
+	}}
+
+	sts, err := GetSplunkStatefulSet(t.Context(), c, cr, &cr.Spec.CommonSplunkSpec, SplunkSearchHead, 1, nil)
+	require.NoError(t, err)
+	pod := sts.Spec.Template.Spec
+	require.Len(t, pod.InitContainers, 1)
+	init := pod.InitContainers[0]
+	require.Equal(t, "splunk-provision-init", init.Name)
+	require.Equal(t, image, init.Image)
+	require.Equal(t, new(true), pod.SecurityContext.RunAsNonRoot)
+	require.NotNil(t, init.SecurityContext)
+	assert.Equal(t, new(false), init.SecurityContext.AllowPrivilegeEscalation)
+	assert.Equal(t, &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, init.SecurityContext.Capabilities)
+	assert.Equal(t, &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}, init.SecurityContext.SeccompProfile)
+}
+
 func TestLegacyKVStoreDefaultPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		role InstanceType
