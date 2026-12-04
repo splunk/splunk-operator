@@ -129,8 +129,74 @@ release-owned PostgreSQL backend. Configure backups, or explicitly set
 For setup and readiness checks, see [Enable shared PostgreSQL](../postgresql/deploy/provision.md#enable-the-shared-helm-cluster).
 PG17/PG18/PgBouncer runtime compatibility remains subject to installation validation.
 
-For existing compatible controllers, leave their dependencies disabled and enable
-only the PostgreSQL gate. Enterprise-only installs need no backend overrides.
+For an existing compatible controller, leave `cloudnative-pg.enabled=false`,
+enable the PostgreSQL gate, and select its Deployment explicitly:
+
+```yaml
+postgresql:
+  cnpgController:
+    name: cnpg-cloudnative-pg
+    namespace: cnpg-system
+```
+
+With PostgreSQL enabled, Helm checks CNPG before applying release resources.
+This release supports CNPG **1.30.1**, recorded in the chart's
+`files/cnpg-contract.json` from the PostgreSOK release manifest. External
+controllers may use upstream or customer-provided images from any registry.
+Their version is identified by an exact `1.30.1`/`v1.30.1` image tag, or by a
+known qualified image digest. Older and newer, untested versions are rejected.
+Bundled chart/image pairs retain their qualified digests; mirrors may change
+the registry while preserving the bundled image bytes.
+
+For custom tags or unknown digest-only external images, declare the underlying
+CNPG version with `postgresql.cnpgController.version: "1.30.1"`. This declaration
+applies to both the controller and its bootstrap image, and must agree with any
+version identified from their references. The declaration is the customer's
+assertion, not binary attestation. Helm does not execute the external image or
+inspect a registry to establish its actual binary version. Use immutable image
+references and validate custom builds before installation; accepting an external
+image does not give it PostgreSOK's signing, security or qualification evidence.
+
+An external controller must have completed rollout, have at least one replica,
+and watch every namespace watched by SOK. For all-namespace SOK, CNPG must also
+watch all namespaces. The check reads the `manager` container's explicit
+`/manager controller` command, image and environment, plus its ConfigMap selected
+with `--config-map-name`. `OPERATOR_NAMESPACE` must identify the Deployment's
+namespace; `WATCH_NAMESPACE` may be empty (all) or a comma-separated list.
+The bootstrap `OPERATOR_IMAGE_NAME` must also identify a supported CNPG version
+(or retain the qualified digest for a bundled controller).
+Opaque `envFrom`, Secret-based configuration, and unresolved environment
+references are rejected. Use explicit values or `metadata.namespace` field
+references for these settings. Both environment and ConfigMap settings must
+cover SOK's namespace scope.
+Configure SOK's scope through `splunkOperator.watchNamespaces/clusterWideAccess`;
+an `extraEnvs.WATCH_NAMESPACE` override is rejected because it bypasses that scope.
+
+Two additional [CNPG controller settings](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.1/docs/src/operator_conf.md)
+are checked in both bundled and external configurations:
+
+- `KUBERNETES_CLUSTER_DOMAIN` must resolve to `cluster.local` (the upstream
+  default), because PostgreSOK generates service endpoints and TLS names using
+  that suffix. An explicitly empty ConfigMap value is also rejected.
+- `INCLUDE_PLUGINS` must contain no plugin names. CNPG adds these plugins to
+  every cluster, bypassing PostgreSOK's per-cluster backup/plugin configuration.
+  Clear the setting and configure backups through PostgreSOK instead.
+
+ConfigMap entries override environment values, including empty strings. Other
+CNPG tuning settings, such as rollout delays, label inheritance and in-place
+instance-manager updates, retain their upstream behavior.
+
+The Helm identity needs `get` access to the selected Deployment and its
+configuration ConfigMap. A forbidden lookup stops rendering; grant that read
+access before retrying. Client-only `helm template` cannot verify an external
+controller: use `helm template --dry-run=server` with the target kubeconfig to
+preview the check, or render with the bundled controller enabled. No cluster
+access is needed to validate the bundled defaults. This is an installation-time
+check, so later controller/configuration changes require operational validation.
+PostgreSQL-disabled, Enterprise-only installs skip this contract entirely.
+
+When updating the qualified release manifest, run `make helm-cnpg-contract`
+(also run by `make helm-dependencies`) and include the regenerated contract.
 
 Avoid overlapping CNPG controllers; Helm cannot adopt another release's resources.
 Restart SOK if Barman is installed later, so its ObjectStore watch registers.

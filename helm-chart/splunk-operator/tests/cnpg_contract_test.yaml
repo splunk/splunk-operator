@@ -1,0 +1,308 @@
+---
+suite: CNPG installation contract
+templates:
+  - templates/postgresql_controller_check.tpl
+  - charts/cloudnative-pg/templates/*.yaml
+release: {name: backend, namespace: backend}
+set:
+  splunkOperator.featureGates.PostgresController: true
+  cloudnative-pg.enabled: true
+kubernetesProvider:
+  scheme:
+    apps/v1/Deployment:
+      gvr: {group: apps, version: v1, resource: deployments}
+      namespaced: true
+    v1/ConfigMap: {gvr: {version: v1, resource: configmaps}, namespaced: true}
+tests:
+  - it: accepts a fresh bundled install without emitting a hook or resource
+    template: templates/postgresql_controller_check.tpl
+    asserts: &passes
+      - hasDocuments: {count: 0}
+  - it: accepts a mirror retaining the tested digest
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.image.repository: mirror.example.com/cnpg
+    asserts: *passes
+  - it: rejects a namespace override hidden in SOK extraEnvs
+    template: templates/postgresql_controller_check.tpl
+    set:
+      extraEnvs: [{name: WATCH_NAMESPACE, value: other}]
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            extraEnvs WATCH_NAMESPACE overrides.*use
+            splunkOperator.watchNamespaces/clusterWideAccess
+  - it: rejects a bundled controller scaled to zero
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.replicaCount: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            controller replicas must be greater than zero
+  - it: rejects an untested newer tag before applying resources
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.image.tag: "1.31.0"
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            controller image .*1.31.0.*unsupported.*Supported CNPG
+            versions:.*1.30.1.*Enable cloudnative-pg.enabled
+  - it: rejects a wrong digest even with the supported version tag
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.image.tag: "1.30.1@sha256:\
+        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+        aaaaaaaaaaaaaaaa"
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            controller image .*unsupported or lacks a tested digest
+  - it: skips the entire contract when PostgreSQL is disabled
+    template: templates/postgresql_controller_check.tpl
+    set:
+      splunkOperator.featureGates.PostgresController: false
+      cloudnative-pg.enabled: false
+    asserts: *passes
+  - it: requires an explicit reference when using an external controller
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            no external CNPG Deployment is
+            selected.*postgresql.cnpgController.name/namespace
+  - it: fails closed when lookup cannot find the selected external controller
+    template: templates/postgresql_controller_check.tpl
+    set: &external
+      cloudnative-pg.enabled: false
+      postgresql.cnpgController: {name: cnpg, namespace: controllers}
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            external Deployment controllers/cnpg was not found.*--dry-run=server
+  - it: accepts a ready supported external controller
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - &deployment
+          apiVersion: apps/v1
+          kind: Deployment
+          # Fake lookups need JSON-compatible floats, not Go ints.
+          metadata: {name: cnpg, namespace: controllers, generation: 2.0}
+          spec: &spec
+            replicas: 2.0
+            template:
+              spec:
+                containers:
+                  - &manager
+                    name: manager
+                    command: [/manager]
+                    args: [controller, --leader-elect]
+                    image: &image "mirror.example.com/cnpg:tested@sha256:\
+                      d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e05\
+                      5da59ace4064bf20"
+                    env: &env
+                      - {name: OPERATOR_IMAGE_NAME, value: *image}
+                      - name: OPERATOR_NAMESPACE
+                        valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          status: &ready
+            observedGeneration: 2.0
+            replicas: 2.0
+            updatedReplicas: 2.0
+            readyReplicas: 2.0
+            availableReplicas: 2.0
+    asserts: *passes
+  - it: rejects a stale external rollout
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          status: {<<: *ready, observedGeneration: 1.0}
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            has not completed rollout.*wait for rollout
+  - it: rejects a partially updated external rollout
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          status: {<<: *ready, updatedReplicas: 1.0}
+    asserts:
+      - failedTemplate: {errorPattern: 'has not completed rollout'}
+  - it: rejects an unavailable external replica
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          status: {<<: *ready, availableReplicas: 1.0}
+    asserts:
+      - failedTemplate: {errorPattern: 'has not completed rollout'}
+  - it: rejects a scaled down controller
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          spec: {<<: *spec, replicas: 0.0}
+    asserts:
+      - failedTemplate: {errorPattern: 'has not completed rollout'}
+  - it: accepts a ready external deployment running upstream CNPG
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          spec:
+            <<: *spec
+            template:
+              spec:
+                containers:
+                  - <<: *manager
+                    image: ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1
+    asserts: *passes
+  - it: rejects opaque environment sources
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          spec:
+            <<: *spec
+            template:
+              spec:
+                containers:
+                  - <<: *manager
+                    envFrom: [{configMapRef: {name: opaque}}]
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            manager command or envFrom cannot be verified
+  - it: rejects a restricted controller for an all-namespace operator
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.clusterWide: false
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            WATCH_NAMESPACE=.*backend.*does not cover
+  - it: accepts namespace-scoped controllers for namespace-scoped SOK
+    template: templates/postgresql_controller_check.tpl
+    set:
+      splunkOperator.clusterWideAccess: false
+      cloudnative-pg.config.clusterWide: false
+    asserts: *passes
+  - it: accepts a controller covering all explicitly watched namespaces
+    template: templates/postgresql_controller_check.tpl
+    set:
+      splunkOperator.watchNamespaces: "one, two,"
+      cloudnative-pg.additionalEnv:
+        - {name: WATCH_NAMESPACE, value: "one, two, three"}
+    asserts: *passes
+  - it: rejects a controller missing one watched namespace
+    template: templates/postgresql_controller_check.tpl
+    set:
+      splunkOperator.watchNamespaces: "one,two"
+      cloudnative-pg.additionalEnv: [{name: WATCH_NAMESPACE, value: "one"}]
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            WATCH_NAMESPACE=.*does not cover.*one,two
+  - it: rejects whitespace-only scope as unverifiable coverage
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.additionalEnv: [{name: WATCH_NAMESPACE, value: " , "}]
+    asserts:
+      - failedTemplate: {errorPattern: 'WATCH_NAMESPACE=.*does not cover'}
+  - it: resolves the controller namespace downward API field
+    template: templates/postgresql_controller_check.tpl
+    set:
+      splunkOperator.clusterWideAccess: false
+      cloudnative-pg.additionalEnv:
+        - name: WATCH_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+    asserts: *passes
+  - it: rejects unresolvable watch environment references
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.additionalEnv:
+        - name: WATCH_NAMESPACE
+          valueFrom: {configMapKeyRef: {name: opaque, key: scope}}
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            WATCH_NAMESPACE valueFrom cannot be verified
+  - it: rejects a bootstrap image override in the bundled ConfigMap
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.data.OPERATOR_IMAGE_NAME: "cnpg:1.31.0"
+    asserts:
+      - failedTemplate: {errorPattern: 'bootstrap image .*1.31.0.*unsupported'}
+  - it: rejects unsupported configuration supplied by a Secret
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.secret: true
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            Secret-based controller configuration cannot be verified
+  - it: reads and validates an external controller ConfigMap
+    template: templates/postgresql_controller_check.tpl
+    set: *external
+    kubernetesProvider:
+      objects:
+        - <<: *deployment
+          spec:
+            <<: *spec
+            template:
+              spec:
+                containers:
+                  - <<: *manager
+                    args: [controller, --config-map-name, cnpg-settings]
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: cnpg-settings, namespace: controllers}
+          data: {OPERATOR_IMAGE_NAME: 'cnpg:1.31.0'}
+    asserts:
+      - failedTemplate: {errorPattern: 'bootstrap image .*1.31.0.*unsupported'}
+  - it: fails closed for a missing external ConfigMap
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.create: false
+    asserts:
+      - failedTemplate:
+          errorPattern: >-
+            controller ConfigMap .*cannot be verified; create it before
+            installing
+  - it: rejects a bundled DNS domain incompatible with PostgreSOK endpoints
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.data.KUBERNETES_CLUSTER_DOMAIN: example.internal
+    asserts:
+      - failedTemplate:
+          errorPattern: 'KUBERNETES_CLUSTER_DOMAIN=.*require cluster.local'
+  - it: rejects globally forced plugins in a bundled controller environment
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.additionalEnv:
+        - {name: INCLUDE_PLUGINS, value: barman-cloud.cloudnative-pg.io}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'INCLUDE_PLUGINS=.*per-cluster backup settings'
+  - it: accepts supported settings and unrelated CNPG tuning
+    template: templates/postgresql_controller_check.tpl
+    set:
+      cloudnative-pg.config.data:
+        KUBERNETES_CLUSTER_DOMAIN: cluster.local
+        INCLUDE_PLUGINS: ""
+        ENABLE_INSTANCE_MANAGER_INPLACE_UPDATES: "true"
+        CLUSTERS_ROLLOUT_DELAY: "60"
+        INHERITED_LABELS: "example.com/*"
+    asserts: *passes
