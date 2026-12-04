@@ -204,11 +204,28 @@ HELM_OPERATOR_CHART = helm-chart/splunk-operator
 HELM_UF_CHART = helm-chart/splunk-universalforwarder
 HELM_ENTERPRISE_CHART = helm-chart/splunk-enterprise
 POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-12-03/release-manifest.json
+NACK_RELEASE_MANIFEST ?= docs/messaging/nack/release-manifest.json
+NACK_CHART_CACHE ?= $(subst ",,$(LOCALBIN))/nack-crds
+
+# The released SOK chart bundles this local dependency. Customers use Helm only.
+.PHONY: helm-nack-dependency
+helm-nack-dependency: ## Prepare the pinned NACK dependency for Helm packaging
+	@set -e; \
+	locked_version=$$(awk '$$1 == "-" && $$2 == "name:" {found=($$3 == "nack")} found && $$1 == "version:" {print $$2; exit}' "$(HELM_OPERATOR_CHART)/Chart.lock"); \
+	package_version=$$(jq -er .chart.packageVersion "$(NACK_RELEASE_MANIFEST)"); \
+	[ "$$locked_version" = "$$package_version" ] || { echo "NACK catalog and Chart.lock versions disagree" >&2; exit 1; }; \
+	bash tools/messaging/package-nack-chart.sh "$(NACK_RELEASE_MANIFEST)" "$(NACK_CHART_CACHE)" "$(HELM_OPERATOR_CHART)/../nack"
 
 .PHONY: helm-dependencies
 helm-dependencies: ## Build and verify locked operator chart dependencies
-	@set -e; if [ -n "$${HELM_DEPENDENCY_FETCHER:-}" ]; then \
-	  sh "$${HELM_DEPENDENCY_FETCHER}" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; exit; fi; \
+	@set -e; fetcher="$${HELM_DEPENDENCY_FETCHER:-}"; \
+	if [ -n "$$fetcher" ]; then \
+	  sh "$$fetcher" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; \
+	fi; \
+	$(MAKE) --no-print-directory helm-nack-dependency; \
+	if [ -n "$$fetcher" ]; then \
+	  rm -f "$(HELM_OPERATOR_CHART)"/charts/nack-*.tgz; \
+	  helm package "$(HELM_OPERATOR_CHART)/../nack" --destination "$(HELM_OPERATOR_CHART)/charts"; exit; fi; \
 	helm_repo_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$helm_repo_dir"' EXIT; \
 	export HELM_REPOSITORY_CONFIG="$$helm_repo_dir/repositories.yaml" HELM_REPOSITORY_CACHE="$$helm_repo_dir/cache"; \
