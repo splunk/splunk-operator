@@ -147,7 +147,7 @@ Splunk Operator CRDs are not deployed as part of the helm installation. Users ne
 
 ## Upgrading the Splunk Operator
 
-For information on upgrading the Splunk Operator, see the [How to upgrade Splunk Operator and Splunk Enterprise Deployments](reference/SplunkOperatorUpgrade.md) page.
+For information on upgrading the Splunk Operator, see the [How to upgrade Splunk Operator and Splunk Enterprise Deployments](operate/SplunkOperatorUpgrade.md) page.
 
 ## Creating a Splunk Enterprise deployment
 
