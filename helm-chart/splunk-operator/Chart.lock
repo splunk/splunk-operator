@@ -8,5 +8,8 @@ dependencies:
 - name: postgresok-helm-plugin-barman-cloud
   repository: oci://registry-1.docker.io/splunk
   version: 0.8.1-splunk.1.p44483704.g4591179d9060
-digest: sha256:c5985b7512d9a1ab007c92ac9a1754b353dcb3791247af986bbe0bfa8f65a347
-generated: "2026-12-03T10:47:42.562309+01:00"
+- name: nack
+  repository: file://../nack
+  version: 0.35.0-sok.1
+digest: sha256:85f118e1625f6adc2252224e04ae69365a825081f22d78abec9deede52c43ec8
+generated: "2026-12-03T15:26:35.083296+01:00"

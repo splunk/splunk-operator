@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "component": "nack",
+  "chart": {
+    "name": "nack",
+    "version": "0.35.0",
+    "appVersion": "0.24.0",
+    "repository": "https://nats-io.github.io/k8s/helm/charts/",
+    "url": "https://github.com/nats-io/k8s/releases/download/nack-0.35.0/nack-0.35.0.tgz",
+    "archiveSha256": "54d4760ea03ed3fbcc567bc1f655b17102bb420867a295a5b1752ba88844492c",
+    "packageVersion": "0.35.0-sok.1"
+  },
+  "crds": {
+    "archivePath": "nack/crds/crds.yml",
+    "sha256": "0294155f257c21df1421c2fe7e9e055922011c5cc3da75b7668bf7239fdfe452",
+    "source": "nats-io/nack v0.24.0 deploy/crds.yml (byte-identical)",
+    "definitions": [
+      {
+        "name": "accounts.jetstream.nats.io",
+        "kind": "Account",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta2",
+            "served": true,
+            "storage": true,
+            "statusSubresource": true
+          }
+        ]
+      },
+      {
+        "name": "consumers.jetstream.nats.io",
+        "kind": "Consumer",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta2",
+            "served": true,
+            "storage": true,
+            "statusSubresource": true
+          },
+          {
+            "name": "v1beta1",
+            "served": false,
+            "storage": false,
+            "statusSubresource": true
+          }
+        ]
+      },
+      {
+        "name": "keyvalues.jetstream.nats.io",
+        "kind": "KeyValue",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta2",
+            "served": true,
+            "storage": true,
+            "statusSubresource": true
+          }
+        ]
+      },
+      {
+        "name": "objectstores.jetstream.nats.io",
+        "kind": "ObjectStore",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta2",
+            "served": true,
+            "storage": true,
+            "statusSubresource": true
+          }
+        ]
+      },
+      {
+        "name": "streams.jetstream.nats.io",
+        "kind": "Stream",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta2",
+            "served": true,
+            "storage": true,
+            "statusSubresource": true
+          },
+          {
+            "name": "v1beta1",
+            "served": false,
+            "storage": false,
+            "statusSubresource": true
+          }
+        ]
+      },
+      {
+        "name": "streamtemplates.jetstream.nats.io",
+        "kind": "StreamTemplate",
+        "scope": "Namespaced",
+        "versions": [
+          {
+            "name": "v1beta1",
+            "served": false,
+            "storage": true,
+            "statusSubresource": true
+          }
+        ]
+      }
+    ]
+  },
+  "licence": "Apache-2.0"
+}
