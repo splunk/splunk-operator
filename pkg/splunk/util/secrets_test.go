@@ -1349,3 +1349,83 @@ func TestValidateNamespaceScopedSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateNamespaceScopedSecretsIgnorePass4SymmKeyLength(t *testing.T) {
+	newSecret := func(data map[string][]byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-secret",
+				Namespace: "test",
+			},
+			Data: data,
+		}
+	}
+	validHECToken := []byte("01234567-89ab-cdef-0123-456789abcdef")
+
+	tests := []struct {
+		name      string
+		envValue  string
+		secret    *corev1.Secret
+		wantError bool
+		errMsg    string
+	}{
+		{
+			name:      "short pass4SymmKey rejected when env is unset",
+			envValue:  "",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("short")}),
+			wantError: true,
+			errMsg:    "pass4SymmKey",
+		},
+		{
+			name:      "short pass4SymmKey rejected when env is false",
+			envValue:  "false",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("short")}),
+			wantError: true,
+			errMsg:    "pass4SymmKey",
+		},
+		{
+			name:      "short pass4SymmKey rejected when env is not a boolean",
+			envValue:  "not-a-bool",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("short")}),
+			wantError: true,
+			errMsg:    "pass4SymmKey",
+		},
+		{
+			name:      "short pass4SymmKey accepted when env is true",
+			envValue:  "true",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("short"), "hec_token": validHECToken}),
+			wantError: false,
+		},
+		{
+			name:      "empty pass4SymmKey still rejected when env is true",
+			envValue:  "true",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("")}),
+			wantError: true,
+			errMsg:    "secret is empty",
+		},
+		{
+			name:      "other short secrets still rejected when env is true",
+			envValue:  "true",
+			secret:    newSecret(map[string][]byte{"pass4SymmKey": []byte("short"), "idxc_secret": []byte("short")}),
+			wantError: true,
+			errMsg:    "idxc_secret",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(ignorePass4SymmKeyLengthEnv, tt.envValue)
+			err := validateNamespaceScopedSecrets(context.TODO(), tt.secret)
+
+			if (err != nil) != tt.wantError {
+				t.Errorf("validateNamespaceScopedSecrets() error = %v, wantError %v", err, tt.wantError)
+			}
+
+			if tt.wantError && err != nil && tt.errMsg != "" {
+				if !strings.Contains(err.Error(), tt.errMsg) {
+					t.Errorf("validateNamespaceScopedSecrets() error message = %v, want to contain %v", err.Error(), tt.errMsg)
+				}
+			}
+		})
+	}
+}
