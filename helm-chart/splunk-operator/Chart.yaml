@@ -66,3 +66,7 @@ dependencies:
     version: "0.8.1-splunk.1.p44483704.g4591179d9060"
     repository: "oci://registry-1.docker.io/splunk"
     condition: plugin-barman-cloud.enabled
+  # Packaged from the verified upstream chart by make helm-dependencies.
+  - name: nack
+    version: "0.35.0-sok.1"
+    repository: "file://../nack"
