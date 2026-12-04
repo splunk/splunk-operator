@@ -216,8 +216,16 @@ helm-nack-dependency: ## Prepare the pinned NACK dependency for Helm packaging
 	[ "$$locked_version" = "$$package_version" ] || { echo "NACK catalog and Chart.lock versions disagree" >&2; exit 1; }; \
 	bash tools/messaging/package-nack-chart.sh "$(NACK_RELEASE_MANIFEST)" "$(NACK_CHART_CACHE)" "$(HELM_OPERATOR_CHART)/../nack"
 
+.PHONY: helm-cnpg-contract
+helm-cnpg-contract: ## Refresh the chart-owned CNPG allowlist from the tested release
+	@mkdir -p "$(HELM_OPERATOR_CHART)/files"
+	@set -e; contract=$$(mktemp); trap 'rm -f "$$contract"' EXIT; \
+	jq -ef tools/helm/cnpg-contract.jq \
+	  "$(POSTGRES_RELEASE_MANIFEST)" > "$$contract"; \
+	cp "$$contract" "$(HELM_OPERATOR_CHART)/files/cnpg-contract.json"
+
 .PHONY: helm-dependencies
-helm-dependencies: ## Build and verify locked operator chart dependencies
+helm-dependencies: helm-cnpg-contract ## Build and verify locked operator chart dependencies
 	@set -e; fetcher="$${HELM_DEPENDENCY_FETCHER:-}"; \
 	if [ -n "$$fetcher" ]; then \
 	  sh "$$fetcher" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; \

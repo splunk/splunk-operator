@@ -2,6 +2,19 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "cnpgController": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "namespace": {"type": "string"},
+            "version": {"type": "string", "pattern": "^(v?[0-9]+\\.[0-9]+\\.[0-9]+)?$"}
+          }
+        }
+      }
+    },
     "splunkOperator": {
       "type": "object",
       "properties": {
