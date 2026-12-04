@@ -48,9 +48,10 @@ using `package v1`, so those comparisons do not create an import cycle.
 2. Register its root and list types with that package's `SchemeBuilder`. For a
    new version package, also register its `AddToScheme` in the manager and
    applicable test schemes.
-3. Add an explicit service-owner rule to [CODEOWNERS](../../.gitlab/CODEOWNERS).
-   Shared package files and this guide need SOK ownership plus every contributing
-   service team's ownership. Update those shared rules when another team joins.
+3. API-level changes require approval from SOK developers, as defined in
+   [CODEOWNERS](../../.gitlab/CODEOWNERS). Keep the services API directory owned
+   only by SOK. Consult the service team on its API contract and assign that
+   team's ownership to its controller and runtime implementation paths.
 4. Wire the controller and feature gate explicitly. Update the applicable
    admission registrations, RBAC, samples, Helm templates, OLM packaging, and
    operating documentation. Registering a type alone does not enable its controller.
