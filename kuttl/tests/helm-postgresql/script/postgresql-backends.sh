@@ -171,7 +171,9 @@ exercise_database "$NAMESPACE" 18 "$pg18_image"
 kubectl create namespace "$external_namespace"
 external_created=true
 install_proxy_pull_secret "$external_namespace"
-install_sok "$external_namespace" sok-external --set splunkOperator.nameOverride=external-sok
+install_sok "$external_namespace" sok-external --set splunkOperator.nameOverride=external-sok \
+    --set-string postgresql.cnpgController.name=sok-backends-cloudnative-pg \
+    --set-string postgresql.cnpgController.namespace="$NAMESPACE"
 for controller in cloudnative-pg plugin-barman-cloud; do
     assert_controller_count "$NAMESPACE" "$controller" 1
     assert_controller_count "$external_namespace" "$controller" 0
