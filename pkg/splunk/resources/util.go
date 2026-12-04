@@ -429,6 +429,11 @@ func InjectSplunkProvision(splunkProvisionImage string, podTemplateSpec *corev1.
 		Name: "splunk-provision-init", Image: splunkProvisionImage, ImagePullPolicy: corev1.PullAlways,
 		Command:      []string{"bash", "-c", "cp /opt/splunk-provision/splunk-provision /mnt/splunk-provision/splunk-provision && " + "cp /opt/splunk-provision/entrypoint.sh /mnt/splunk-provision/entrypoint.sh && " + "chmod 755 /mnt/splunk-provision/splunk-provision /mnt/splunk-provision/entrypoint.sh"},
 		VolumeMounts: []corev1.VolumeMount{{Name: "splunk-provision-bin", MountPath: "/mnt/splunk-provision"}},
+		SecurityContext: &corev1.SecurityContext{
+			AllowPrivilegeEscalation: boolPtr(false),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
 	})
 	for idx := range podTemplateSpec.Spec.Containers {
 		podTemplateSpec.Spec.Containers[idx].VolumeMounts = append(podTemplateSpec.Spec.Containers[idx].VolumeMounts,
