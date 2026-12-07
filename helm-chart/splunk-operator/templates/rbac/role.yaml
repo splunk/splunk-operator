@@ -527,4 +527,7 @@ rules:
 {{- if include "splunk-operator.postgresEnabled" . }}
 {{ include "splunk-operator.postgresNamespacedRules" . }}
 {{- end }}
+{{- if include "splunk-operator.nackResourceEnabled" . }}
+{{ include "splunk-operator.nackResourceRules" . }}
+{{- end }}
 {{- end }}

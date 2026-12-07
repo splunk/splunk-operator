@@ -34,7 +34,7 @@ for scenario in default crd-install crd-upgrade; do
   ' > "$stage/$scenario.json"
 done
 jq -e 'length == 0' "$stage/default.json" >/dev/null
-jq -e 'length == 6 and all(.[]; .metadata.annotations["helm.sh/resource-policy"] == "keep")' "$stage/crd-install.json" >/dev/null
+jq -e 'length == 5 and all(.[]; .metadata.annotations["helm.sh/resource-policy"] == "keep")' "$stage/crd-install.json" >/dev/null
 jq -e --slurpfile manifest "$manifest" '
   map(.metadata.name) == ($manifest[0].crds.definitions | map(.name) | sort)
 ' "$stage/crd-install.json" >/dev/null

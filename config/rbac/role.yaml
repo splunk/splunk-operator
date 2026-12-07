@@ -185,6 +185,28 @@ rules:
   - create
   - patch
 - apiGroups:
+  - jetstream.nats.io
+  resources:
+  - accounts
+  - consumers
+  - streams
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - jetstream.nats.io
+  resources:
+  - accounts/status
+  - consumers/status
+  - streams/status
+  verbs:
+  - get
+- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies
