@@ -22,7 +22,7 @@ import (
 	"maps"
 	"slices"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	corev1 "k8s.io/api/core/v1"
@@ -93,7 +93,7 @@ func validateTenantKeyEntry(tenant string, raw []byte) error {
 func reconcileKVServiceTenantKeys(
 	ctx context.Context,
 	c splcommon.ControllerClient,
-	cr *enterpriseApi.KVService,
+	cr *servicesApi.KVService,
 	mapping map[string]string,
 ) (*corev1.Secret, map[string]error, error) {
 	keyring := &corev1.Secret{}

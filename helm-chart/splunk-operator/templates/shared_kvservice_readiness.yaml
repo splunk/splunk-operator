@@ -22,7 +22,7 @@ rules:
     resources: [postgresclusters]
     resourceNames: [{{ $postgres | quote }}]
     verbs: [get, list, watch]
-  - apiGroups: [enterprise.splunk.com]
+  - apiGroups: [services.splunk.com]
     resources: [kvservices]
     resourceNames: [{{ .Values.sharedKVService.name | quote }}]
     verbs: [get, list, watch]
@@ -99,7 +99,7 @@ spec:
             - --namespace={{ $namespace }}
             - wait
             - --for=condition=Ready
-            - kvservices.enterprise.splunk.com/{{ .Values.sharedKVService.name }}
+            - kvservices.services.splunk.com/{{ .Values.sharedKVService.name }}
             - --timeout={{ .Values.sharedKVService.readiness.timeoutSeconds }}s
           securityContext:
             allowPrivilegeEscalation: false

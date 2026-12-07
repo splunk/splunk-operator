@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,7 +44,7 @@ func TestApplyKVServiceDeploymentTLSChanges(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, appsv1.AddToScheme(scheme))
-			cr := &enterpriseApi.KVService{Name: "kv", Namespace: "test", Spec: enterpriseApi.KVServiceSpec{Replicas: ptr.To(int32(1))}}
+			cr := &servicesApi.KVService{Name: "kv", Namespace: "test", Spec: servicesApi.KVServiceSpec{Replicas: ptr.To(int32(1))}}
 			certs := []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "serving-cert"}, Role: enterpriseApi.CertRoleServer}}
 			if tt.currentTLS {
 				cr.Spec.Scheme = "https"

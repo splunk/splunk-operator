@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package v4
+package v1
 
 import (
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -25,7 +26,7 @@ import (
 const (
 	// KVServicePausedAnnotation is the annotation that pauses the reconciliation (triggers
 	// an immediate requeue)
-	KVServicePausedAnnotation = "kvservice.enterprise.splunk.com/paused"
+	KVServicePausedAnnotation = "kvservice.services.splunk.com/paused"
 )
 
 // KVServicePostgresSpec configures the Postgres resources used by KVService.
@@ -41,7 +42,7 @@ type KVServicePostgresSpec struct {
 // +kubebuilder:validation:XValidation:rule="self.scheme != 'https' || (has(self.certs) && size(self.certs) > 0)",message="spec.certs must contain a serving certificate when spec.scheme is https"
 type KVServiceSpec struct {
 	// Common workload spec
-	CommonWorkloadSpec `json:",inline"`
+	enterpriseApi.CommonWorkloadSpec `json:",inline"`
 
 	// Scheme selects the listener protocol. HTTPS requires a serving certificate
 	// in Certs. HTTP ignores Certs, including issuance, mounts and rotation watches.
@@ -55,13 +56,13 @@ type KVServiceSpec struct {
 	// a 1-second timeout, a 5-second period, and a failure threshold of 3.
 	// +optional
 	// +kubebuilder:default:={"timeoutSeconds":1,"periodSeconds":5,"failureThreshold":3}
-	LivenessProbe *Probe `json:"livenessProbe,omitempty"`
+	LivenessProbe *enterpriseApi.Probe `json:"livenessProbe,omitempty"`
 
 	// ReadinessProbe overrides HTTP probe timings. Defaults are a 30-second delay,
 	// a 1-second timeout, a 5-second period, and a failure threshold of 3.
 	// +optional
 	// +kubebuilder:default:={"timeoutSeconds":1,"periodSeconds":5,"failureThreshold":3}
-	ReadinessProbe *Probe `json:"readinessProbe,omitempty"`
+	ReadinessProbe *enterpriseApi.Probe `json:"readinessProbe,omitempty"`
 
 	// Replicas is the desired number of KVService pods. Defaults to 2 when omitted.
 	// +optional
@@ -154,7 +155,7 @@ type KVServiceStatus struct {
 
 	// current phase of the kvservice instances
 	// +optional
-	Phase Phase `json:"phase"`
+	Phase enterpriseApi.Phase `json:"phase"`
 
 	// ObservedGeneration is the most recent generation observed by the controller.
 	// It corresponds to the metadata.generation which is updated on spec changes.
@@ -225,7 +226,7 @@ func init() {
 }
 
 // GetCerts returns the certificate declarations used by the cert Secret watch.
-func (cr *KVService) GetCerts() []CertSpec {
+func (cr *KVService) GetCerts() []enterpriseApi.CertSpec {
 	if cr.Spec.Scheme != "https" {
 		return nil
 	}

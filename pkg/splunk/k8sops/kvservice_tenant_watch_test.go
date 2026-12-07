@@ -20,6 +20,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -35,9 +36,10 @@ func TestKVServiceTenantDependencyWatches(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, platformApi.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}, Spec: enterpriseApi.KVServiceSpec{Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}, Spec: servicesApi.KVServiceSpec{Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	nsA := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Labels: map[string]string{splcommon.LabelKVService: "enabled", splcommon.LabelTenant: "alpha"}, Annotations: map[string]string{splcommon.AnnotationKVServiceAddr: "splunk-kvs-kvservice-service.shared:8066"}}}
 	nsB := nsA.DeepCopy()
 	nsB.Name = "ns-b"

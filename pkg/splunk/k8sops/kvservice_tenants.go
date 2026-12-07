@@ -21,7 +21,7 @@ import (
 	"slices"
 	"strings"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -35,13 +35,13 @@ import (
 // Only Kubernetes read failures are returned as errors.
 type TenantDiscovery struct {
 	Members            map[string]string
-	Blocked            []enterpriseApi.KVServiceTenantStatus
+	Blocked            []servicesApi.KVServiceTenantStatus
 	ProtocolMismatches []string
 }
 
 // DiscoverKVServiceTenants excludes every participant in a duplicate assignment;
 // an invalid namespace never suppresses discovery of unrelated healthy tenants.
-func DiscoverKVServiceTenants(ctx context.Context, c client.Reader, cr *enterpriseApi.KVService) (TenantDiscovery, error) {
+func DiscoverKVServiceTenants(ctx context.Context, c client.Reader, cr *servicesApi.KVService) (TenantDiscovery, error) {
 	var namespaces corev1.NamespaceList
 	if err := c.List(ctx, &namespaces, client.MatchingLabels{splcommon.LabelKVService: splcommon.LabelKVServiceEnabled}); err != nil {
 		return TenantDiscovery{}, fmt.Errorf("discover KVService tenant namespaces: %w", err)
@@ -65,9 +65,9 @@ func DiscoverKVServiceTenants(ctx context.Context, c client.Reader, cr *enterpri
 			result.ProtocolMismatches = append(result.ProtocolMismatches, namespace.Name)
 		}
 		if err := splutil.ValidateKVServiceTenantName(tenant); err != nil {
-			result.Blocked = append(result.Blocked, enterpriseApi.KVServiceTenantStatus{
+			result.Blocked = append(result.Blocked, servicesApi.KVServiceTenantStatus{
 				Name: tenant, Namespace: namespace.Name,
-				Reason:  enterpriseApi.KVServiceTenantInvalidName,
+				Reason:  servicesApi.KVServiceTenantInvalidName,
 				Message: fmt.Sprintf("Set namespace %q label %s to a unique supported tenant name: %v", namespace.Name, splcommon.LabelTenant, err),
 			})
 			continue
@@ -83,21 +83,21 @@ func DiscoverKVServiceTenants(ctx context.Context, c client.Reader, cr *enterpri
 			continue
 		}
 		for _, namespace := range names {
-			result.Blocked = append(result.Blocked, enterpriseApi.KVServiceTenantStatus{
+			result.Blocked = append(result.Blocked, servicesApi.KVServiceTenantStatus{
 				Name: tenant, Namespace: namespace,
-				Reason:  enterpriseApi.KVServiceTenantDuplicate,
+				Reason:  servicesApi.KVServiceTenantDuplicate,
 				Message: fmt.Sprintf("Tenant %q is selected by namespaces %q. Assign a unique %s label to each namespace selecting this backend.", tenant, names, splcommon.LabelTenant),
 			})
 		}
 	}
-	slices.SortFunc(result.Blocked, func(a, b enterpriseApi.KVServiceTenantStatus) int { return strings.Compare(a.Namespace, b.Namespace) })
+	slices.SortFunc(result.Blocked, func(a, b servicesApi.KVServiceTenantStatus) int { return strings.Compare(a.Namespace, b.Namespace) })
 	slices.Sort(result.ProtocolMismatches)
 	return result, nil
 }
 
 // ApplyKVServiceTenantConfig publishes discovered membership for the existing
 // KVService runtime protocol. This generated object is never a discovery input.
-func ApplyKVServiceTenantConfig(ctx context.Context, c client.Client, cr *enterpriseApi.KVService, mapping map[string]string) (*corev1.ConfigMap, error) {
+func ApplyKVServiceTenantConfig(ctx context.Context, c client.Client, cr *servicesApi.KVService, mapping map[string]string) (*corev1.ConfigMap, error) {
 	desired := resources.NewKVServiceTenantConfig(cr, mapping)
 	existing := &corev1.ConfigMap{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(desired), existing); apierrors.IsNotFound(err) {

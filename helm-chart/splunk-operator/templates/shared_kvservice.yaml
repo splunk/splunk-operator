@@ -1,6 +1,6 @@
 {{- if .Values.sharedKVService.enabled -}}
 {{- include "splunk-operator.sharedKVServiceValidate" . -}}
-apiVersion: enterprise.splunk.com/v4
+apiVersion: services.splunk.com/v1
 kind: KVService
 metadata:
   name: {{ .Values.sharedKVService.name | quote }}

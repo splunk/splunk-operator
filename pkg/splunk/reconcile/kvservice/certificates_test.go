@@ -21,6 +21,7 @@ import (
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	certlib "github.com/splunk/splunk-operator/pkg/splunk/client/certmanager"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
@@ -43,6 +44,7 @@ func TestKVServiceGeneratedCertificateUsesShortServiceDNS(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, cmapi.AddToScheme(scheme))
 	issuer := &cmapi.Issuer{
 		ObjectMeta: metav1.ObjectMeta{Name: "issuer", Namespace: "test"},
@@ -50,7 +52,7 @@ func TestKVServiceGeneratedCertificateUsesShortServiceDNS(t *testing.T) {
 			{Type: cmapi.IssuerConditionReady, Status: cmmeta.ConditionTrue},
 		}},
 	}
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test", UID: "kvservice-id"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test", UID: "kvservice-id"}}
 	cr.Spec.Scheme = "https"
 	cr.Spec.Certs = []enterpriseApi.CertSpec{{
 		SecretRef: corev1.LocalObjectReference{Name: "serving-cert"}, Role: enterpriseApi.CertRoleServer,
@@ -89,9 +91,9 @@ func TestKVServiceCertificateReconcileUsesFinalDuplicateMount(t *testing.T) {
 		Data: servingCertificateData(t, "kv", "test"),
 	}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
-	cr := &enterpriseApi.KVService{
+	cr := &servicesApi.KVService{
 		Name: "kv", Namespace: "test", UID: types.UID("kvservice-id"),
-		Spec: enterpriseApi.KVServiceSpec{},
+		Spec: servicesApi.KVServiceSpec{},
 	}
 	cr.Spec.Scheme = "https"
 	cr.Spec.Certs = []enterpriseApi.CertSpec{
@@ -138,7 +140,7 @@ func TestKVServiceServingCertificateRequiresKeyPair(t *testing.T) {
 			require.NoError(t, corev1.AddToScheme(scheme))
 			secret := &corev1.Secret{Name: "serving-cert", Namespace: "test", Data: tt.data}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
-			cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test"}}
+			cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test"}}
 			cr.Spec.Scheme = "https"
 			cr.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: secret.Name}, Role: enterpriseApi.CertRoleServer}}
 			mounts, env, err := reconcileKVServiceCertificates(t.Context(), c, cr)
@@ -154,9 +156,10 @@ func TestKVServiceServingCertificateSelectionAndRotation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	trust := &corev1.Secret{Name: "trust-ca", Namespace: "test", Data: map[string][]byte{certs.CertCAKey: []byte("ca")}}
 	serving := &corev1.Secret{Name: "serving-cert", Namespace: "test", Data: servingCertificateData(t, "kv", "test")}
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kv", Namespace: "test"}}
 	cr.Spec.Scheme = "https"
 	cr.Spec.Certs = []enterpriseApi.CertSpec{
 		{SecretRef: corev1.LocalObjectReference{Name: trust.Name}},
@@ -171,7 +174,7 @@ func TestKVServiceServingCertificateSelectionAndRotation(t *testing.T) {
 	assert.Equal(t, "/mnt/tls/splunk-server-tls-cert/tls.key", envValue(env, "TLS_PRIVATE_KEY"))
 	serving.Data = servingCertificateData(t, "kv", "test")
 	require.NoError(t, c.Update(t.Context(), serving))
-	requests := certs.CertSecretMapper(c, &enterpriseApi.KVServiceList{})(t.Context(), serving)
+	requests := certs.CertSecretMapper(c, &servicesApi.KVServiceList{})(t.Context(), serving)
 	require.Len(t, requests, 1)
 	assert.Equal(t, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, requests[0].NamespacedName)
 	after, updatedEnv, err := reconcileKVServiceCertificates(t.Context(), c, cr)
@@ -183,7 +186,7 @@ func TestKVServiceServingCertificateSelectionAndRotation(t *testing.T) {
 }
 
 func TestKVServiceHTTPIgnoresCertificateDependencies(t *testing.T) {
-	cr := &enterpriseApi.KVService{}
+	cr := &servicesApi.KVService{}
 	cr.Spec.Certs = []enterpriseApi.CertSpec{{SecretRef: corev1.LocalObjectReference{Name: "unused"}}}
 	// A nil client proves HTTP performs no certificate reads or issuance.
 	mounts, env, err := reconcileKVServiceCertificates(t.Context(), nil, cr)

@@ -57,6 +57,7 @@ import (
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	enterpriseController "github.com/splunk/splunk-operator/internal/controller/enterprise"
 	platformController "github.com/splunk/splunk-operator/internal/controller/platform"
 	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
@@ -81,6 +82,7 @@ const webhookCertDir = "/tmp/k8s-webhook-server/serving-certs"
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApi.AddToScheme(scheme))
+	utilruntime.Must(servicesApi.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApiV3.AddToScheme(scheme))
 	utilruntime.Must(platformApi.AddToScheme(scheme))
 	utilruntime.Must(cnpgv1.AddToScheme(scheme))

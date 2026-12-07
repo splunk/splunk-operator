@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
@@ -31,7 +32,7 @@ import (
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
 
-func validateKVServiceSpec(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService) error {
+func validateKVServiceSpec(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService) error {
 	spec := &cr.Spec
 	if spec.Scheme == "https" {
 		if len(spec.Certs) == 0 {

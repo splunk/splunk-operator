@@ -164,6 +164,21 @@ tests:
           path: webhooks[0].rules[0].apiVersions
           value:
             - v4
+      - notContains:
+          path: webhooks[0].rules[0].resources
+          content: kvservices
+      - equal:
+          path: webhooks[0].rules[1]
+          value:
+            apiGroups:
+              - services.splunk.com
+            apiVersions:
+              - v1
+            operations:
+              - CREATE
+              - UPDATE
+            resources:
+              - kvservices
 
   - it: should use the namespace override for the service and certificate references
     set:
@@ -546,10 +561,10 @@ tests:
           path: webhooks[0].failurePolicy
           value: Fail
       - equal:
-          path: webhooks[0].rules[2].operations
+          path: webhooks[0].rules[3].operations
           value: [DELETE]
       - contains:
-          path: webhooks[0].rules[2].resources
+          path: webhooks[0].rules[3].resources
           content: postgresclusterclasses
 
   - it: registers class DELETE in the designated namespace release
@@ -567,7 +582,7 @@ tests:
           path: webhooks[0].clientConfig.service.namespace
           value: team-a
       - equal:
-          path: webhooks[0].rules[2].resources
+          path: webhooks[0].rules[3].resources
           value: [postgresdatabases, postgresclusterclasses]
 
   - it: keeps other validation in the second release without class DELETE
@@ -588,11 +603,11 @@ tests:
           path: webhooks[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
           value: team-b
       - equal:
-          path: webhooks[0].rules[1].operations
+          path: webhooks[0].rules[2].operations
           value: [CREATE, UPDATE]
       - contains:
-          path: webhooks[0].rules[1].resources
+          path: webhooks[0].rules[2].resources
           content: postgresclusterclasses
       - equal:
-          path: webhooks[0].rules[2].resources
+          path: webhooks[0].rules[3].resources
           value: [postgresdatabases]

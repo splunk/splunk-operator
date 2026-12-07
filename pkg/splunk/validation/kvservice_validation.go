@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -30,7 +31,7 @@ import (
 )
 
 // ValidateKVServiceCreate checks the controllers required to admit a new KVService.
-func ValidateKVServiceCreate(obj *enterpriseApi.KVService) field.ErrorList {
+func ValidateKVServiceCreate(obj *servicesApi.KVService) field.ErrorList {
 	var allErrs field.ErrorList
 	if !config.DefaultMutableFeatureGate.Enabled(config.KVService) {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec"),
@@ -46,7 +47,7 @@ func ValidateKVServiceCreate(obj *enterpriseApi.KVService) field.ErrorList {
 // ValidateKVServiceCreateWithContext rejects a second KVService in its hosting
 // namespace. Admission uses a direct API reader, but simultaneous creates can
 // still pass together; reconciliation and keyring ownership guard that race.
-func ValidateKVServiceCreateWithContext(obj *enterpriseApi.KVService, vc *ValidationContext) field.ErrorList {
+func ValidateKVServiceCreateWithContext(obj *servicesApi.KVService, vc *ValidationContext) field.ErrorList {
 	allErrs := ValidateKVServiceCreate(obj)
 	path := field.NewPath("metadata", "name")
 	if vc == nil || vc.Client == nil {
@@ -56,7 +57,7 @@ func ValidateKVServiceCreateWithContext(obj *enterpriseApi.KVService, vc *Valida
 	if namespace == "" {
 		namespace = obj.Namespace
 	}
-	var services enterpriseApi.KVServiceList
+	var services servicesApi.KVServiceList
 	if err := vc.Client.List(vc.Ctx, &services, client.InNamespace(namespace)); err != nil {
 		return append(allErrs, field.InternalError(path, fmt.Errorf("list KVServices in namespace %q for admission: %w", namespace, err)))
 	}
@@ -73,7 +74,7 @@ func ValidateKVServiceCreateWithContext(obj *enterpriseApi.KVService, vc *Valida
 
 // ValidateKVServiceUpdate validates an existing KVService. The feature gate is
 // intentionally not checked so existing resources remain manageable if it is disabled.
-func ValidateKVServiceUpdate(obj, old *enterpriseApi.KVService) field.ErrorList {
+func ValidateKVServiceUpdate(obj, old *servicesApi.KVService) field.ErrorList {
 	// Finalizer cleanup must remain possible after feature gates or validation change.
 	if !obj.DeletionTimestamp.IsZero() && old != nil && equality.Semantic.DeepEqual(obj.Spec, old.Spec) {
 		return nil
@@ -81,7 +82,7 @@ func ValidateKVServiceUpdate(obj, old *enterpriseApi.KVService) field.ErrorList 
 	return validateKVServiceSpec(obj)
 }
 
-func validateKVServiceSpec(obj *enterpriseApi.KVService) field.ErrorList {
+func validateKVServiceSpec(obj *servicesApi.KVService) field.ErrorList {
 	var allErrs field.ErrorList
 	specPath := field.NewPath("spec")
 

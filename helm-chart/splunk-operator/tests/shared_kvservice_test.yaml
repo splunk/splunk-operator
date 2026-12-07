@@ -160,7 +160,7 @@ tests:
       - equal: {path: 'spec.template.spec.initContainers[0].name', value: wait-postgres}
       - contains: {path: 'spec.template.spec.initContainers[0].args', content: '--for=condition=Ready'}
       - matchRegex: {path: 'spec.template.spec.initContainers[0].args[3]', pattern: '^postgresclusters.platform.splunk.com/verify-pg-'}
-      - contains: {path: 'spec.template.spec.containers[0].args', content: 'kvservices.enterprise.splunk.com/kvservice'}
+      - contains: {path: 'spec.template.spec.containers[0].args', content: 'kvservices.services.splunk.com/kvservice'}
       - contains: {path: 'spec.template.spec.containers[0].args', content: '--for=condition=Ready'}
       - equal: {path: 'spec.template.spec.containers[0].command', value: [/bin/kubectl]}
       - equal: {path: 'spec.template.spec.securityContext.runAsNonRoot', value: true}

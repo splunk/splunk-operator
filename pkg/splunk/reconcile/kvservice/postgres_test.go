@@ -21,6 +21,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -43,7 +44,7 @@ import (
 
 // Reuse tenant discovery and credentials, with workload status enabled for Apply.
 // Cluster and class objects are deliberately omitted: only tenant DBs gate serving.
-func pendingPostgresFixture(t *testing.T) (*enterpriseApi.KVService, client.WithWatch) {
+func pendingPostgresFixture(t *testing.T) (*servicesApi.KVService, client.WithWatch) {
 	t.Helper()
 	ctx, cr, source := tenantFixture(t)
 	cr.Generation = 1
@@ -51,7 +52,7 @@ func pendingPostgresFixture(t *testing.T) (*enterpriseApi.KVService, client.With
 	cr.Spec.Image = "kvstore/kvservice:test"
 	cr.Spec.ImagePullPolicy = string(corev1.PullIfNotPresent)
 	builder := fake.NewClientBuilder().WithScheme(source.Scheme()).
-		WithStatusSubresource(&enterpriseApi.KVService{}, &appsv1.Deployment{}, &platformApi.PostgresDatabase{}).
+		WithStatusSubresource(&servicesApi.KVService{}, &appsv1.Deployment{}, &platformApi.PostgresDatabase{}).
 		WithObjects(cr)
 	for _, list := range []client.ObjectList{&corev1.NamespaceList{}, &corev1.SecretList{}} {
 		require.NoError(t, source.List(ctx, list))
@@ -60,7 +61,7 @@ func pendingPostgresFixture(t *testing.T) (*enterpriseApi.KVService, client.With
 	return cr, builder.Build()
 }
 
-func postgresReadinessFixture(t *testing.T) (*enterpriseApi.KVService, *platformApi.PostgresDatabase, client.WithWatch) {
+func postgresReadinessFixture(t *testing.T) (*servicesApi.KVService, *platformApi.PostgresDatabase, client.WithWatch) {
 	t.Helper()
 	cr, c := pendingPostgresFixture(t)
 	postgres, err := ensureTenantPostgresReady(t.Context(), c, cr)

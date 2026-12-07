@@ -29,6 +29,14 @@ webhooks:
     - licensemanagers
     - monitoringconsoles
     - ingestorclusters
+  - apiGroups:
+    - services.splunk.com
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
     - kvservices
   - apiGroups:
     - platform.splunk.com

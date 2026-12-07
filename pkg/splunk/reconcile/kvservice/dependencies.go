@@ -27,6 +27,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
@@ -51,12 +52,12 @@ type tenantReservationError struct{ message string }
 
 func (e *tenantReservationError) Error() string { return e.message }
 
-func validateTenantKeyringOwner(cr *enterpriseApi.KVService, keyring *corev1.Secret) error {
+func validateTenantKeyringOwner(cr *servicesApi.KVService, keyring *corev1.Secret) error {
 	owner := metav1.GetControllerOf(keyring)
 	if owner != nil && owner.UID == cr.UID {
 		return nil
 	}
-	if owner != nil && owner.Kind == "KVService" && owner.APIVersion == enterpriseApi.GroupVersion.String() {
+	if owner != nil && owner.Kind == "KVService" && owner.APIVersion == servicesApi.GroupVersion.String() {
 		return &tenantReservationError{fmt.Sprintf("namespace %q is reserved by KVService %q; waiting for its keyring to be released", cr.Namespace, owner.Name)}
 	}
 	return tenantTerminal(
@@ -69,7 +70,7 @@ func validateTenantKeyringOwner(cr *enterpriseApi.KVService, keyring *corev1.Sec
 
 // Duplicate CRs can exist when admission is bypassed or two creates race.
 // Do not select a winner or mutate serving resources while that conflict exists.
-func validateTenantSingleton(cr *enterpriseApi.KVService, services []enterpriseApi.KVService) error {
+func validateTenantSingleton(cr *servicesApi.KVService, services []servicesApi.KVService) error {
 	var conflicts []string
 	for _, service := range services {
 		if service.Name != cr.Name {
@@ -90,7 +91,7 @@ func validateTenantSingleton(cr *enterpriseApi.KVService, services []enterpriseA
 
 // checkTenantReservation protects an acquired keyring while its previous owner
 // is being deleted, including when concurrent admissions both saw an empty namespace.
-func checkTenantReservation(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService) error {
+func checkTenantReservation(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService) error {
 	keyring := &corev1.Secret{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: splcommon.KVServiceTenantVerificationKeysName}, keyring); err == nil {
 		if err := validateTenantKeyringOwner(cr, keyring); err != nil {
@@ -115,7 +116,7 @@ type tenantPostgresResult struct {
 
 // ensureTenantPostgresReady gates deployment only on the service database.
 // Tenant-local failures remain visible in status and never suspend other tenants.
-func ensureTenantPostgresReady(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService) (tenantPostgresResult, error) {
+func ensureTenantPostgresReady(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService) (tenantPostgresResult, error) {
 	var result tenantPostgresResult
 	if !config.DefaultMutableFeatureGate.Enabled(config.PostgresController) {
 		return result, tenantTerminal(
@@ -204,9 +205,9 @@ func ensureTenantPostgresReady(ctx context.Context, c splcommon.ControllerClient
 			databases = append(databases, *evaluation.database)
 		}
 	}
-	slices.SortFunc(statuses, func(a, b enterpriseApi.KVServiceTenantStatus) int { return strings.Compare(a.Namespace, b.Namespace) })
+	slices.SortFunc(statuses, func(a, b servicesApi.KVServiceTenantStatus) int { return strings.Compare(a.Namespace, b.Namespace) })
 	if statuses == nil {
-		statuses = []enterpriseApi.KVServiceTenantStatus{}
+		statuses = []servicesApi.KVServiceTenantStatus{}
 	}
 	runtimeConfig, err := k8sops.ApplyKVServiceTenantConfig(ctx, c, cr, ready)
 	if err != nil {
@@ -242,7 +243,7 @@ type resolvedTenantDependencies struct {
 }
 
 type tenantEvaluation struct {
-	status     enterpriseApi.KVServiceTenantStatus
+	status     servicesApi.KVServiceTenantStatus
 	database   *tenantDatabase
 	retry      bool
 	diagnostic error
@@ -252,46 +253,46 @@ type tenantEvaluation struct {
 // evaluateTenant owns tenant outcome precedence and resolves credentials only after
 // database and authentication prerequisites pass.
 func evaluateTenant(tenant, namespace string, db databaseResult, authErr error, resolve func() resolvedTenantDependencies) tenantEvaluation {
-	result := tenantEvaluation{status: enterpriseApi.KVServiceTenantStatus{
+	result := tenantEvaluation{status: servicesApi.KVServiceTenantStatus{
 		Name: tenant, Namespace: namespace, DatabaseName: splutil.KVServiceTenantDatabaseName(tenant),
 	}}
 	switch {
 	case db.err != nil:
-		result.status.Reason = enterpriseApi.KVServiceTenantDatabasePending
+		result.status.Reason = servicesApi.KVServiceTenantDatabasePending
 		result.status.Message = "Tenant database is unavailable; check its status and Operator logs"
 		result.retry = true
 		result.diagnostic = db.err
 		if message, terminal := splcommon.TerminalMessage(db.err); terminal {
-			result.status.Reason = enterpriseApi.KVServiceTenantDatabaseConflict
+			result.status.Reason = servicesApi.KVServiceTenantDatabaseConflict
 			result.status.Message = message
 			result.retry = false
 		}
 	case authErr != nil:
-		result.status.Reason = enterpriseApi.KVServiceTenantAuthenticationPending
+		result.status.Reason = servicesApi.KVServiceTenantAuthenticationPending
 		result.status.Message = "Waiting for the tenant namespace authentication Secret"
 		result.retry = true
 		result.diagnostic = authErr
 		result.secret = splcommon.GetNamespaceScopedSecretName(namespace)
 		if message, terminal := splcommon.TerminalMessage(authErr); terminal {
-			result.status.Reason = enterpriseApi.KVServiceTenantAuthenticationInvalid
+			result.status.Reason = servicesApi.KVServiceTenantAuthenticationInvalid
 			result.status.Message = message
 			result.retry = false
 		}
 	case !db.ready:
-		result.status.Reason = enterpriseApi.KVServiceTenantDatabasePending
+		result.status.Reason = servicesApi.KVServiceTenantDatabasePending
 		result.status.Message = "Waiting for tenant database readiness"
 		result.retry = true
 	default:
 		resolved := resolve()
 		if resolved.err != nil || resolved.info == nil || resolved.dependencies == nil {
-			result.status.Reason = enterpriseApi.KVServiceTenantCredentialsPending
+			result.status.Reason = servicesApi.KVServiceTenantCredentialsPending
 			result.status.Message = "Waiting for usable tenant connection ConfigMap and database credentials"
 			result.retry = true
 			result.diagnostic = resolved.err
 			return result
 		}
 		result.status.Ready = true
-		result.status.Reason = enterpriseApi.KVServiceTenantReady
+		result.status.Reason = servicesApi.KVServiceTenantReady
 		result.status.Message = "Tenant database and authentication dependencies are ready"
 		result.database = &tenantDatabase{tenant: tenant, dependencies: resolved.dependencies, info: resolved.info}
 	}
@@ -308,10 +309,10 @@ type tenantDatabase struct {
 func ensureDatabase(
 	ctx context.Context,
 	c splcommon.ControllerClient,
-	cr *enterpriseApi.KVService,
+	cr *servicesApi.KVService,
 	desired *platformApi.PostgresDatabase,
 	databaseName string,
-	services []enterpriseApi.KVService,
+	services []servicesApi.KVService,
 ) (*platformApi.PostgresDatabase, bool, error) {
 	db := &platformApi.PostgresDatabase{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(desired), db); apierrors.IsNotFound(err) {
@@ -333,7 +334,7 @@ func ensureDatabase(
 }
 
 // classifyManagedDatabase is pure policy: foreign and incompatible resources are never adopted.
-func classifyManagedDatabase(db *platformApi.PostgresDatabase, cr *enterpriseApi.KVService, databaseName string, services []enterpriseApi.KVService) (bool, error) {
+func classifyManagedDatabase(db *platformApi.PostgresDatabase, cr *servicesApi.KVService, databaseName string, services []servicesApi.KVService) (bool, error) {
 	subject := fmt.Sprintf("Tenant %q", databaseName)
 	repair := fmt.Sprintf(
 		"Correct the tenant Namespace's %s backend assignment if it selects the wrong service; if the database is unrelated, choose a unique %s tenant label.",
@@ -360,7 +361,7 @@ func classifyManagedDatabase(db *platformApi.PostgresDatabase, cr *enterpriseApi
 			previous = ""
 		}
 
-		if previous != "" && !slices.ContainsFunc(services, func(service enterpriseApi.KVService) bool { return service.Name == previous }) {
+		if previous != "" && !slices.ContainsFunc(services, func(service servicesApi.KVService) bool { return service.Name == previous }) {
 			managed = true
 		}
 	}
@@ -393,10 +394,10 @@ func classifyManagedDatabase(db *platformApi.PostgresDatabase, cr *enterpriseApi
 func reconcileManagedDatabaseOwnership(
 	ctx context.Context,
 	c splcommon.ControllerClient,
-	cr *enterpriseApi.KVService,
+	cr *servicesApi.KVService,
 	db *platformApi.PostgresDatabase,
 	databaseName string,
-	services []enterpriseApi.KVService,
+	services []servicesApi.KVService,
 ) error {
 	adopt, err := classifyManagedDatabase(db, cr, databaseName, services)
 	if err != nil {
@@ -416,7 +417,7 @@ func reconcileManagedDatabaseOwnership(
 }
 
 func buildTenantRuntime(
-	cr *enterpriseApi.KVService,
+	cr *servicesApi.KVService,
 	ready map[string]string,
 	databases []tenantDatabase,
 	keyring *corev1.Secret,

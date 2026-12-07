@@ -24,13 +24,14 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	pgclusterwebhook "github.com/splunk/splunk-operator/pkg/postgresql/cluster/adapter/webhook"
 	pgdbwebhook "github.com/splunk/splunk-operator/pkg/postgresql/database/adapter/webhook"
 )
 
 // GVR constants for all CRDs handled by the shared validation webhook.
 var (
-	KVServiceGVR = schema.GroupVersionResource{Group: "enterprise.splunk.com", Version: "v4", Resource: "kvservices"}
+	KVServiceGVR = servicesApi.GroupVersion.WithResource("kvservices")
 
 	StandaloneGVR = schema.GroupVersionResource{
 		Group:    "enterprise.splunk.com",
@@ -126,12 +127,12 @@ var (
 // DefaultValidators is the registry of validators for all supported CRDs.
 var DefaultValidators = map[schema.GroupVersionResource]Validator{
 	// Gate creation only; existing resources must remain editable for cleanup.
-	KVServiceGVR: &GenericValidator[*enterpriseApi.KVService]{
+	KVServiceGVR: &GenericValidator[*servicesApi.KVService]{
 		ValidateCreateFunc:            ValidateKVServiceCreate,
 		ValidateCreateWithContextFunc: ValidateKVServiceCreateWithContext,
 		ValidateUpdateFunc:            ValidateKVServiceUpdate,
 		GroupKind: schema.GroupKind{
-			Group: "enterprise.splunk.com",
+			Group: servicesApi.GroupVersion.Group,
 			Kind:  "KVService",
 		},
 	},

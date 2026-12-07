@@ -110,7 +110,7 @@ tests:
       - equal:
           path: rules[0].apiGroups
           value:
-            - enterprise.splunk.com
+            - services.splunk.com
       - equal:
           path: rules[0].resources
           value:
