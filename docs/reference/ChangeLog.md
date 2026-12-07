@@ -508,7 +508,7 @@ CSPL-2505: Pod Security standard set to restricted mode
 
 * Update required go version to 1.19.2 or later
 
-* Operator SDK upgraded to version 1.25.0. Operator upgrade steps with necessary script updated [here](https://github.com/splunk/splunk-operator/blob/main/docs/reference/SplunkOperatorUpgrade.md)
+* Operator SDK upgraded to version 1.25.0. Operator upgrade steps with necessary script updated [here](../operate/SplunkOperatorUpgrade.md)
 
 
 ## 2.0.0 (2022-07-26)
@@ -519,7 +519,7 @@ CSPL-2505: Pod Security standard set to restricted mode
 
 * CSPL-935: Operator App Management Framework Phase 3
 
-* Operator SDK upgraded to version 1.18.1 Operator upgrade steps with necessary script updated [here](https://github.com/splunk/splunk-operator/blob/main/docs/reference/SplunkOperatorUpgrade.md)
+* Operator SDK upgraded to version 1.18.1 Operator upgrade steps with necessary script updated [here](../operate/SplunkOperatorUpgrade.md)
 
 * Functional QA automation enhancements
 
@@ -549,7 +549,7 @@ CSPL-2505: Pod Security standard set to restricted mode
 
 * This release depends upon changes made concurrently in the Splunk Enterprise container images. You should use the splunk/splunk:8.2.6 image with it
 
-* Operator SDK upgraded to version 1.15.0. Operator upgrade steps with necessary script updated [here](https://github.com/splunk/splunk-operator/blob/master/docs/reference/SplunkOperatorUpgrade.md)
+* Operator SDK upgraded to version 1.15.0. Operator upgrade steps with necessary script updated [here](../operate/SplunkOperatorUpgrade.md)
 
 * Introducing Monitoring Console CRD
 
