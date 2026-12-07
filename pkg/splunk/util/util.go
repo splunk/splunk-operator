@@ -557,15 +557,27 @@ func suppressHarmlessErrorMessages(values ...*string) {
 	}
 }
 
+type sensitivePodExecKey struct{}
+
+// RunSensitivePodExecCommand runs a command whose arguments, output and errors may contain credentials.
+func RunSensitivePodExecCommand(ctx context.Context, runner PodExecClientImpl, streamOptions *remotecommand.StreamOptions, cmd []string) error {
+	_, _, err := runner.RunPodExecCommand(context.WithValue(ctx, sensitivePodExecKey{}, true), streamOptions, cmd)
+	return err
+}
+
 // RunPodExecCommand runs the specific pod exec command
 func (podExecClient *PodExecClient) RunPodExecCommand(ctx context.Context, streamOptions *remotecommand.StreamOptions, baseCmd []string) (string, string, error) {
 	scopedLog := logging.FromContext(ctx)
-	errmsg := ""
 	stdOut, stdErr, err := PodExecCommand(ctx, podExecClient.client, podExecClient.targetPodName, podExecClient.cr.GetNamespace(), baseCmd, streamOptions, false, false, "")
-	if err != nil {
-		errmsg = err.Error()
+	if ctx.Value(sensitivePodExecKey{}) == true {
+		scopedLog.InfoContext(ctx, "sensitive podexec call returned", "pod", podExecClient.targetPodName, "failed", err != nil)
+	} else {
+		errmsg := ""
+		if err != nil {
+			errmsg = err.Error()
+		}
+		scopedLog.InfoContext(ctx, "podexec call returned", "cmd", strings.Join(baseCmd, " "), "stdout", stdOut, "stderr", stdErr, "err", errmsg)
 	}
-	scopedLog.InfoContext(ctx, "podexec call returned", "cmd", strings.Join(baseCmd, " "), "stdout", stdOut, "stderr", stdErr, "err", errmsg)
 
 	// Note: splunk 9.0 throws a few harmless warning error messages, suppress it!
 	suppressHarmlessErrorMessages(&stdErr, &stdOut)

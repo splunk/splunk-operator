@@ -17,10 +17,14 @@ package logging_test
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	"github.com/stretchr/testify/assert"
 )
@@ -665,6 +669,67 @@ func TestRedactionThroughHandler(t *testing.T) {
 				assert.Contains(t, output, "[REDACTED]")
 			} else {
 				assert.Contains(t, output, tt.value, "value should NOT be redacted")
+			}
+		})
+	}
+}
+
+func TestSensitiveFieldPolicyThroughHandler(t *testing.T) {
+	data, err := os.ReadFile("testdata/sensitive_fields_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Field     string `json:"field"`
+		Sensitive bool   `json:"sensitive"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) == 0 {
+		t.Fatalf("Invalid redaction cases: %v", err)
+	}
+
+	for _, format := range []string{logging.FormatJSON, logging.FormatText} {
+		t.Run(format, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.Field, func(t *testing.T) {
+					marker := "synthetic-" + uuid.NewString()
+					encoded := base64.StdEncoding.EncodeToString([]byte(marker))
+					var output bytes.Buffer
+					logger := slog.New(logging.NewHandlerWithWriter(logging.Config{Format: format}, &output))
+					logger.Info("check dependency", slog.String(tc.Field, marker))
+					logger.Info("check dependency", slog.String(tc.Field, encoded))
+
+					got := output.String()
+					if !strings.Contains(got, "check dependency") || !strings.Contains(got, tc.Field) {
+						t.Error("Structured log lost the operation or field context")
+					}
+					for _, value := range []string{marker, encoded} {
+						if strings.Contains(got, value) == tc.Sensitive {
+							t.Errorf("Incorrect visibility for sensitive=%v", tc.Sensitive)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSensitiveFieldPolicyRedactsNamedGroups(t *testing.T) {
+	for _, format := range []string{logging.FormatJSON, logging.FormatText} {
+		t.Run(format, func(t *testing.T) {
+			marker := "synthetic-" + uuid.NewString()
+			var output bytes.Buffer
+			logger := slog.New(logging.NewHandlerWithWriter(logging.Config{Format: format}, &output))
+			logger.Info("check dependency", slog.Group("noahService",
+				slog.Group("pass4SymmKey", slog.String("value", marker)),
+				slog.String("uri", "https://example.invalid"),
+			))
+
+			got := output.String()
+			if strings.Contains(got, marker) {
+				t.Error("Named sensitive group exposed a credential value")
+			}
+			if !strings.Contains(got, "check dependency") || !strings.Contains(got, "https://example.invalid") {
+				t.Error("Log lost the operation or neighboring endpoint context")
 			}
 		})
 	}
