@@ -8,12 +8,13 @@
     "repository": "https://nats-io.github.io/k8s/helm/charts/",
     "url": "https://github.com/nats-io/k8s/releases/download/nack-0.35.0/nack-0.35.0.tgz",
     "archiveSha256": "54d4760ea03ed3fbcc567bc1f655b17102bb420867a295a5b1752ba88844492c",
-    "packageVersion": "0.35.0-sok.1"
+    "packageVersion": "0.35.0-sok.3"
   },
   "crds": {
     "archivePath": "nack/crds/crds.yml",
     "sha256": "0294155f257c21df1421c2fe7e9e055922011c5cc3da75b7668bf7239fdfe452",
     "source": "nats-io/nack v0.24.0 deploy/crds.yml (byte-identical)",
+    "delivery": "SOK Helm manages CRDs on install and upgrade when nack.crds.create is enabled. Helm retains them on disable and uninstall.",
     "definitions": [
       {
         "name": "accounts.jetstream.nats.io",
@@ -91,21 +92,102 @@
             "statusSubresource": true
           }
         ]
-      },
-      {
-        "name": "streamtemplates.jetstream.nats.io",
-        "kind": "StreamTemplate",
-        "scope": "Namespaced",
-        "versions": [
-          {
-            "name": "v1beta1",
-            "served": false,
-            "storage": true,
-            "statusSubresource": true
-          }
-        ]
       }
     ]
   },
-  "licence": "Apache-2.0"
+  "image": {
+    "repository": "natsio/jetstream-controller",
+    "tag": "0.24.0",
+    "digest": "sha256:58862daca582c990dcc7d3ca4449d2d9b194dc24e3359a9c3ca6a3320cddc77d",
+    "reference": "natsio/jetstream-controller:0.24.0@sha256:58862daca582c990dcc7d3ca4449d2d9b194dc24e3359a9c3ca6a3320cddc77d"
+  },
+  "mode": {
+    "controller": "control-loop",
+    "connection": "Account with credential and CA file paths",
+    "namespaceSource": "nack.namespaceOverride, required for the Deployment and ServiceAccount",
+    "controlLoop": true,
+    "natsUrl": "",
+    "credentials": "none required at startup",
+    "probes": "upstream readiness and liveness probes",
+    "watchScope": "all namespaces whenever NACK is enabled"
+  },
+  "licence": "Apache-2.0",
+  "runtimeRulesScope": "Cluster-wide JetStream watches, Account, Stream and Consumer reconciliation, and events",
+  "runtimeRules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "events"
+      ],
+      "verbs": [
+        "create",
+        "update",
+        "patch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "jetstream.nats.io"
+      ],
+      "resources": [
+        "streams",
+        "consumers",
+        "accounts"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch",
+        "update"
+      ]
+    },
+    {
+      "apiGroups": [
+        "jetstream.nats.io"
+      ],
+      "resources": [
+        "streams/status",
+        "consumers/status",
+        "accounts/status"
+      ],
+      "verbs": [
+        "get",
+        "update"
+      ]
+    },
+    {
+      "apiGroups": [
+        "jetstream.nats.io"
+      ],
+      "resources": [
+        "keyvalues",
+        "objectstores"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
+      ]
+    }
+  ],
+  "installationOwner": {
+    "owner": "SOK Helm release (splunk-operator chart, nack subchart)",
+    "scope": "One Deployment and ServiceAccount in nack.namespaceOverride and one ClusterRole and ClusterRoleBinding"
+  },
+  "handoff": {
+    "namespace": "nack.namespaceOverride",
+    "serviceAccount": "jetstream-controller",
+    "mode": "control-loop with cluster-wide watches",
+    "credentialSecrets": "nack.credentialSecrets declares the names of Secrets to project into the controller Pod from its namespace",
+    "connectionConfiguration": "Each Account specifies the NATS endpoint and files at /etc/nack/credentials/<secret-name>/nats.creds and ca.crt",
+    "rule": "later broker work must use this controller and must not deploy a second NACK"
+  },
+  "credentialAccess": {
+    "secretsValue": "nack.credentialSecrets",
+    "defaultSecrets": [],
+    "mountPath": "/etc/nack/credentials",
+    "clusterWideSecretPermissions": false
+  }
 }
