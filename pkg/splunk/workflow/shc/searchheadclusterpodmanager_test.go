@@ -18,8 +18,10 @@ package shc
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,7 +30,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	"github.com/splunk/splunk-operator/pkg/logging"
 	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
@@ -861,8 +865,6 @@ func TestShcPasswordSyncCompleted(t *testing.T) {
 }
 
 func TestShcPasswordSyncFailedEvent(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-
 	sch := pkgruntime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(sch))
 	utilruntime.Must(corev1.AddToScheme(sch))
@@ -872,7 +874,8 @@ func TestShcPasswordSyncFailedEvent(t *testing.T) {
 		WithStatusSubresource(&enterpriseApi.SearchHeadCluster{})
 
 	c := builder.Build()
-	ctx := context.TODO()
+	var logs bytes.Buffer
+	ctx := logging.WithLogger(context.Background(), slog.New(slog.NewJSONHandler(&logs, nil)))
 
 	recorder := &mockEventRecorder{events: []mockEvent{}}
 	eventPublisher, _ := k8sops.NewK8EventPublisherWithRecorder(recorder, &enterpriseApi.SearchHeadCluster{})
@@ -882,6 +885,13 @@ func TestShcPasswordSyncFailedEvent(t *testing.T) {
 	nsSecret, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
 	if err != nil {
 		t.Fatalf("Failed to apply namespace scoped secret: %v", err)
+	}
+	marker := "synthetic-" + uuid.NewString()
+	encoded := base64.StdEncoding.EncodeToString([]byte(marker))
+	nsSecret.Data["shc_secret"] = []byte(marker)
+	nsSecret.Data["password"] = []byte(marker)
+	if err := c.Update(ctx, nsSecret); err != nil {
+		t.Fatalf("Failed to set the synthetic SHC secret: %v", err)
 	}
 
 	shc := enterpriseApi.SearchHeadCluster{
@@ -899,7 +909,6 @@ func TestShcPasswordSyncFailedEvent(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: shPodName, Namespace: "test"},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "splunk", Image: "splunk/splunk:latest"}},
 			Volumes: []corev1.Volume{
 				{
 					Name: "mnt-splunk-secrets",
@@ -912,6 +921,9 @@ func TestShcPasswordSyncFailedEvent(t *testing.T) {
 	}
 	if err := c.Create(ctx, pod); err != nil {
 		t.Fatalf("Failed to create pod: %v", err)
+	}
+	if err := c.Create(ctx, &shc); err != nil {
+		t.Fatalf("Failed to create SearchHeadCluster: %v", err)
 	}
 
 	// Create the pod's secret with a DIFFERENT shc_secret than namespace secret
@@ -926,43 +938,121 @@ func TestShcPasswordSyncFailedEvent(t *testing.T) {
 		t.Fatalf("Failed to create pod secret: %v", err)
 	}
 
-	mgr := &PodManager{
-		Client: c,
-		CR:     &shc,
-	}
-
-	// Configure mock pod exec client to return an error on shcluster-config command
-	mockPodExecClient := &spltest.MockPodExecClient{}
-	mockPodExecClient.AddMockPodExecReturnContext(ctx, "shcluster-config", &spltest.MockPodExecReturnContext{
-		StdOut: "",
-		StdErr: "connection refused",
-		Err:    fmt.Errorf("connection refused"),
-	})
-
-	// Call ApplyShcSecret — should fail at RunPodExecCommand and emit PasswordSyncFailed
-	err = ApplyShcSecret(ctx, mgr, 1, mockPodExecClient)
-	if err == nil {
-		t.Errorf("Expected error from ApplyShcSecret when pod exec fails")
-	}
-
-	found := false
-	for _, event := range recorder.events {
-		if event.reason == "PasswordSyncFailed" {
-			found = true
-			if event.eventType != corev1.EventTypeWarning {
-				t.Errorf("Expected Warning event type for PasswordSyncFailed, got %s", event.eventType)
+	for _, tc := range []struct {
+		name           string
+		operation      string
+		failureContext string
+		admin          bool
+		restart        bool
+		httpStatus     int
+	}{
+		{name: "SHC exec", operation: "updating the SHC secret"},
+		{name: "SHC restart", operation: "restarting Splunk after updating the SHC secret", restart: true, failureContext: "management API transport failure"},
+		{name: "SHC restart HTTP", operation: "restarting Splunk after updating the SHC secret", restart: true, httpStatus: http.StatusServiceUnavailable, failureContext: "HTTP 503"},
+		{name: "admin exec", operation: "updating the admin password", admin: true},
+		{name: "admin restart", operation: "restarting Splunk after updating the admin password", admin: true, restart: true, failureContext: "management API transport failure"},
+		{name: "admin restart HTTP", operation: "restarting Splunk after updating the admin password", admin: true, restart: true, httpStatus: http.StatusForbidden, failureContext: "HTTP 403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			recorder.events = nil
+			podSecret.Data["password"] = []byte(marker)
+			podSecret.Data["shc_secret"] = []byte("previous-shc-secret")
+			command := "shcluster-config"
+			if tc.admin {
+				podSecret.Data["password"] = []byte("previous-admin-password")
+				podSecret.Data["shc_secret"] = []byte(marker)
+				command = "splunkd rest"
 			}
-			if !strings.Contains(event.message, shPodName) {
-				t.Errorf("Expected event message to contain pod name '%s', got: %s", shPodName, event.message)
+			if err := c.Update(ctx, podSecret); err != nil {
+				t.Fatalf("Failed to update pod Secret: %v", err)
 			}
-			if !strings.Contains(event.message, "connection refused") {
-				t.Errorf("Expected event message to contain error details, got: %s", event.message)
+
+			downstream := fmt.Errorf("connection refused: %s (%s)", marker, encoded)
+			mockExec := &spltest.MockPodExecClient{}
+			execResult := &spltest.MockPodExecReturnContext{StdOut: encoded, StdErr: marker, Err: downstream}
+			if tc.restart {
+				execResult.Err = nil
 			}
-			break
-		}
-	}
-	if !found {
-		t.Errorf("Expected PasswordSyncFailed event to be published")
+			mockExec.AddMockPodExecReturnContext(ctx, command, execResult)
+
+			mockHTTP := &spltest.MockHTTPClient{}
+			mgr := &PodManager{
+				Client: c,
+				CR:     shc.DeepCopy(),
+				NewSplunkClient: func(uri, user, password string) *splclient.SplunkClient {
+					httpClient := splclient.NewSplunkClient(uri, user, password)
+					httpClient.Client = mockHTTP
+					return httpClient
+				},
+			}
+			if tc.restart {
+				restartCause := downstream
+				if tc.httpStatus != 0 {
+					restartCause = nil
+				}
+				mockHTTP.AddHandlers(spltest.MockHTTPHandler{
+					Method: "POST",
+					URL:    mgr.managementURI(0) + "/services/server/control/restart",
+					Status: tc.httpStatus,
+					Body:   marker + " " + encoded,
+					Err:    restartCause,
+				})
+			}
+
+			err := ApplyShcSecret(ctx, mgr, 1, mockExec)
+			if err == nil {
+				t.Fatal("Expected credential sync to return a reconcile error")
+			}
+			if tc.restart && len(mockHTTP.GotRequests) != 1 {
+				t.Fatal("Expected one restart attempt")
+			}
+			if len(mgr.CR.Status.ShcSecretChanged) != 0 || len(mgr.CR.Status.AdminSecretChanged) != 0 ||
+				mgr.CR.Status.NamespaceSecretResourceVersion == nsSecret.ResourceVersion {
+				t.Error("Failed credential sync must remain eligible for retry")
+			}
+
+			if len(recorder.events) != 1 {
+				t.Fatalf("Expected one password sync failure Event, got %d", len(recorder.events))
+			}
+			event := recorder.events[0]
+			if event.reason != splcommon.EventReasonPasswordSyncFailed || event.eventType != corev1.EventTypeWarning {
+				t.Error("Expected PasswordSyncFailed Warning Event")
+			}
+			if !strings.Contains(logs.String(), splcommon.EventReasonPasswordSyncFailed) {
+				t.Error("Expected operator log to retain the failure reason")
+			}
+
+			latest, statusErr := k8sops.GetCurrentCRWithStatusUpdate(ctx, c, mgr.CR, &err)
+			if statusErr != nil {
+				t.Fatalf("Failed to prepare CR status: %v", statusErr)
+			}
+			if statusErr := c.Status().Update(ctx, latest); statusErr != nil {
+				t.Fatalf("Failed to persist CR status: %v", statusErr)
+			}
+			var stored enterpriseApi.SearchHeadCluster
+			if statusErr := c.Get(ctx, client.ObjectKeyFromObject(&shc), &stored); statusErr != nil {
+				t.Fatalf("Failed to read CR status: %v", statusErr)
+			}
+
+			for _, output := range []struct{ name, value string }{
+				{"Kubernetes Event", event.message},
+				{"operator log", logs.String()},
+				{"reconcile error", err.Error()},
+				{"stored CR status message", stored.Status.Message},
+			} {
+				for _, secret := range []string{marker, encoded} {
+					if strings.Contains(output.value, secret) {
+						t.Errorf("%s exposed the synthetic credential", output.name)
+					}
+				}
+				for _, detail := range []string{shPodName, tc.operation, tc.failureContext, "Check pod logs and secret format"} {
+					if !strings.Contains(output.value, detail) {
+						t.Errorf("Expected %s to retain %q", output.name, detail)
+					}
+				}
+			}
+		})
 	}
 }
 

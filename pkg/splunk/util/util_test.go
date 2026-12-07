@@ -16,8 +16,12 @@
 package util
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,7 +29,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +42,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/util/flowcontrol"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 )
@@ -101,14 +108,19 @@ var fakePodExecNewSPDYExecutor = func(config *rest.Config, method string, url *u
 	return &fakeExecutor{}, errors.New("FakeError")
 }
 
-type fakeExecutor struct{}
+type fakeExecutor struct {
+	stdout, stderr string
+	err            error
+}
 
 func (f *fakeExecutor) Stream(options remotecommand.StreamOptions) error {
 	return nil
 }
 
 func (f *fakeExecutor) StreamWithContext(ctx context.Context, options remotecommand.StreamOptions) error {
-	return nil
+	_, _ = io.WriteString(options.Stdout, f.stdout)
+	_, _ = io.WriteString(options.Stderr, f.stderr)
+	return f.err
 }
 
 func TestCreateResource(t *testing.T) {
@@ -343,6 +355,53 @@ func TestRunPodExecCommand(t *testing.T) {
 	stdOut, stdErr, _ := podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
 	if stdOut != "" && stdErr != "" {
 		t.Errorf("expected stdOut and stdErr to be empty since it is a dummy podExec call")
+	}
+}
+
+func TestRunSensitivePodExecCommand(t *testing.T) {
+	marker := "synthetic-" + uuid.NewString()
+	encoded := base64.StdEncoding.EncodeToString([]byte(marker))
+	downstream := errors.New("exec failed: " + marker)
+	getConfig, newExecutor := podExecGetConfig, podExecNewSPDYExecutor
+	t.Cleanup(func() {
+		podExecGetConfig, podExecNewSPDYExecutor = getConfig, newExecutor
+	})
+	podExecGetConfig = func() (*rest.Config, error) {
+		return &rest.Config{Host: "https://example.invalid"}, nil
+	}
+	podExecNewSPDYExecutor = func(*rest.Config, string, *url.URL) (remotecommand.Executor, error) {
+		return &fakeExecutor{stdout: marker, stderr: encoded, err: downstream}, nil
+	}
+
+	cr := &enterpriseApi.SearchHeadCluster{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: "test"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture-pod", Namespace: "test"}}
+	c := spltest.NewMockClient()
+	c.AddObjects([]client.Object{pod})
+	runner := GetPodExecClient(c, cr, pod.Name)
+
+	var logs bytes.Buffer
+	for _, tc := range []struct {
+		name    string
+		handler slog.Handler
+		failed  string
+	}{
+		{name: "JSON", handler: slog.NewJSONHandler(&logs, nil), failed: `"failed":true`},
+		{name: "text", handler: slog.NewTextHandler(&logs, nil), failed: "failed=true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			ctx := logging.WithLogger(context.Background(), slog.New(tc.handler))
+			err := RunSensitivePodExecCommand(ctx, runner, &remotecommand.StreamOptions{}, []string{"/bin/sh", marker})
+			if !errors.Is(err, downstream) {
+				t.Fatal("Sensitive exec did not return the execution failure to its caller")
+			}
+			if strings.Contains(logs.String(), marker) || strings.Contains(logs.String(), encoded) {
+				t.Error("Sensitive exec logged credential-bearing arguments, output, or error")
+			}
+			if !strings.Contains(logs.String(), pod.Name) || !strings.Contains(logs.String(), tc.failed) {
+				t.Error("Sensitive exec log did not retain the pod and failure outcome")
+			}
+		})
 	}
 }
 

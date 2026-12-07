@@ -17,6 +17,11 @@ package reconcile
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -95,38 +100,106 @@ func TestResolveNoahDependency(t *testing.T) {
 	}
 }
 
-func TestResolveNoahDependencyClearsStaleSuccessOnUnclassifiedError(t *testing.T) {
-	client := noahForbiddenSecretReader{MockClient: noahDependencyTestClient(t, nil)}
-	cr := noahDependencyTestIndexer("noah", 6)
-	cr.Status.Conditions = splcommon.UpsertCondition(cr.Status.Conditions, metav1.Condition{
-		Type:    string(enterpriseApi.ConditionNoahDependencyResolved),
-		Status:  metav1.ConditionTrue,
-		Reason:  string(enterpriseApi.ReasonNoahDependencyResolved),
-		Message: "resolved",
-	})
+func TestResolveNoahDependencyClearsStaleSuccessOnReadError(t *testing.T) {
+	marker := "noah-read-" + rand.Text()
+	for _, resource := range []struct{ name, key string }{
+		{"NoahCluster", "noah"}, {"Noah auth Secret", "noah-auth"},
+	} {
+		for _, failure := range []struct {
+			name    string
+			err     error
+			missing bool
+		}{
+			{name: "Forbidden", err: k8serrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, resource.key, errors.New(marker))},
+			{name: "unclassified", err: errors.New(marker)},
+			{name: "untrusted reason", err: &k8serrors.StatusError{ErrStatus: metav1.Status{Reason: metav1.StatusReason(marker), Message: marker}}},
+			{name: "NotFound", err: &k8serrors.StatusError{ErrStatus: metav1.Status{Reason: metav1.StatusReasonNotFound, Message: marker}}, missing: true},
+		} {
+			t.Run(resource.name+"/"+failure.name, func(t *testing.T) {
+				client := noahReadErrorClient{MockClient: noahDependencyTestClient(t, nil), key: resource.key, err: failure.err}
+				cr := noahDependencyTestIndexer("noah", 6)
+				cr.Status.Conditions = splcommon.UpsertCondition(cr.Status.Conditions, metav1.Condition{
+					Type: string(enterpriseApi.ConditionNoahDependencyResolved), Status: metav1.ConditionTrue,
+					Reason: string(enterpriseApi.ReasonNoahDependencyResolved), Message: "resolved",
+				})
 
-	result := ResolveNoahDependency(t.Context(), client, cr, &cr.Status.Conditions, cr.Spec.NoahClusterRef)
+				result := ResolveNoahDependency(t.Context(), client, cr, &cr.Status.Conditions, cr.Spec.NoahClusterRef)
 
-	assert.Nil(t, result.Runtime)
-	assert.False(t, result.StateKnown)
-	assert.Error(t, result.ReconcileErr)
-	condition := assertNoahDependencyCondition(t, cr, metav1.ConditionUnknown, enterpriseApi.ReasonNoahDependencyUnknown, 6)
-	assert.NotContains(t, condition.Message, "resolved")
+				assert.Nil(t, result.Runtime)
+				assert.Equal(t, failure.missing, result.StateKnown)
+				reason := enterpriseApi.ReasonNoahDependencyUnknown
+				messages := []string{result.Message}
+				if failure.missing {
+					assert.Equal(t, enterpriseApi.PhasePending, result.Phase)
+					assert.NoError(t, result.ReconcileErr)
+					reason = enterpriseApi.ReasonNoahDependencyMissing
+				} else {
+					assert.Equal(t, enterpriseApi.PhaseError, result.Phase)
+					require.Error(t, result.ReconcileErr)
+					assert.ErrorIs(t, result.ReconcileErr, failure.err)
+					assert.NotErrorIs(t, result.ReconcileErr, ctrlreconcile.TerminalError(nil))
+					if statusErr, ok := failure.err.(*k8serrors.StatusError); ok {
+						var original *k8serrors.StatusError
+						require.ErrorAs(t, result.ReconcileErr, &original)
+						assert.Same(t, statusErr, original)
+					}
+					if failure.name == "Forbidden" {
+						assert.True(t, k8serrors.IsForbidden(result.ReconcileErr))
+					}
+					messages = append(messages, result.ReconcileErr.Error())
+				}
+				condition := assertNoahDependencyCondition(t, cr, metav1.ConditionUnknown, reason, 6)
+				messages = append(messages, condition.Message)
+				for _, message := range messages {
+					assert.NotContains(t, message, marker)
+					assert.NotContains(t, message, "resolved")
+					assert.Contains(t, message, resource.name+" test/"+resource.key)
+					if failure.name == "Forbidden" || failure.missing {
+						assert.Contains(t, message, failure.name)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestResolveNoahDependencyRedactsCredential(t *testing.T) {
-	credential := t.Name()
-	client := noahDependencyTestClient(t, map[string][]byte{
-		configworkflow.NoahAuthSecretKey: []byte(credential + "\nsecond-line"),
-	})
-	cr := noahDependencyTestIndexer("noah", 7)
+	credential := t.Name() + "+/=-synthetic-credential"
+	forms := map[string]string{
+		"plaintext":  credential,
+		"base64":     base64.StdEncoding.EncodeToString([]byte(credential)),
+		"hex":        hex.EncodeToString([]byte(credential)),
+		"urlencoded": url.QueryEscape(credential),
+	}
+	for name, value := range forms {
+		t.Run(name, func(t *testing.T) {
+			client := noahDependencyTestClient(t, map[string][]byte{
+				configworkflow.NoahAuthSecretKey: []byte(value + "\nsecond-line"),
+			})
+			cr := noahDependencyTestIndexer("noah", 7)
 
-	result := ResolveNoahDependency(t.Context(), client, cr, &cr.Status.Conditions, cr.Spec.NoahClusterRef)
+			result := ResolveNoahDependency(t.Context(), client, cr, &cr.Status.Conditions, cr.Spec.NoahClusterRef)
 
-	assert.Error(t, result.ReconcileErr)
-	condition := assertNoahDependencyCondition(t, cr, metav1.ConditionFalse, enterpriseApi.ReasonNoahConfigurationInvalid, 7)
-	assert.NotContains(t, condition.Message, credential)
-	assert.Contains(t, condition.Message, configworkflow.NoahAuthSecretKey)
+			require.Error(t, result.ReconcileErr)
+			assert.ErrorIs(t, result.ReconcileErr, ctrlreconcile.TerminalError(nil))
+			assert.Nil(t, result.Runtime)
+			assert.True(t, result.StateKnown)
+			assert.Equal(t, enterpriseApi.PhaseError, result.Phase)
+			condition := assertNoahDependencyCondition(t, cr, metav1.ConditionFalse, enterpriseApi.ReasonNoahConfigurationInvalid, 7)
+			assert.Equal(t, result.Message, condition.Message)
+			// ResolveNoahDependency mutates the in-memory CR condition and returns the
+			// phase message; API status persistence belongs to its workload caller.
+			for _, message := range []string{result.Message, condition.Message, result.ReconcileErr.Error()} {
+				for _, form := range forms {
+					assert.NotContains(t, message, form)
+				}
+				assert.Contains(t, message, "Noah")
+				assert.Contains(t, message, "auth Secret")
+				assert.Contains(t, message, configworkflow.NoahAuthSecretKey)
+				assert.Contains(t, message, "must be a single line")
+			}
+		})
+	}
 }
 
 func noahDependencyTestIndexer(noahName string, generation int64) *enterpriseApi.IndexerCluster {
@@ -169,13 +242,15 @@ func assertNoahDependencyCondition(t *testing.T, cr *enterpriseApi.IndexerCluste
 	return condition
 }
 
-type noahForbiddenSecretReader struct {
+type noahReadErrorClient struct {
 	*spltest.MockClient
+	key string
+	err error
 }
 
-func (reader noahForbiddenSecretReader) Get(ctx context.Context, key k8sclient.ObjectKey, obj k8sclient.Object, opts ...k8sclient.GetOption) error {
-	if _, ok := obj.(*corev1.Secret); ok {
-		return k8serrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, key.Name, assert.AnError)
+func (reader noahReadErrorClient) Get(ctx context.Context, key k8sclient.ObjectKey, obj k8sclient.Object, opts ...k8sclient.GetOption) error {
+	if key.Name == reader.key {
+		return reader.err
 	}
 	return reader.MockClient.Get(ctx, key, obj, opts...)
 }

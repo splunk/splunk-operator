@@ -1,0 +1,15 @@
+[
+  {"field": "NoahService.pass4SymmKey", "sensitive": true},
+  {"field": "discoveryPass4SymmKey", "sensitive": true},
+  {"field": "remote.s3.ACCESS_KEY", "sensitive": true},
+  {"field": "ssl.private_key", "sensitive": true},
+  {"field": "hec.token", "sensitive": true},
+  {"field": "hec_token", "sensitive": true},
+  {"field": "splunk_secret", "sensitive": true},
+  {"field": "password", "sensitive": true},
+  {"field": "server.sslConfig.sslPassword", "sensitive": true},
+  {"field": "server.sslConfig.serverCert", "sensitive": false},
+  {"field": "operation", "sensitive": false},
+  {"field": "status_code", "sensitive": false},
+  {"field": "noahService.uri", "sensitive": false}
+]

@@ -18,6 +18,9 @@ package splunk_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,6 +85,68 @@ func TestSplunkClientDo(t *testing.T) {
 	}
 	c.Do(&hreq, []int{200}, nil)
 }
+
+// Unexpected server content and request coordinates can contain credentials in
+// raw or recoverable forms; neither belongs in a caller-visible HTTP error.
+func TestSplunkClientDoRedactsUnexpectedHTTPFailure(t *testing.T) {
+	marker := t.Name() + "-synthetic-credential"
+	forms := []string{marker, base64.StdEncoding.EncodeToString([]byte(marker)), hex.EncodeToString([]byte(marker)), url.QueryEscape(marker + "+/=")}
+	for i, form := range forms {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodGet, "https://"+form+"@localhost:8089/services/"+form+"?token="+form, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mockClient := &spltest.MockHTTPClient{}
+			mockClient.AddHandler(request, http.StatusForbidden, "remote diagnostic: "+form, nil)
+			c := splunk.NewSplunkClient("https://localhost:8089", "admin", marker)
+			c.Client = mockClient
+			err = c.Do(request, []int{http.StatusOK}, nil)
+			if err == nil {
+				t.Fatal("expected HTTP failure")
+			}
+			if strings.Contains(err.Error(), form) {
+				t.Fatal("HTTP error retained sensitive server content or URL")
+			}
+			for _, context := range []string{"403", "200", "Splunk management API"} {
+				if !strings.Contains(err.Error(), context) {
+					t.Errorf("HTTP error lost %q context", context)
+				}
+			}
+		})
+	}
+}
+
+func TestManagementErrorReason(t *testing.T) {
+	marker := t.Name() + "-synthetic-credential"
+	for _, tc := range []struct {
+		name   string
+		status int
+		cause  error
+		want   string
+	}{
+		{name: "HTTP", status: http.StatusServiceUnavailable, want: "HTTP 503"},
+		{name: "transport", cause: errors.New(marker), want: "management API transport failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := splunk.NewSplunkClient("https://localhost:8089", "admin", marker)
+			c.Client = redactionHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(marker))}, tc.cause
+			})
+			err := c.RestartSplunk()
+			if err == nil {
+				t.Fatal("expected a restart failure")
+			}
+			if got := splunk.ManagementErrorReason(fmt.Errorf("untrusted wrapper %s: %w", marker, err)); got != tc.want {
+				t.Errorf("ManagementErrorReason() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := splunk.ManagementErrorReason(errors.New(marker)); got != "management API request failure" {
+		t.Errorf("unexpected fallback for an unclassified error: %q", got)
+	}
+}
+
 func TestGetSearchHeadCaptainInfo(t *testing.T) {
 	wantRequest, _ := http.NewRequest("GET", "https://localhost:8089/services/shcluster/captain/info?count=0&output_mode=json", nil)
 	wantCaptainLabel := "splunk-s2-search-head-0"
@@ -468,6 +533,32 @@ func TestDecommissionIndexerClusterPeer(t *testing.T) {
 
 	// Negative testing
 	splunkClientErrorTester(t, test)
+}
+
+func TestDecommissionIndexerClusterPeerHTTPFailureClassification(t *testing.T) {
+	marker := t.Name() + "-synthetic-credential"
+	for _, test := range []struct {
+		name, body string
+		wantError  bool
+	}{
+		{"already requested", "decommission already requested; diagnostic=" + marker, false},
+		{"other failure", "unavailable; diagnostic=" + marker, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request, _ := http.NewRequest(http.MethodPost, "https://localhost:8089/services/cluster/peer/control/control/decommission?enforce_counts=1", nil)
+			mockClient := &spltest.MockHTTPClient{}
+			mockClient.AddHandler(request, http.StatusBadRequest, test.body, nil)
+			c := splunk.NewSplunkClient("https://localhost:8089", "admin", "")
+			c.Client = mockClient
+			err := c.DecommissionIndexerClusterPeer(true)
+			if (err != nil) != test.wantError {
+				t.Fatalf("error presence = %t; want %t", err != nil, test.wantError)
+			}
+			if err != nil && strings.Contains(err.Error(), marker) {
+				t.Error("decommission error retained response content")
+			}
+		})
+	}
 }
 
 func TestAutomateMCApplyChanges(t *testing.T) {
@@ -858,6 +949,72 @@ func TestSetIdxcSecret(t *testing.T) {
 	splunkClientErrorTester(t, test)
 }
 
+func TestSetIdxcSecretPreservesQueryValue(t *testing.T) {
+	for name, secret := range map[string]string{
+		"simple":      "changeme",
+		"punctuation": "secret+with/&=punctuation%?# and space",
+		"newlines":    "secret\nwith\r\nnewlines",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := splunk.NewSplunkClient("https://splunk.invalid:8089", "admin", "password")
+			calls := 0
+			c.Client = redactionHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.Method != http.MethodPost || request.URL.Path != "/services/cluster/config/config" {
+					t.Errorf("unexpected method or path: %s %s", request.Method, request.URL.Path)
+				}
+				if request.URL.Fragment != "" {
+					t.Error("secret became a URL fragment")
+				}
+				query, err := url.ParseQuery(request.URL.RawQuery)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(query) != 1 || len(query["secret"]) != 1 || query.Get("secret") != secret {
+					t.Error("request did not preserve the exact secret as its only query value")
+				}
+				if request.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+					t.Error("request lost content type")
+				}
+				if username, password, ok := request.BasicAuth(); !ok || username != "admin" || password != "password" {
+					t.Error("request lost basic authentication")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})
+			if err := c.SetIdxcSecret(secret); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Errorf("got %d HTTP calls, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestSetIdxcSecretRedactsInvalidRequest(t *testing.T) {
+	secret := t.Name() + "+/=&synthetic-secret"
+	c := splunk.NewSplunkClient("https://splunk.invalid/%invalid", "admin", "password")
+	c.Client = redactionHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("invalid request reached HTTP client")
+		return nil, nil
+	})
+	err := c.SetIdxcSecret(secret)
+	if err == nil || err.Error() != "set idxc secret request invalid" {
+		t.Fatalf("expected bounded request error, got %v", err)
+	}
+	var urlError *url.Error
+	if !errors.As(err, &urlError) {
+		t.Fatal("request error lost URL error type")
+	}
+	var escapeError url.EscapeError
+	if !errors.As(err, &escapeError) {
+		t.Fatal("request error lost invalid escape cause")
+	}
+	if !strings.Contains(urlError.URL, url.QueryEscape(secret)) {
+		t.Error("underlying URL error did not retain the request for inspection")
+	}
+}
+
 func TestSendTelemetry_Success(t *testing.T) {
 	path := "/services/telemetry/metrics"
 	bodyBytes := []byte(`{"metric":"value"}`)
@@ -1004,4 +1161,101 @@ func TestGetRestartRequired(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// Exercise all three transport boundaries without a network listener.
+type redactionHTTPClientFunc func(*http.Request) (*http.Response, error)
+
+func (fn redactionHTTPClientFunc) Do(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (body *closeTrackingBody) Close() error { body.closed = true; return nil }
+
+func TestManagementHTTPBoundariesRedactFailures(t *testing.T) {
+	marker := t.Name() + "+/=-synthetic-credential"
+	forms := []string{marker, base64.StdEncoding.EncodeToString([]byte(marker)), hex.EncodeToString([]byte(marker)), url.QueryEscape(marker)}
+	operations := []struct {
+		name, context string
+		call          func(*splunk.SplunkClient) error
+	}{
+		{"Do", "Splunk management API", func(c *splunk.SplunkClient) error {
+			request, _ := http.NewRequest(http.MethodGet, c.ManagementURI, nil)
+			return c.Do(request, []int{http.StatusOK}, &struct {
+				Value int `json:"value"`
+			}{})
+		}},
+		{"remove", "remove search head member", func(c *splunk.SplunkClient) error { return c.RemoveSearchHeadClusterMember() }},
+		{"restart", "restart_required", func(c *splunk.SplunkClient) error { _, err := c.GetRestartRequired(context.Background()); return err }},
+	}
+	for _, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			newClient := func() *splunk.SplunkClient {
+				return splunk.NewSplunkClient("https://"+url.QueryEscape(marker)+"@localhost:8089/"+url.PathEscape(marker)+"?token="+url.QueryEscape(marker), "admin", marker)
+			}
+			assertSafe := func(err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatal("expected failure")
+				}
+				for _, form := range forms {
+					if strings.Contains(err.Error(), form) {
+						t.Fatal("error retained credential content or request URL")
+					}
+				}
+				if !strings.Contains(err.Error(), operation.context) {
+					t.Errorf("error lost operation context: %v", err)
+				}
+			}
+			for _, cause := range []error{errors.New(strings.Join(forms, " ")), context.Canceled, context.DeadlineExceeded} {
+				c := newClient()
+				c.Client = redactionHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+					return nil, &url.Error{Op: "Get", URL: c.ManagementURI, Err: cause}
+				})
+				err := operation.call(c)
+				assertSafe(err)
+				if !errors.Is(err, cause) {
+					t.Errorf("transport error lost identity: %v", err)
+				}
+				var urlError *url.Error
+				if !errors.As(err, &urlError) {
+					t.Error("transport error lost URL error type")
+				}
+			}
+			// A 503 also exercises the removal endpoint's parsing/classification path.
+			for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
+				c := newClient()
+				body := &closeTrackingBody{Reader: strings.NewReader(strings.Join(forms, " "))}
+				c.Client = redactionHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: body}, nil
+				})
+				err := operation.call(c)
+				assertSafe(err)
+				if !strings.Contains(err.Error(), fmt.Sprint(status)) {
+					t.Error("HTTP error lost status context")
+				}
+				if !body.closed {
+					t.Error("HTTP response body was not closed")
+				}
+			}
+			if operation.name == "Do" {
+				for _, content := range []string{"", `{"value":"` + marker + `"}`} {
+					c := newClient()
+					body := &closeTrackingBody{Reader: strings.NewReader(content)}
+					c.Client = redactionHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+					})
+					assertSafe(operation.call(c))
+					if !body.closed {
+						t.Error("HTTP response body was not closed")
+					}
+				}
+			}
+		})
+	}
 }
