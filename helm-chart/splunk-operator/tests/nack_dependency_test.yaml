@@ -1,0 +1,200 @@
+suite: optional NACK dependency
+templates:
+  - charts/nack/templates/deployment-jetstream-controller.yml
+  - charts/nack/templates/rbac-jetstream-controller.yml
+  - templates/nack_guard.yaml
+release:
+  name: sok
+  namespace: platform
+tests:
+  - it: runs one digest-pinned cluster-wide controller in control-loop mode
+    template: charts/nack/templates/deployment-jetstream-controller.yml
+    set: &enabled
+      nack.enabled: true
+      nack.namespaceOverride: nack-ns
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.namespace
+          value: nack-ns
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: natsio/jetstream-controller:0.24.0@sha256:58862daca582c990dcc7d3ca4449d2d9b194dc24e3359a9c3ca6a3320cddc77d
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["-crd-connect", "--health-probe-bind-address=:8081", "--control-loop"]
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: jetstream-controller
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 1
+      - lengthEqual:
+          path: spec.template.spec.containers[0].volumeMounts
+          count: 1
+  - it: mounts selected broker credentials as optional read-only files
+    template: charts/nack/templates/deployment-jetstream-controller.yml
+    set:
+      <<: *enabled
+      nack.credentialSecrets:
+        - {namespace: nack-ns, name: broker-a}
+        - {namespace: nack-ns, name: broker-b}
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value:
+            name: broker-credentials
+            projected:
+              sources:
+                - secret:
+                    name: broker-a
+                    optional: true
+                    items:
+                      - {key: nats.creds, path: broker-a/nats.creds}
+                      - {key: ca.crt, path: broker-a/ca.crt}
+                - secret:
+                    name: broker-b
+                    optional: true
+                    items:
+                      - {key: nats.creds, path: broker-b/nats.creds}
+                      - {key: ca.crt, path: broker-b/ca.crt}
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[1]
+          value: {name: broker-credentials, mountPath: /etc/nack/credentials, readOnly: true}
+  - it: binds the cluster-wide role to the ServiceAccount in the controller namespace
+    template: charts/nack/templates/rbac-jetstream-controller.yml
+    set: *enabled
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: nack-ns
+        documentIndex: 0
+      - isKind:
+          of: ClusterRole
+        documentIndex: 1
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 1
+      - isKind:
+          of: ClusterRoleBinding
+        documentIndex: 2
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 2
+      - equal:
+          path: roleRef.kind
+          value: ClusterRole
+        documentIndex: 2
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: jetstream-controller
+              namespace: nack-ns
+        documentIndex: 2
+  - it: accepts the qualified configuration
+    template: templates/nack_guard.yaml
+    set: *enabled
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: rejects an empty namespace
+    template: templates/nack_guard.yaml
+    set:
+      nack.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: nack.namespaceOverride
+  - it: rejects namespace-scoped watching when enabled
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.namespaced: true
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaced
+  - it: rejects a runtime rule override
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.rbacRules: "rules: []"
+    asserts:
+      - failedTemplate:
+          errorPattern: requires the default nack.rbacRules
+  - it: rejects legacy namespace-wide Secret grants when enabled
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.credentialNamespaces: [services]
+    asserts:
+      - failedTemplate:
+          errorPattern: credentialNamespaces
+  - it: rejects a NATS URL
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.jetstream.nats.url: nats://nats:4222
+    asserts:
+      - failedTemplate:
+          errorPattern: nats.url must be empty
+  - it: requires control-loop mode
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.jetstream.controlLoop: false
+    asserts:
+      - failedTemplate:
+          errorPattern: control-loop
+  - it: rejects a credential Secret from another namespace
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.credentialSecrets: [{namespace: another-namespace, name: broker-a}]
+    asserts:
+      - failedTemplate:
+          errorPattern: must use the NACK Deployment namespace
+  - it: rejects additional arguments when enabled
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.jetstream.additionalArgs: ["-s=nats://x:4222"]
+    asserts:
+      - failedTemplate:
+          errorPattern: additionalArgs
+  - it: rejects NATS credentials
+    template: templates/nack_guard.yaml
+    set:
+      <<: *enabled
+      nack.jetstream.nats.credentials: {secret: {name: creds, key: sys.creds}}
+    asserts:
+      - failedTemplate:
+          errorPattern: credentials
+  - it: ignores legacy NACK settings while disabled
+    template: templates/nack_guard.yaml
+    set:
+      nack.namespaced: true
+      nack.credentialNamespaces: [tenant-a]
+      nack.jetstream.additionalArgs: ["--control-loop=true"]
+    asserts:
+      - hasDocuments:
+          count: 0

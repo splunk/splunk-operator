@@ -1,0 +1,36 @@
+{{- /* Validate the supported NACK configuration before rendering the release. */ -}}
+{{- if .Values.nack.enabled -}}
+{{- $js := .Values.nack.jetstream | default dict -}}
+{{- $nats := $js.nats | default dict -}}
+{{- $tls := $js.tls | default dict -}}
+{{- if .Values.nack.namespaced -}}
+{{- fail "SOK requires cluster-wide NACK watches. Remove the nack.namespaced override" -}}
+{{- end -}}
+{{- if .Values.nack.credentialNamespaces -}}
+{{- fail "Replace nack.credentialNamespaces with nack.credentialSecrets entries that specify namespace and name" -}}
+{{- end -}}
+{{- if ne .Values.nack.rbacRules `{{ include "splunk-operator.nackRuntimeRules" . }}` -}}
+{{- fail "NACK requires the default nack.rbacRules. Use nack.credentialSecrets for broker credential mounts" -}}
+{{- end -}}
+{{- if not .Values.nack.namespaceOverride -}}
+{{- fail "nack.enabled requires nack.namespaceOverride to name the NACK Deployment namespace explicitly" -}}
+{{- end -}}
+{{- range .Values.nack.credentialSecrets -}}
+{{- if ne (required "nack.credentialSecrets requires a namespace" .namespace) $.Values.nack.namespaceOverride -}}
+{{- fail "nack.credentialSecrets must use the NACK Deployment namespace" -}}
+{{- end -}}
+{{- $_ := required "nack.credentialSecrets requires a Secret name" .name -}}
+{{- end -}}
+{{- if $nats.url -}}
+{{- fail "nack.jetstream.nats.url must be empty: broker provisioning supplies connections per Account" -}}
+{{- end -}}
+{{- if or $nats.credentials $nats.nkey $tls.enabled -}}
+{{- fail "nack.jetstream.nats.credentials, nkey and tls are not supported: NACK must start without NATS credentials" -}}
+{{- end -}}
+{{- if not $js.controlLoop -}}
+{{- fail "SOK requires NACK control-loop mode" -}}
+{{- end -}}
+{{- if $js.additionalArgs -}}
+{{- fail "nack.jetstream.additionalArgs must be empty: the chart appends them after the generated flags, so they could change control-loop mode or override --namespace" -}}
+{{- end -}}
+{{- end -}}

@@ -68,5 +68,5 @@ dependencies:
     condition: plugin-barman-cloud.enabled
   # Packaged from the verified upstream chart by make helm-dependencies.
   - name: nack
-    version: "0.35.0-sok.1"
+    version: "0.35.0-sok.3"
     repository: "file://../nack"

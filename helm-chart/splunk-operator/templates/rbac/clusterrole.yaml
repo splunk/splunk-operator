@@ -550,4 +550,7 @@ rules:
   resources: [postgresclusters]
   verbs: [list]
 {{- end }}
+{{- if include "splunk-operator.nackResourceEnabled" . }}
+{{ include "splunk-operator.nackResourceRules" . }}
+{{- end }}
 {{- end }}

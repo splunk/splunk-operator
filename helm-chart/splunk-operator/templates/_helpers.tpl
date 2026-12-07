@@ -310,6 +310,37 @@ its configuration and webhook Service independently.
   verbs: [get, list, watch]
 {{- end }}
 
+{{/* Rules for NACK v0.24.0 in control-loop mode. The subchart calls this with its own values. */}}
+{{- define "splunk-operator.nackRuntimeRules" -}}
+rules:
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create, update, patch]
+- apiGroups: [jetstream.nats.io]
+  resources: [streams, consumers, accounts]
+  verbs: [get, list, watch, update]
+- apiGroups: [jetstream.nats.io]
+  resources: [streams/status, consumers/status, accounts/status]
+  verbs: [get, update]
+- apiGroups: [jetstream.nats.io]
+  resources: [keyvalues, objectstores]
+  verbs: [get, list, watch]
+{{- end }}
+
+{{/* SOK management access to NACK resources, separate from the NACK runtime role. */}}
+{{- define "splunk-operator.nackResourceEnabled" -}}
+{{- if ((.Values.messaging).nackResourceAccess).enabled -}}true{{- end -}}
+{{- end }}
+
+{{- define "splunk-operator.nackResourceRules" -}}
+- apiGroups: [jetstream.nats.io]
+  resources: [accounts, streams, consumers]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [jetstream.nats.io]
+  resources: [accounts/status, streams/status, consumers/status]
+  verbs: [get]
+{{- end }}
+
 {{- define "splunk-operator.postgresClusterRules" -}}
 - apiGroups: [platform.splunk.com]
   resources: [postgresclusterclasses]

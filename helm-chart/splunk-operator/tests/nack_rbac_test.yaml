@@ -1,0 +1,80 @@
+suite: NACK runtime and SOK access permissions
+templates:
+  - charts/nack/templates/rbac-jetstream-controller.yml
+  - templates/rbac/clusterrole.yaml
+  - templates/rbac/role.yaml
+release:
+  name: sok
+  namespace: platform
+tests:
+  - it: grants cluster-wide watches and status updates without access to the Secret API
+    template: charts/nack/templates/rbac-jetstream-controller.yml
+    documentIndex: 1
+    set: &enabled
+      nack.enabled: true
+      nack.namespaceOverride: nack-ns
+    asserts:
+      - isKind:
+          of: ClusterRole
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [events]
+              verbs: [create, update, patch]
+            - apiGroups: [jetstream.nats.io]
+              resources: [streams, consumers, accounts]
+              verbs: [get, list, watch, update]
+            - apiGroups: [jetstream.nats.io]
+              resources: [streams/status, consumers/status, accounts/status]
+              verbs: [get, update]
+            - apiGroups: [jetstream.nats.io]
+              resources: [keyvalues, objectstores]
+              verbs: [get, list, watch]
+      - notMatchRegex:
+          path: rules[0].verbs[0]
+          pattern: ^(bind|escalate|\*)$
+  - it: omits SOK NACK resource access by default when SOK has cluster-wide access
+    template: templates/rbac/clusterrole.yaml
+    set:
+      splunkOperator.clusterWideAccess: true
+    asserts:
+      - notContains: &sokAccess
+          path: rules
+          content:
+            apiGroups: [jetstream.nats.io]
+            resources: [accounts, streams, consumers]
+            verbs: [get, list, watch, create, update, patch, delete]
+  - it: omits SOK NACK resource access by default when SOK is namespace-scoped
+    template: templates/rbac/role.yaml
+    set:
+      splunkOperator.clusterWideAccess: false
+    asserts:
+      - notContains: *sokAccess
+  - it: grants SOK NACK resource access when enabled when SOK has cluster-wide access
+    template: templates/rbac/clusterrole.yaml
+    set:
+      splunkOperator.clusterWideAccess: true
+      messaging.nackResourceAccess.enabled: true
+    asserts:
+      - contains: *sokAccess
+      - contains:
+          path: rules
+          content:
+            apiGroups: [jetstream.nats.io]
+            resources: [accounts/status, streams/status, consumers/status]
+            verbs: [get]
+  - it: grants SOK NACK resource access when enabled when SOK is namespace-scoped
+    template: templates/rbac/role.yaml
+    set:
+      splunkOperator.clusterWideAccess: false
+      messaging.nackResourceAccess.enabled: true
+    asserts:
+      - contains: *sokAccess
+  - it: never grants SOK NACK access through enabling the NACK runtime alone
+    template: templates/rbac/role.yaml
+    set:
+      <<: *enabled
+      splunkOperator.clusterWideAccess: false
+    asserts:
+      - notContains: *sokAccess
