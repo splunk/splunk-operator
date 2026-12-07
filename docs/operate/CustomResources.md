@@ -593,6 +593,7 @@ spec:
 
 SOK reads each referenced Secret and writes the users into the CR's credentials Secret (`sok-ingestorcluster-creds-<hash>`), which is mounted into the pods and appended last to `SPLUNK_DEFAULTS_URL`. splunk-ansible then creates or updates each user through the splunkd REST API after splunkd starts.
 
+- This functionality is only available starting in Splunk Version `10.8.0.1`.
 - SOK only reads the referenced Secrets. It does not add owner references to them, modify them, or delete them.
 - Changing a password, the roles, or the list of users produces a new credentials Secret, so the ingestor pods roll and pick up the change.
 - The roles in `spec.users` replace the user's roles on every pod start. Changes made outside the CR, for example in Splunk Web, are reverted the next time the pods roll.
