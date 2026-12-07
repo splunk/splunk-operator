@@ -20,9 +20,10 @@ import (
 	"errors"
 	"testing"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -63,6 +64,65 @@ func TestSplunkProvisionInitSecurityContext(t *testing.T) {
 	assert.Equal(t, new(false), init.SecurityContext.AllowPrivilegeEscalation)
 	assert.Equal(t, &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, init.SecurityContext.Capabilities)
 	assert.Equal(t, &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}, init.SecurityContext.SeccompProfile)
+}
+
+func TestGetSplunkStatefulSetAWSZone(t *testing.T) {
+	zoneFromLabel := corev1.EnvVar{
+		Name: "AWS_ZONE",
+		ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+			APIVersion: "v1",
+			FieldPath:  "metadata.labels['topology.kubernetes.io/zone']",
+		}},
+	}
+	for _, tc := range []struct {
+		name     string
+		labels   map[string]string
+		extraEnv []corev1.EnvVar
+		want     corev1.EnvVar
+	}{
+		{name: "label absent from template", want: zoneFromLabel},
+		{
+			name:   "label present on template",
+			labels: map[string]string{"topology.kubernetes.io/zone": "us-east-1b"},
+			want:   zoneFromLabel,
+		},
+		{
+			name:     "explicit value overrides default",
+			extraEnv: []corev1.EnvVar{{Name: "AWS_ZONE", Value: "us-west-2a"}},
+			want:     corev1.EnvVar{Name: "AWS_ZONE", Value: "us-west-2a"},
+		},
+		{
+			name:     "explicit empty value overrides default",
+			extraEnv: []corev1.EnvVar{{Name: "AWS_ZONE", Value: ""}},
+			want:     corev1.EnvVar{Name: "AWS_ZONE", Value: ""},
+		},
+		{
+			name: "explicit source overrides default",
+			extraEnv: []corev1.EnvVar{{Name: "AWS_ZONE", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.labels['custom-zone']"},
+			}}},
+			want: corev1.EnvVar{Name: "AWS_ZONE", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.labels['custom-zone']"},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := spltest.NewMockClient()
+			c.AddObject(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: splutil.GetProbeConfigMapName("test"), Namespace: "test"}})
+			cr := &enterpriseApi.IndexerCluster{ObjectMeta: metav1.ObjectMeta{Name: "zone", Namespace: "test", Labels: tc.labels}}
+			cr.Spec.ExtraEnv = tc.extraEnv
+
+			sts, err := GetSplunkStatefulSet(t.Context(), c, cr, &cr.Spec.CommonSplunkSpec, SplunkIndexer, 1, nil)
+			require.NoError(t, err)
+			var zones []corev1.EnvVar
+			for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "AWS_ZONE" {
+					zones = append(zones, env)
+				}
+			}
+			require.Equal(t, []corev1.EnvVar{tc.want}, zones)
+		})
+	}
 }
 
 func TestLegacyKVStoreDefaultPolicy(t *testing.T) {
@@ -305,7 +365,6 @@ func TestApplyStatefulSet(t *testing.T) {
 }
 
 func TestDefaultStatefulSetPodManager(t *testing.T) {
-
 	// test for updating
 	mgr := DefaultStatefulSetPodManager{}
 	method := "DefaultStatefulSetPodManager.Update"
@@ -824,7 +883,6 @@ func TestUpdateStatefulSetPods(t *testing.T) {
 
 	newCtx := context.WithValue(context.TODO(), "errVal", "newVal")
 	_, err = UpdateStatefulSetPods(newCtx, c, statefulSet, &mgr, 3)
-
 }
 
 func TestCheckPodsForTerminalFailures(t *testing.T) {
@@ -1360,7 +1418,6 @@ func TestHandleStalePodOrTerminalFailure_NoTerminalPod(t *testing.T) {
 }
 
 func TestSetStatefulSetOwnerRef(t *testing.T) {
-
 	ctx := context.TODO()
 	cr := enterpriseApi.Standalone{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1403,7 +1460,6 @@ func TestSetStatefulSetOwnerRef(t *testing.T) {
 }
 
 func TestGetStatefulSetByName(t *testing.T) {
-
 	ctx := context.TODO()
 	c := spltest.NewMockClient()
 
@@ -1492,14 +1548,14 @@ func TestDeleteReferencesToAutomatedMCIfExists(t *testing.T) {
 		t.Errorf("Couldn't delete resource %s", current.GetName())
 	}
 
-	//single owner
+	// single owner
 	// Create statefulset
 	err = splutil.CreateResource(ctx, c, &current)
 	if err != nil {
 		t.Errorf("Failed to create owner reference  %s", current.GetName())
 	}
 
-	//set owner reference
+	// set owner reference
 	err = SetStatefulSetOwnerRef(ctx, c, &cr1, namespacedName)
 	if err != nil {
 		t.Errorf("Couldn't set owner ref for resource %s", current.GetName())
@@ -1553,7 +1609,6 @@ func TestDeleteReferencesToAutomatedMCIfExists(t *testing.T) {
 }
 
 func TestIsStatefulSetScalingUp(t *testing.T) {
-
 	ctx := context.TODO()
 	var replicas int32 = 1
 	statefulSetName := "splunk-stand1-standalone"
