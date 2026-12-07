@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "fields": [
+    "access_key",
+    "api_key",
+    "apikey",
+    "authorization",
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "credential",
+    "discoverypass4symmkey",
+    "hec_token",
+    "idxc_secret",
+    "pass4symmkey",
+    "passwd",
+    "password",
+    "private_key",
+    "secret",
+    "secret_key",
+    "shc_secret",
+    "signature",
+    "splunk_secret",
+    "sslpassword",
+    "token"
+  ]
+}

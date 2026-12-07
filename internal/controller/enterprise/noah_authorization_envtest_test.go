@@ -81,7 +81,7 @@ var _ = Describe("Noah dependency authorization", func() {
 		Expect(condition.Reason).To(Equal(string(enterpriseApi.ReasonNoahDependencyUnknown)))
 		Expect(condition.ObservedGeneration).To(Equal(cr.Generation))
 		Expect(condition.Message).To(ContainSubstring(namespace.Name + "/" + auth.Name))
-		Expect(condition.Message).To(ContainSubstring("forbidden"))
+		Expect(condition.Message).To(ContainSubstring(string(metav1.StatusReasonForbidden)))
 		Expect(condition.Message).NotTo(ContainSubstring("stale success"))
 
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{auth.Name}, Verbs: []string{"get"}})

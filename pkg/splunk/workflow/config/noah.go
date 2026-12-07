@@ -16,6 +16,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -24,6 +25,7 @@ import (
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	k8sclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -90,10 +92,7 @@ func ResolveNoahRuntime(ctx context.Context, reader k8sclient.Reader, namespace 
 	key := types.NamespacedName{Namespace: namespace, Name: ref.Name}
 	cluster := &enterpriseApi.NoahCluster{}
 	if err := reader.Get(ctx, key, cluster); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil, noahDependencyError(NoahDependencyMissing, fmt.Errorf("get referenced NoahCluster %s: %w", key, err))
-		}
-		return nil, fmt.Errorf("get referenced NoahCluster %s: %w", key, err)
+		return nil, noahReadError("referenced NoahCluster", key, err)
 	}
 
 	credential, err := resolveNoahAuthSecret(ctx, reader, namespace, cluster.Spec.AuthSecretRef)
@@ -147,10 +146,7 @@ func resolveNoahAuthSecret(ctx context.Context, reader k8sclient.Reader, namespa
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: namespace, Name: ref.Name}
 	if err := reader.Get(ctx, key, secret); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil, noahDependencyError(NoahDependencyMissing, fmt.Errorf("get Noah auth Secret %s: %w", key, err))
-		}
-		return nil, fmt.Errorf("get Noah auth Secret %s: %w", key, err)
+		return nil, noahReadError("Noah auth Secret", key, err)
 	}
 	credential, found := secret.Data[NoahAuthSecretKey]
 	if !found {
@@ -167,4 +163,38 @@ func resolveNoahAuthSecret(ctx context.Context, reader k8sclient.Reader, namespa
 
 func noahDependencyError(kind NoahDependencyErrorKind, err error) error {
 	return &NoahDependencyError{kind: kind, err: err}
+}
+
+// Dependency read errors are published in conditions and logs. Keep API response
+// text private while preserving the cause for error classification and retries.
+type noahAPIReadError struct {
+	message string
+	cause   error
+}
+
+func (err *noahAPIReadError) Error() string { return err.message }
+func (err *noahAPIReadError) Unwrap() error { return err.cause }
+
+func noahReadError(resource string, key types.NamespacedName, cause error) error {
+	reason := "Kubernetes API read failed"
+	switch apiReason := k8serrors.ReasonForError(cause); apiReason {
+	case metav1.StatusReasonUnauthorized, metav1.StatusReasonForbidden,
+		metav1.StatusReasonNotFound, metav1.StatusReasonTimeout,
+		metav1.StatusReasonServerTimeout, metav1.StatusReasonTooManyRequests,
+		metav1.StatusReasonServiceUnavailable, metav1.StatusReasonInternalError,
+		metav1.StatusReasonBadRequest, metav1.StatusReasonGone,
+		metav1.StatusReasonStoreReadError:
+		reason = string(apiReason)
+	default:
+		if errors.Is(cause, context.Canceled) {
+			reason = "context canceled"
+		} else if errors.Is(cause, context.DeadlineExceeded) {
+			reason = "context deadline exceeded"
+		}
+	}
+	err := &noahAPIReadError{message: fmt.Sprintf("get %s %s: %s", resource, key, reason), cause: cause}
+	if k8serrors.IsNotFound(cause) {
+		return noahDependencyError(NoahDependencyMissing, err)
+	}
+	return err
 }

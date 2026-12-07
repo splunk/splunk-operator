@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/splunk/splunk-operator/pkg/logging"
+	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	"k8s.io/client-go/tools/remotecommand"
@@ -92,14 +93,8 @@ func ApplyShcSecret(ctx context.Context, mgr *PodManager, replicas int32, podExe
 				command := fmt.Sprintf("/opt/splunk/bin/splunk edit shcluster-config -auth admin:%s -secret %s", adminPwd, nsShcSecret)
 				streamOptions.Stdin = strings.NewReader(command)
 
-				_, _, err = podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
-				if err != nil {
-					// Emit event for password sync failure
-					if eventPublisher != nil {
-						eventPublisher.Warning(ctx, splcommon.EventReasonPasswordSyncFailed,
-							fmt.Sprintf("Password sync failed for pod '%s': %s. Check pod logs and secret format.", shPodName, err.Error()))
-					}
-					return err
+				if err := splutil.RunSensitivePodExecCommand(ctx, podExecClient, streamOptions, []string{"/bin/sh"}); err != nil {
+					return passwordSyncFailure(ctx, eventPublisher, shPodName, "updating the SHC secret", nil)
 				}
 				podLogger.InfoContext(ctx, "shcSecret changed")
 
@@ -107,14 +102,8 @@ func ApplyShcSecret(ctx context.Context, mgr *PodManager, replicas int32, podExe
 
 				// Get client for Pod and restart splunk instance on pod
 				shClient := mgr.getClient(ctx, i)
-				err = shClient.RestartSplunk()
-				if err != nil {
-					// Emit event for password sync failure
-					if eventPublisher != nil {
-						eventPublisher.Warning(ctx, splcommon.EventReasonPasswordSyncFailed,
-							fmt.Sprintf("Password sync failed for pod '%s': %s. Check pod logs and secret format.", shPodName, err.Error()))
-					}
-					return err
+				if err := shClient.RestartSplunk(); err != nil {
+					return passwordSyncFailure(ctx, eventPublisher, shPodName, "restarting Splunk after updating the SHC secret", err)
 				}
 				podLogger.InfoContext(ctx, "restarted Splunk")
 
@@ -140,17 +129,15 @@ func ApplyShcSecret(ctx context.Context, mgr *PodManager, replicas int32, podExe
 			// Change admin password on splunk instance of pod
 			command := fmt.Sprintf("/opt/splunk/bin/splunk cmd splunkd rest --noauth POST /services/admin/users/admin 'password=%s'", nsAdminSecret)
 			streamOptions.Stdin = strings.NewReader(command)
-			_, _, err = podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
-			if err != nil {
-				return err
+			if err := splutil.RunSensitivePodExecCommand(ctx, podExecClient, streamOptions, []string{"/bin/sh"}); err != nil {
+				return passwordSyncFailure(ctx, eventPublisher, shPodName, "updating the admin password", nil)
 			}
 			podLogger.InfoContext(ctx, "admin password changed on the splunk instance of pod")
 
 			// Get client for Pod and restart splunk instance on pod
 			shClient := mgr.getClient(ctx, i)
-			err = shClient.RestartSplunk()
-			if err != nil {
-				return err
+			if err := shClient.RestartSplunk(); err != nil {
+				return passwordSyncFailure(ctx, eventPublisher, shPodName, "restarting Splunk after updating the admin password", err)
 			}
 			podLogger.InfoContext(ctx, "restarted Splunk")
 
@@ -207,4 +194,15 @@ func ApplyShcSecret(ctx context.Context, mgr *PodManager, replicas int32, podExe
 	}
 
 	return nil
+}
+
+func passwordSyncFailure(ctx context.Context, publisher EventPublisher, pod, operation string, restartError error) error {
+	if restartError != nil {
+		operation += " (" + splclient.ManagementErrorReason(restartError) + ")"
+	}
+	err := fmt.Errorf("password sync failed for pod %q while %s. Check pod logs and secret format", pod, operation)
+	if publisher != nil {
+		publisher.Warning(ctx, splcommon.EventReasonPasswordSyncFailed, err.Error())
+	}
+	return err
 }
