@@ -17,6 +17,9 @@ package logging
 
 import (
 	"context"
+	_ "embed" // Required for the embedded sensitive-field catalog.
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -60,8 +63,15 @@ type Config struct {
 	AddSource bool
 }
 
-// sensitiveKeys contains field names that should be redacted
-var sensitiveKeys = []string{
+const redactedLogValue = "[REDACTED]"
+
+//go:embed sensitive_fields.json
+var sensitiveFieldPolicy []byte
+
+var sensitiveFields = loadSensitiveFields()
+
+// Existing log producers also use compound names such as admin_password.
+var legacyLogKeyFragments = []string{
 	"password",
 	"token",
 	"secret",
@@ -69,6 +79,28 @@ var sensitiveKeys = []string{
 	"api_key",
 	"credential",
 	"auth",
+}
+
+func loadSensitiveFields() map[string]struct{} {
+	var policy struct {
+		Version int      `json:"version"`
+		Fields  []string `json:"fields"`
+	}
+	if err := json.Unmarshal(sensitiveFieldPolicy, &policy); err != nil {
+		panic(fmt.Errorf("load embedded sensitive-field policy: %w", err))
+	}
+	if policy.Version != 1 || len(policy.Fields) == 0 {
+		panic("invalid embedded sensitive-field policy version or fields")
+	}
+
+	fields := make(map[string]struct{}, len(policy.Fields))
+	for _, field := range policy.Fields {
+		if field == "" || field != strings.ToLower(field) || strings.ContainsAny(field, ". \t\r\n") {
+			panic(fmt.Errorf("invalid sensitive-field policy key %q", field))
+		}
+		fields[field] = struct{}{}
+	}
+	return fields
 }
 
 // LoadConfig loads logging configuration from environment variables
@@ -143,12 +175,26 @@ func NewHandlerWithWriter(cfg Config, w io.Writer) slog.Handler {
 	return slog.NewJSONHandler(w, opts)
 }
 
+func isSensitiveField(lowerKey string) bool {
+	leaf := lowerKey[strings.LastIndexByte(lowerKey, '.')+1:]
+	_, sensitive := sensitiveFields[leaf]
+	return sensitive
+}
+
 // redactSensitiveData replaces sensitive field values with [REDACTED]
 func redactSensitiveData(groups []string, a slog.Attr) slog.Attr {
 	keyLower := strings.ToLower(a.Key)
-	for _, sensitive := range sensitiveKeys {
+	if isSensitiveField(keyLower) {
+		return slog.String(a.Key, redactedLogValue)
+	}
+	for _, group := range groups {
+		if isSensitiveField(strings.ToLower(group)) {
+			return slog.String(a.Key, redactedLogValue)
+		}
+	}
+	for _, sensitive := range legacyLogKeyFragments {
 		if strings.Contains(keyLower, sensitive) {
-			return slog.String(a.Key, "[REDACTED]")
+			return slog.String(a.Key, redactedLogValue)
 		}
 	}
 

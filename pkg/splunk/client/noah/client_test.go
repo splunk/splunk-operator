@@ -16,8 +16,13 @@ package noah
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +66,9 @@ func TestNewClientValidatesConfiguration(t *testing.T) {
 }
 
 func TestClientClassifiesAndRedactsHTTPFailures(t *testing.T) {
+	marker := t.Name() + "-synthetic-credential"
+	forms := []string{marker, base64.StdEncoding.EncodeToString([]byte(marker)), hex.EncodeToString([]byte(marker)), url.QueryEscape(marker + "+/=")}
+
 	tests := []struct {
 		statusCode int
 		kind       ErrorKind
@@ -80,7 +88,7 @@ func TestClientClassifiesAndRedactsHTTPFailures(t *testing.T) {
 		t.Run(http.StatusText(test.statusCode), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
 				response.WriteHeader(test.statusCode)
-				_, _ = response.Write([]byte("pass4SymmKey=must-not-leak"))
+				_, _ = response.Write([]byte("pass4SymmKey=" + strings.Join(forms, " ")))
 			}))
 			defer server.Close()
 
@@ -90,6 +98,42 @@ func TestClientClassifiesAndRedactsHTTPFailures(t *testing.T) {
 			apiError := assertErrorKind(t, err, test.kind)
 			assert.Equal(t, test.retryable, apiError.Retryable())
 			assert.NotContains(t, err.Error(), "pass4SymmKey")
+			for _, form := range forms {
+				assert.NotContains(t, err.Error(), form)
+			}
+			assert.Equal(t, test.statusCode, apiError.StatusCode)
+		})
+	}
+}
+
+func TestClientRedactsUnderlyingFailures(t *testing.T) {
+	marker := t.Name() + "-synthetic-credential"
+	cause := errors.New("credential=" + marker)
+	for _, test := range []struct {
+		name      string
+		auth      Authenticator
+		transport HTTPClient
+		kind      ErrorKind
+	}{
+		{"authentication", AuthenticatorFunc(func(*http.Request, []byte) error { return cause }), httpClientFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("authentication failure reached transport")
+			return nil, nil
+		}), ErrorKindAuthentication},
+		{"transport", testAuthenticator, httpClientFunc(func(*http.Request) (*http.Response, error) { return nil, cause }), ErrorKindTransport},
+		{"decode", testAuthenticator, httpClientFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(marker))}, nil
+		}), ErrorKindInvalidResponse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, err := NewClient("https://noah.test", "tenant", test.auth, WithHTTPClient(test.transport))
+			assert.NoError(t, err)
+			_, err = client.ListPeers(context.Background())
+			apiError := assertErrorKind(t, err, test.kind)
+			assert.NotContains(t, err.Error(), marker)
+			assert.NotNil(t, apiError.Unwrap())
+			if test.kind != ErrorKindInvalidResponse {
+				assert.ErrorIs(t, err, cause)
+			}
 		})
 	}
 }

@@ -161,7 +161,12 @@ if err.Error() != "validate standalone spec: license not accepted, ..." {
     t.Errorf("Unexpected error: %v", err)
 }
 ```
-5. Sensitive data (passwords, tokens, secrets) is automatically redacted by the handler.
+
+Both log formats redact named fields and groups covered by the
+[shared sensitive-field policy](../../pkg/logging/sensitive_fields.json). The
+policy matches case-insensitive final dotted keys. Existing log key matching
+also covers compound names such as `admin_password`. Keep downstream errors
+and command streams bounded at the producer before passing them to a logger.
 
 ### Configuration
 
