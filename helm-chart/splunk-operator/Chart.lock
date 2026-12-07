@@ -10,6 +10,6 @@ dependencies:
   version: 0.8.1-splunk.1.p44483704.g4591179d9060
 - name: nack
   repository: file://../nack
-  version: 0.35.0-sok.1
-digest: sha256:85f118e1625f6adc2252224e04ae69365a825081f22d78abec9deede52c43ec8
-generated: "2026-12-03T15:26:35.083296+01:00"
+  version: 0.35.0-sok.3
+digest: sha256:09919db07443f1ba1dfa86786cb690fbdd7479ecd78fe345f672c53fe9508021
+generated: "2026-12-03T16:54:04.346833+01:00"

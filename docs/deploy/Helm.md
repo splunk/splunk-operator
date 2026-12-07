@@ -234,6 +234,41 @@ Helm updates templated backend CRDs on upgrade and retains them on disable/unins
 existing databases. Coordinate ownership before reinstalling; do not delete CRDs
 to resolve conflicts. Dependency switches provide no data-retention/recovery policy.
 
+### NACK (NATS JetStream controller)
+
+NACK and its CRD installation are disabled by default. Enable both to run one
+controller with cluster-wide JetStream watches and register the APIs through the
+Splunk Operator Helm release. The chart includes the pinned NACK dependency.
+
+```yaml
+nack:
+  enabled: true
+  crds:
+    create: true
+  namespaceOverride: splunk-operator
+  credentialSecrets:
+    - namespace: splunk-operator
+      name: broker-login-0
+    - namespace: splunk-operator
+      name: broker-login-1
+```
+
+If another installation owns any of the five required CRDs, keep `nack.crds.create: false`.
+Helm updates release-owned CRDs on upgrade and retains them on uninstall.
+Leave the bundled controller disabled if another installation already runs
+a controller, and coordinate with its owner before making changes.
+
+`namespaceOverride` places the Deployment and ServiceAccount. Each
+`credentialSecrets` entry mounts the named Secret from that namespace. Use the
+names assigned by broker provisioning. Kubernetes can start NACK before
+those optional Secrets exist and expose their files when they are created.
+A Stream or Consumer uses a NACK Account in its own namespace. That Account
+points to files mounted in the NACK Pod. For the Enterprise chart, nest these
+values under `splunk-operator:`.
+
+See [NACK CRD setup](../messaging/nack/crds.md) and the
+[NACK quickstart](../messaging/nack/quickstart.md) for installation and checks.
+
 ### Configuring Splunk Operator deployments
 
 **Note: The `SPLUNK_GENERAL_TERMS` environment variable is set to an empty string by default. This will need to be manually updated to the required value. See [SplunkGeneralTermsMigration.md](../reference/SplunkGeneralTermsMigration.md) for instructions on how to set the variable using helm commands with both the splunk/splunk-operator and splunk/splunk-enterprise charts.**

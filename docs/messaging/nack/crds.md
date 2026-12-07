@@ -12,16 +12,31 @@ definitions. You can install the definitions before starting the controller.
 
 ## Choose who manages the definitions
 
-- If the cluster has no NACK CRDs, set `nack.crds.create: true` to let the SOK
-  Helm release manage them. Keep this value enabled on subsequent upgrades.
-- If any NACK CRDs already exist outside this SOK release, leave
-  `nack.crds.create: false`. Have the existing owner verify the installed
+- If none of the five required NACK CRDs are installed, enable
+  `nack.crds.create` and keep it enabled on future upgrades. The SOK Helm
+  release manages these definitions.
+- If any of the five required NACK CRDs already exist outside this SOK release,
+  leave `nack.crds.create: false`. Have the existing owner verify the installed
   definitions against the pinned release and complete the set before enabling
   NACK. Helm refuses to import definitions from another owner.
 
 Helm updates release-owned definitions during upgrades and retains them when
 you disable CRD creation or uninstall. Coordinate ownership before
 reinstalling. Removing a CRD deletes the custom resources of that type.
+
+### Verify externally managed CRDs
+
+Use the [release manifest](release-manifest.json) for the Splunk Operator Helm
+chart version you plan to deploy. For another published SOK release that
+includes NACK, open `docs/messaging/nack/release-manifest.json` at its tag in
+[Splunk Operator releases](https://github.com/splunk/splunk-operator/releases).
+Download the archive at `chart.url`, save it as `nack.tgz`, and run
+`helm show crds ./nack.tgz`.
+
+For each required CRD listed below, inspect the live definition with
+`kubectl get crd <name> -o yaml`.
+Compare the `spec.versions` entries, including served and storage flags, schemas,
+and subresources. Ask the owner to resolve differences before [checking registration](#verify-registration).
 
 ## Apply the Helm configuration
 
@@ -61,11 +76,23 @@ For the Enterprise chart, nest the NACK values under `splunk-operator:`.
 
 ```bash
 kubectl wait --for=condition=Established --timeout=60s \
+  -o 'jsonpath={.metadata.name}{"\tdeletionTimestamp="}{.metadata.deletionTimestamp}{"\n"}' \
   crd/accounts.jetstream.nats.io crd/consumers.jetstream.nats.io \
   crd/keyvalues.jetstream.nats.io crd/objectstores.jetstream.nats.io \
-  crd/streams.jetstream.nats.io crd/streamtemplates.jetstream.nats.io
+  crd/streams.jetstream.nats.io
+```
+
+Continue only if the wait succeeds and all five lines end in
+`deletionTimestamp=`. A timestamp after the equals sign means Kubernetes is
+deleting that CRD. Ask the CRD owner to resolve the pending
+deletion before continuing.
+
+Confirm that the resource types appear in API discovery.
+
+```bash
 kubectl api-resources --api-group=jetstream.nats.io
 ```
 
-The pinned bundle registers six definitions. Five resource types appear in API
-discovery because the legacy StreamTemplate definition has no served version.
+The SOK chart installs the five CRDs above. An existing `StreamTemplate` CRD
+can stay in the cluster. Helm retains it when upgrading from a SOK release
+that installed it.

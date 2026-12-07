@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package the pinned NACK CRDs as Helm-managed resources.
+# Package the pinned NACK controller and Helm-managed CRDs.
 set -euo pipefail
 
 manifest=$1
@@ -42,18 +42,86 @@ verify_checksum "$stage/upstream-crds.yaml" "$(jq -er .crds.sha256 "$manifest")"
 
 chart="$stage/nack"
 mkdir -p "$chart/templates" "$chart/files"
-printf 'apiVersion: v2\nname: nack\nversion: %s\n' "$version" > "$chart/Chart.yaml"
-printf 'crds:\n  create: false\n' > "$chart/values.yaml"
+tar -xOf "$archive" nack/Chart.yaml | awk -v version="$version" '
+  /^version: / { print "version: " version; count++; next }
+  { print }
+  END { if (count != 1) exit 1 }
+' > "$chart/Chart.yaml"
+{
+  printf 'enabled: false\ncrds:\n  create: false\ncredentialSecrets: []\n'
+  tar -xOf "$archive" nack/values.yaml
+} > "$chart/values.yaml"
+
+tar -xOf "$archive" nack/templates/_helpers.tpl > "$chart/templates/_helpers.tpl"
+cat > "$stage/volumes.tpl" <<'HELM'
+      {{- with .Values.credentialSecrets }}
+      - name: broker-credentials
+        projected:
+          sources:
+          {{- range . }}
+            - secret:
+                name: {{ .name | quote }}
+                optional: true
+                items:
+                  - key: nats.creds
+                    path: {{ printf "%s/nats.creds" .name | quote }}
+                  - key: ca.crt
+                    path: {{ printf "%s/ca.crt" .name | quote }}
+          {{- end }}
+      {{- end }}
+HELM
+cat > "$stage/mount.tpl" <<'HELM'
+          {{- if .Values.credentialSecrets }}
+          - name: broker-credentials
+            mountPath: /etc/nack/credentials
+            readOnly: true
+          {{- end }}
+HELM
+
+for template in NOTES.txt deployment-jetstream-controller.yml rbac-jetstream-controller.yml; do
+  {
+    printf '{{- if .Values.enabled }}\n'
+    if [ "$template" = deployment-jetstream-controller.yml ]; then
+      # Install credential mounts and stop the old cluster-wide watcher before
+      # starting its replacement. The pinned controller has no leader election.
+      tar -xOf "$archive" "nack/templates/$template" |
+        awk -v volumes="$stage/volumes.tpl" -v mount="$stage/mount.tpl" '
+          /^spec:$/ { print; print "  strategy:"; print "    type: Recreate"; strategy++; next }
+          /^  strategy:/ { unexpected = 1 }
+          /if [.]Values[.]additionalVolumes / {
+            while ((getline line < volumes) > 0) print line
+            volume++
+          }
+          /if [.]Values[.]additionalVolumeMounts / {
+            while ((getline line < mount) > 0) print line
+            volumeMount++
+          }
+          { print }
+          END { if (unexpected || strategy != 1 || volume != 1 || volumeMount != 1) exit 1 }
+        '
+    else
+      tar -xOf "$archive" "nack/templates/$template"
+    fi
+    printf '\n{{- end }}\n'
+  } > "$chart/templates/$template"
+done
+
+# The chart archive does not contain license files. Preserve upstream text in
+# the copied files and identify the changes made in the derived package.
 cp "$(dirname "$0")/../../LICENSE" "$chart/LICENSE"
 cat > "$chart/NOTICE" <<'NOTICE'
 NACK Helm chart by The NATS Authors (Apache-2.0)
 Source: https://github.com/nats-io/k8s
 
-Splunk moved the upstream CRDs into retained Helm templates.
+Splunk made the controller optional, configured credential mounts and the
+Deployment replacement strategy, and made the five served CRDs Helm-managed.
 NOTICE
-# The pinned upstream documents have a single top-level metadata block and no
-# annotations. Fail if that layout changes instead of writing duplicate keys.
-awk '
+# Omit the legacy StreamTemplate, which has no served API version.
+jq -Rsj '
+  ltrimstr("---\n") | split("\n---\n")
+  | map(select(contains("\nmetadata:\n  name: streamtemplates.jetstream.nats.io\n") | not))
+  | "---\n" + join("\n---\n")
+' "$stage/upstream-crds.yaml" | awk '
   /^metadata:$/ {
     print
     print "  annotations:"
@@ -63,8 +131,8 @@ awk '
   }
   /^  annotations:/ { unexpected = 1 }
   { print }
-  END { if (unexpected || count != 6) exit 1 }
-' "$stage/upstream-crds.yaml" > "$chart/files/crds.yaml"
+  END { if (unexpected || count != 5) exit 1 }
+' > "$chart/files/crds.yaml"
 cat > "$chart/templates/crds.yaml" <<'HELM'
 {{- if .Values.crds.create -}}
 {{ .Files.Get "files/crds.yaml" }}

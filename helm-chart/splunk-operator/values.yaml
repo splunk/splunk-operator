@@ -31,10 +31,46 @@ plugin-barman-cloud:
     registry: registry-1.docker.io
     repository: splunk/postgresok-plugin-barman-cloud-sidecar
 
-# NACK JetStream CRDs managed by this Helm release.
+# Optional NACK (NATS JetStream controller), disabled by default. The SOK Helm release
+# owns the controller and its runtime permissions. Control-loop can start before
+# NATS or its credentials exist. Broker provisioning later configures each Account.
+# See docs/messaging/nack/quickstart.md.
+#
+# Enabling requires nack.namespaceOverride for the Deployment and ServiceAccount.
+# NACK watches JetStream resources across the cluster.
+# Helm manages the JetStream CRDs when crds.create is enabled and retains them on uninstall.
 nack:
+  # Enable only when this release owns the JetStream CRDs.
   crds:
     create: false
+  enabled: false
+  # Upstream chart setting. SOK uses cluster-wide watches whenever NACK is enabled.
+  namespaced: false
+  # Mount the named credential Secrets from the controller namespace.
+  credentialSecrets: []
+  # Set the controller's Deployment namespace when enabling NACK.
+  namespaceOverride: ""
+  useLegacyNames: false
+  jetstream:
+    image:
+      repository: natsio/jetstream-controller
+      # Tag plus digest, recorded in docs/messaging/nack/release-manifest.json.
+      tag: "0.24.0@sha256:58862daca582c990dcc7d3ca4449d2d9b194dc24e3359a9c3ca6a3320cddc77d"
+    nats:
+      # The pinned chart uses -crd-connect to allow startup without a global URL.
+      url: ""
+    controlLoop: true
+    additionalArgs: []
+  # The NACK subchart renders these rules in its controller ClusterRole.
+  rbacRules: '{{ include "splunk-operator.nackRuntimeRules" . }}'
+
+# Management access for future SOK controllers that write NACK Accounts, Streams and
+# Consumers. Separate from the NACK runtime role above and never granted to applications.
+# Kustomize (config/rbac/role.yaml) grants these unconditionally, like PostgreSQL; Helm
+# grants them only when enabled.
+messaging:
+  nackResourceAccess:
+    enabled: false
 
 # Required when PostgreSQL is enabled and cloudnative-pg.enabled is false.
 # Helm verifies this external controller before applying release resources.
