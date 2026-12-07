@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"maps"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -30,7 +30,7 @@ import (
 )
 
 // reconcileAutoscaler creates, updates, or removes the owned HPA.
-func reconcileAutoscaler(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.KVService) error {
+func reconcileAutoscaler(ctx context.Context, c splcommon.ControllerClient, cr *servicesApi.KVService) error {
 	namespacedName := types.NamespacedName{
 		Namespace: cr.GetNamespace(),
 		Name:      resources.KVServiceHorizontalPodAutoscalerName(cr),

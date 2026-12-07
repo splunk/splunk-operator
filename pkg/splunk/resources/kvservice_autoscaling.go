@@ -15,7 +15,7 @@
 package resources
 
 import (
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -34,12 +34,12 @@ const (
 )
 
 // KVServiceHorizontalPodAutoscalerName returns the managed HPA name.
-func KVServiceHorizontalPodAutoscalerName(cr *enterpriseApi.KVService) string {
+func KVServiceHorizontalPodAutoscalerName(cr *servicesApi.KVService) string {
 	return splutil.GetSplunkDeploymentName(splcommon.SplunkKVService, cr.GetName()) + "-hpa"
 }
 
 // NewKVServiceHorizontalPodAutoscaler builds the desired HPA without API calls.
-func NewKVServiceHorizontalPodAutoscaler(cr *enterpriseApi.KVService) *autoscalingv2.HorizontalPodAutoscaler {
+func NewKVServiceHorizontalPodAutoscaler(cr *servicesApi.KVService) *autoscalingv2.HorizontalPodAutoscaler {
 	autoscaling := cr.Spec.Autoscaling.DeepCopy()
 	if autoscaling == nil {
 		return nil
@@ -58,7 +58,7 @@ func NewKVServiceHorizontalPodAutoscaler(cr *enterpriseApi.KVService) *autoscali
 		},
 		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
 			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{
-				APIVersion: enterpriseApi.GroupVersion.String(),
+				APIVersion: servicesApi.GroupVersion.String(),
 				Kind:       "KVService",
 				Name:       cr.GetName(),
 			},

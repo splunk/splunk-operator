@@ -21,6 +21,7 @@ import (
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -125,12 +126,12 @@ func GetCurrentCRWithStatusUpdate(ctx context.Context, c splcommon.ControllerCli
 			cr.Status.DeepCopyInto(&latest.(*enterpriseApi.ClusterManager).Status)
 			return latest, nil
 		}
-	case *enterpriseApi.KVService:
-		latestCR := &enterpriseApi.KVService{}
+	case *servicesApi.KVService:
+		latestCR := &servicesApi.KVService{}
 		if latest, err := copyStatus(latestCR); err != nil {
 			return nil, err
 		} else {
-			cr.Status.DeepCopyInto(&latest.(*enterpriseApi.KVService).Status)
+			cr.Status.DeepCopyInto(&latest.(*servicesApi.KVService).Status)
 			return latest, nil
 		}
 	case *enterpriseApi.MonitoringConsole:

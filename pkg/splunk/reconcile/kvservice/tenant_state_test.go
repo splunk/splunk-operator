@@ -19,8 +19,8 @@ import (
 	"slices"
 	"testing"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/stretchr/testify/require"
@@ -37,21 +37,21 @@ func TestEvaluateTenantOutcomes(t *testing.T) {
 		db           databaseResult
 		auth         error
 		resolved     resolvedTenantDependencies
-		reason       enterpriseApi.KVServiceTenantReason
+		reason       servicesApi.KVServiceTenantReason
 		retry, ready bool
 		resolveCalls int
 		secret       string
 	}{
-		{"database pending", databaseResult{}, nil, complete, enterpriseApi.KVServiceTenantDatabasePending, true, false, 0, ""},
-		{"database API failure", databaseResult{err: unavailable}, nil, complete, enterpriseApi.KVServiceTenantDatabasePending, true, false, 0, ""},
-		{"database conflict", databaseResult{err: invalid}, nil, complete, enterpriseApi.KVServiceTenantDatabaseConflict, false, false, 0, ""},
-		{"database failure before authentication", databaseResult{err: unavailable}, unavailable, complete, enterpriseApi.KVServiceTenantDatabasePending, true, false, 0, ""},
-		{"authentication pending", databaseResult{ready: true}, unavailable, complete, enterpriseApi.KVServiceTenantAuthenticationPending, true, false, 0, "splunk-tenant1-secret"},
-		{"authentication invalid", databaseResult{ready: true}, invalid, complete, enterpriseApi.KVServiceTenantAuthenticationInvalid, false, false, 0, "splunk-tenant1-secret"},
-		{"authentication before database readiness", databaseResult{}, unavailable, complete, enterpriseApi.KVServiceTenantAuthenticationPending, true, false, 0, "splunk-tenant1-secret"},
-		{"missing connection references", databaseResult{ready: true}, nil, resolvedTenantDependencies{}, enterpriseApi.KVServiceTenantCredentialsPending, true, false, 1, ""},
-		{"credential read failure", databaseResult{ready: true}, nil, resolvedTenantDependencies{err: unavailable}, enterpriseApi.KVServiceTenantCredentialsPending, true, false, 1, ""},
-		{"ready", databaseResult{ready: true}, nil, complete, enterpriseApi.KVServiceTenantReady, false, true, 1, ""},
+		{"database pending", databaseResult{}, nil, complete, servicesApi.KVServiceTenantDatabasePending, true, false, 0, ""},
+		{"database API failure", databaseResult{err: unavailable}, nil, complete, servicesApi.KVServiceTenantDatabasePending, true, false, 0, ""},
+		{"database conflict", databaseResult{err: invalid}, nil, complete, servicesApi.KVServiceTenantDatabaseConflict, false, false, 0, ""},
+		{"database failure before authentication", databaseResult{err: unavailable}, unavailable, complete, servicesApi.KVServiceTenantDatabasePending, true, false, 0, ""},
+		{"authentication pending", databaseResult{ready: true}, unavailable, complete, servicesApi.KVServiceTenantAuthenticationPending, true, false, 0, "splunk-tenant1-secret"},
+		{"authentication invalid", databaseResult{ready: true}, invalid, complete, servicesApi.KVServiceTenantAuthenticationInvalid, false, false, 0, "splunk-tenant1-secret"},
+		{"authentication before database readiness", databaseResult{}, unavailable, complete, servicesApi.KVServiceTenantAuthenticationPending, true, false, 0, "splunk-tenant1-secret"},
+		{"missing connection references", databaseResult{ready: true}, nil, resolvedTenantDependencies{}, servicesApi.KVServiceTenantCredentialsPending, true, false, 1, ""},
+		{"credential read failure", databaseResult{ready: true}, nil, resolvedTenantDependencies{err: unavailable}, servicesApi.KVServiceTenantCredentialsPending, true, false, 1, ""},
+		{"ready", databaseResult{ready: true}, nil, complete, servicesApi.KVServiceTenantReady, false, true, 1, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolveCalls := 0
@@ -89,7 +89,7 @@ func TestBuildTenantRuntimePreservesServiceDependencies(t *testing.T) {
 		AdminUserSecretRevision: "service-password-revision",
 	}
 	before := *service
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
 	keyring := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: "tenant-verification-keys", UID: "keyring-uid", ResourceVersion: "7",
 	}}

@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/gomega"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -121,7 +122,7 @@ var _ = Describe("KVService automatic dependency watches", func() {
 		fixture.source.Data["pass4SymmKey"] = []byte("watch-rotated-key")
 		Expect(k8sClient.Update(ctx, fixture.source)).To(Succeed())
 		fixture.waitKeys(ctx, []string{"watch-rotated-key", "watch-original-key"})
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fixture.cr), current)).To(Succeed())
 		Expect(current.Generation).To(Equal(fixture.cr.Generation), "source events must not require editing the KVService spec")
 	}, SpecTimeout(60*time.Second))
@@ -140,7 +141,7 @@ var _ = Describe("KVService automatic dependency watches", func() {
 		Expect(k8sClient.Status().Update(ctx, database)).To(Succeed())
 		Expect(database.Generation).To(Equal(generation))
 		Eventually(func(g Gomega) {
-			current := &enterpriseApi.KVService{}
+			current := &servicesApi.KVService{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(fixture.cr), current)).To(Succeed())
 			g.Expect(current.Status.Phase).To(Equal(enterpriseApi.PhaseReady))
 			g.Expect(current.Status.Tenants).To(HaveLen(1))
@@ -151,7 +152,7 @@ var _ = Describe("KVService automatic dependency watches", func() {
 })
 
 type kvserviceWatchFixture struct {
-	cr        *enterpriseApi.KVService
+	cr        *servicesApi.KVService
 	namespace *corev1.Namespace
 	source    *corev1.Secret
 	tenant    string
@@ -164,15 +165,15 @@ func newKVServiceWatchFixture(ctx context.Context, invalidTenant, missingKey boo
 	tenant := "watch" + strings.TrimPrefix(backend.Name, "kv-watch-backend-")
 	fixture := &kvserviceWatchFixture{
 		tenant: tenant, recorder: events.NewFakeRecorder(1000),
-		cr: &enterpriseApi.KVService{
+		cr: &servicesApi.KVService{
 			ObjectMeta: metav1.ObjectMeta{Name: "watch", Namespace: backend.Name},
-			Spec: enterpriseApi.KVServiceSpec{
+			Spec: servicesApi.KVServiceSpec{
 				Scheme: "http",
 				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{Spec: enterpriseApi.Spec{
 					Image: "kvstore/kvservice:watch-test", ImagePullPolicy: "IfNotPresent",
 				}},
 				Replicas: ptr.To(int32(1)),
-				Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "watch-postgres"}},
+				Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "watch-postgres"}},
 			},
 		},
 		namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
@@ -244,7 +245,7 @@ func (f *kvserviceWatchFixture) waitIdleReady(ctx context.Context) {
 	// Stay Ready beyond that delay before changing the watched dependency,
 	// so an old provisioning poll cannot masquerade as informer delivery.
 	Consistently(func(g Gomega) {
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.cr), current)).To(Succeed())
 		g.Expect(current.Status.Phase).To(Equal(enterpriseApi.PhaseReady))
 		g.Expect(splcommon.IsStalled(current.Status.Conditions)).To(BeFalse())
@@ -260,11 +261,11 @@ func (f *kvserviceWatchFixture) waitIdleReady(ctx context.Context) {
 
 func (f *kvserviceWatchFixture) waitTenantBlocked(ctx context.Context) {
 	Eventually(func(g Gomega) {
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.cr), current)).To(Succeed())
 		g.Expect(current.Status.Phase).To(Equal(enterpriseApi.PhaseReady))
 		g.Expect(current.Status.Tenants).To(HaveLen(1))
-		g.Expect(current.Status.Tenants[0].Reason).To(BeElementOf(enterpriseApi.KVServiceTenantInvalidName, enterpriseApi.KVServiceTenantAuthenticationInvalid))
+		g.Expect(current.Status.Tenants[0].Reason).To(BeElementOf(servicesApi.KVServiceTenantInvalidName, servicesApi.KVServiceTenantAuthenticationInvalid))
 		g.Expect(splcommon.IsStalled(current.Status.Conditions)).To(BeFalse())
 	}, 10*time.Second, 50*time.Millisecond).Should(Succeed())
 	f.waitIdleReady(ctx)
@@ -282,11 +283,11 @@ func (f *kvserviceWatchFixture) waitKeys(ctx context.Context, expected []string)
 
 func (f *kvserviceWatchFixture) waitRecovered(ctx context.Context) {
 	Eventually(func(g Gomega) {
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.cr), current)).To(Succeed())
 		g.Expect(current.Status.Tenants).To(HaveLen(1))
 		g.Expect(current.Status.Tenants[0].Name).To(Equal(f.tenant))
-		g.Expect(current.Status.Tenants[0].Reason).NotTo(BeElementOf(enterpriseApi.KVServiceTenantInvalidName, enterpriseApi.KVServiceTenantAuthenticationInvalid))
+		g.Expect(current.Status.Tenants[0].Reason).NotTo(BeElementOf(servicesApi.KVServiceTenantInvalidName, servicesApi.KVServiceTenantAuthenticationInvalid))
 		g.Expect(splcommon.IsStalled(current.Status.Conditions)).To(BeFalse())
 	}, 10*time.Second, 50*time.Millisecond).Should(Succeed())
 }
@@ -326,7 +327,7 @@ func (f *kvserviceWatchFixture) makeReady(ctx context.Context, database *platfor
 	Expect(k8sClient.Status().Update(ctx, database)).To(Succeed())
 	f.markDeploymentReady(ctx)
 	Eventually(func(g Gomega) {
-		current := &enterpriseApi.KVService{}
+		current := &servicesApi.KVService{}
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(f.cr), current)).To(Succeed())
 		g.Expect(current.Status.Phase).To(Equal(enterpriseApi.PhaseReady))
 		g.Expect(current.Status.Tenants).To(HaveLen(1))

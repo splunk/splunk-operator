@@ -117,7 +117,6 @@ rules:
   - clustermasters
   - indexerclusters
   - ingestorclusters
-  - kvservices
   - licensemanagers
   - licensemasters
   - monitoringconsoles
@@ -140,7 +139,6 @@ rules:
   - clustermasters/finalizers
   - indexerclusters/finalizers
   - ingestorclusters/finalizers
-  - kvservices/finalizers
   - licensemanagers/finalizers
   - licensemasters/finalizers
   - monitoringconsoles/finalizers
@@ -157,7 +155,6 @@ rules:
   - clustermasters/status
   - indexerclusters/status
   - ingestorclusters/status
-  - kvservices/status
   - licensemanagers/status
   - licensemasters/status
   - monitoringconsoles/status
@@ -299,6 +296,32 @@ rules:
   - subscriptions/status
   verbs:
   - get
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - snapshot.storage.k8s.io
   resources:

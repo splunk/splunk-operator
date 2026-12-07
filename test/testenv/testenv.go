@@ -28,6 +28,7 @@ import (
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/go-logr/logr"
@@ -311,6 +312,9 @@ func NewTestEnv(name, commitHash, operatorImage, splunkImage, licenseFilePath st
 
 	// Scheme
 	if err := enterpriseApi.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {
+		return nil, err
+	}
+	if err := servicesApi.AddToScheme(scheme.Scheme); err != nil {
 		return nil, err
 	}
 	if err := enterpriseApiV3.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {

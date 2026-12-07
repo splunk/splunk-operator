@@ -10,6 +10,11 @@ Deployment and Service on port 8066. Before creating a KVService:
   all namespaces. Each tenant namespace needs `splunk-<namespace>-secret` with a
   non-empty `pass4SymmKey`.
 
+KVService uses `apiVersion: services.splunk.com/v1` and the namespaced CRD
+`kvservices.services.splunk.com`. Enterprise and PostgreSQL resources retain
+their own API groups. Existing development KVService manifests must use this API;
+the unreleased `enterprise.splunk.com/v4` KVService API is not served.
+
 ## Enterprise client configuration
 
 Namespace labels and an address annotation select KVService for v4 Standalone,
@@ -233,7 +238,7 @@ A zero-downtime cutover needs a stable gateway or a separate parallel-backend de
 the KVService's hosting namespace. For example:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: services.splunk.com/v1
 kind: KVService
 metadata:
   name: kvs2
@@ -362,7 +367,7 @@ errors emit Warning `Stalled`; recovery clears the condition and emits
 Operator logs identify the tenant, namespace, Secret name and underlying error for
 failed authentication reads other than a Secret not yet existing.
 
-Set `kvservice.enterprise.splunk.com/paused: "true"` to pause reconciliation.
+Set `kvservice.services.splunk.com/paused: "true"` to pause reconciliation.
 Removing it or using another value resumes reconciliation. An initially paused
 resource reports `Pending` and `Paused=True`; an existing phase is preserved.
 
@@ -376,7 +381,7 @@ omitted, the operator does not create an HPA and `spec.replicas` remains the
 manually managed replica count.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: services.splunk.com/v1
 kind: KVService
 metadata:
   name: kvservice-sample

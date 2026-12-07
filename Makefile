@@ -165,7 +165,7 @@ scheck: ## Run static check against code
 vet: setup/ginkgo	 ## Run go vet against code.
 	go vet ./...
 
-UNIT_TEST_PACKAGES ?= ./pkg/... ./internal/controller/... ./test/postgrescontrollers/helpers
+UNIT_TEST_PACKAGES ?= ./api/... ./pkg/... ./internal/controller/... ./test/postgrescontrollers/helpers
 
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	REPORT_FILE="$${UNIT_TEST_REPORT_FILE:-unit_test.xml}"; \

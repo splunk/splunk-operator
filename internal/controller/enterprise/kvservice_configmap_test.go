@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,13 +31,16 @@ func TestKVServiceConfigMapReferences(t *testing.T) {
 	if err := enterpriseApi.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := servicesApi.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	direct := corev1.Volume{Name: "direct", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}}}
 	projected := corev1.Volume{Name: "projected", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}}}}}}
-	first := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "direct", Namespace: "test"}}
+	first := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "direct", Namespace: "test"}}
 	first.Spec.Volumes = []corev1.Volume{direct, projected}
-	second := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "projected", Namespace: "test"}}
+	second := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "projected", Namespace: "test"}}
 	second.Spec.Volumes = []corev1.Volume{projected}
-	unrelated := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "test"}}
+	unrelated := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "test"}}
 	otherNamespace := first.DeepCopy()
 	otherNamespace.Name = "other"
 	otherNamespace.Namespace = "other"

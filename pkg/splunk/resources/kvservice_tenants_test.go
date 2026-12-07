@@ -17,7 +17,7 @@ package resources
 import (
 	"testing"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -25,8 +25,8 @@ import (
 )
 
 func TestKVServiceTenantResourceSafety(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: "shared", UID: "backend-uid"}, Spec: enterpriseApi.KVServiceSpec{
-		Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: "shared", UID: "backend-uid"}, Spec: servicesApi.KVServiceSpec{
+		Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}},
 	}}
 	db := NewKVServiceTenantDatabase(cr, "tenant1")
 	require.Equal(t, "tenant1-database", db.Name)

@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -49,16 +50,19 @@ func TestReconcileKVServiceHorizontalPodAutoscalerLifecycle(t *testing.T) {
 	if err := enterpriseApi.AddToScheme(scheme); err != nil {
 		t.Fatalf("add enterprise types to scheme: %v", err)
 	}
+	if err := servicesApi.AddToScheme(scheme); err != nil {
+		t.Fatalf("add enterprise types to scheme: %v", err)
+	}
 
-	cr := &enterpriseApi.KVService{
-		TypeMeta: metav1.TypeMeta{APIVersion: "enterprise.splunk.com/v4", Kind: "KVService"},
+	cr := &servicesApi.KVService{
+		TypeMeta: metav1.TypeMeta{APIVersion: servicesApi.GroupVersion.String(), Kind: "KVService"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "stack1",
 			Namespace: "test",
 			UID:       "kvservice-uid",
 		},
-		Spec: enterpriseApi.KVServiceSpec{
-			Autoscaling: &enterpriseApi.KVServiceAutoscalingSpec{
+		Spec: servicesApi.KVServiceSpec{
+			Autoscaling: &servicesApi.KVServiceAutoscalingSpec{
 				MinReplicas:                    ptr.To(int32(5)),
 				MaxReplicas:                    ptr.To(int32(10)),
 				TargetAverageUtilizationCPU:    ptr.To(int32(60)),
@@ -123,16 +127,19 @@ func TestReconcileKVServiceHorizontalPodAutoscalerDoesNotAdoptForeignHPA(t *test
 	if err := enterpriseApi.AddToScheme(scheme); err != nil {
 		t.Fatalf("add enterprise types to scheme: %v", err)
 	}
+	if err := servicesApi.AddToScheme(scheme); err != nil {
+		t.Fatalf("add enterprise types to scheme: %v", err)
+	}
 
-	cr := &enterpriseApi.KVService{
-		TypeMeta: metav1.TypeMeta{APIVersion: "enterprise.splunk.com/v4", Kind: "KVService"},
+	cr := &servicesApi.KVService{
+		TypeMeta: metav1.TypeMeta{APIVersion: servicesApi.GroupVersion.String(), Kind: "KVService"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "stack1",
 			Namespace: "test",
 			UID:       "kvservice-uid",
 		},
-		Spec: enterpriseApi.KVServiceSpec{
-			Autoscaling: &enterpriseApi.KVServiceAutoscalingSpec{
+		Spec: servicesApi.KVServiceSpec{
+			Autoscaling: &servicesApi.KVServiceAutoscalingSpec{
 				MinReplicas:                    ptr.To(int32(5)),
 				MaxReplicas:                    ptr.To(int32(10)),
 				TargetAverageUtilizationCPU:    ptr.To(int32(60)),
