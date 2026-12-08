@@ -27,19 +27,19 @@ import (
 	"strconv"
 	"strings"
 
-	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
-
-	"github.com/splunk/splunk-operator/pkg/logging"
-	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	"github.com/splunk/splunk-operator/pkg/splunk/resources"
-	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
+	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	"github.com/splunk/splunk-operator/pkg/logging"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
+	"github.com/splunk/splunk-operator/pkg/splunk/resources"
+	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 )
 
 const (
@@ -576,7 +576,6 @@ func validateStatefulSetScaleOutPlan(plan splcommon.ScaleOutPlan, appliedReplica
 
 // SetStatefulSetOwnerRef sets owner references for statefulset
 func SetStatefulSetOwnerRef(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, namespacedName types.NamespacedName) error {
-
 	statefulset, err := GetStatefulSetByName(ctx, client, namespacedName)
 	if err != nil {
 		return err
@@ -660,16 +659,16 @@ func DeleteReferencesToAutomatedMCIfExists(ctx context.Context, client splcommon
 		// if MC Sts doesn't exist return nil, may have been deleted by other CR
 		return nil
 	}
-	//2. Retrieve all the owners of the MC statefulset
+	// 2. Retrieve all the owners of the MC statefulset
 	currentOwnersRef := statefulset.GetOwnerReferences()
-	//3. if Multiple owners OR if current CR is the owner of the MC statefulset then delete the MC statefulset
+	// 3. if Multiple owners OR if current CR is the owner of the MC statefulset then delete the MC statefulset
 	if len(currentOwnersRef) > 1 || (len(currentOwnersRef) == 1 && isCurrentCROwner(cr, currentOwnersRef)) {
 		err := splutil.DeleteResource(ctx, client, statefulset)
 		if err != nil {
 			return err
 		}
 
-		//delete corresponding mc configmap
+		// delete corresponding mc configmap
 		configmap, err := GetConfigMap(ctx, client, namespacedName)
 		if k8serrors.IsNotFound(err) {
 			return nil
@@ -705,7 +704,6 @@ func IsStatefulSetScalingUpOrDown(ctx context.Context, client splcommon.Controll
 
 // addStorageVolumes adds storage volumes to the StatefulSet
 func addStorageVolumes(ctx context.Context, cr splcommon.MetaObject, client splcommon.ControllerClient, spec *enterpriseApi.CommonSplunkSpec, statefulSet *appsv1.StatefulSet, labels map[string]string) error {
-
 	logger := logging.FromContext(ctx).With("func", "addStorageVolumes")
 
 	if spec.StorageLayout == enterpriseApi.StorageLayoutSingle {
@@ -749,7 +747,6 @@ func addStorageVolumes(ctx context.Context, cr splcommon.MetaObject, client splc
 }
 
 func getProbeConfigMap(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject) (*corev1.ConfigMap, error) {
-
 	logger := logging.FromContext(ctx).With("func", "getProbeConfigMap")
 
 	configMapName := splutil.GetProbeConfigMapName(cr.GetNamespace())
@@ -809,7 +806,6 @@ func getProbeConfigMap(ctx context.Context, client splcommon.ControllerClient, c
 
 // getSplunkStatefulSet returns a Kubernetes StatefulSet object for Splunk instances configured for a Splunk Enterprise resource.
 func GetSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, spec *enterpriseApi.CommonSplunkSpec, instanceType InstanceType, replicas int32, extraEnv []corev1.EnvVar, opts ...resources.StatefulSetOption) (*appsv1.StatefulSet, error) {
-
 	// prepare misc values
 	ports := splcommon.SortContainerPorts(resources.GetSplunkContainerPorts(instanceType)) // note that port order is important for tests
 	annotations := splcommon.GetIstioAnnotations(ports)
@@ -925,13 +921,11 @@ func GetSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient
 
 // updateSplunkPodTemplateWithConfig modifies the podTemplateSpec object based on configuration of the Splunk Enterprise resource.
 func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.ControllerClient, podTemplateSpec *corev1.PodTemplateSpec, cr splcommon.MetaObject, spec *enterpriseApi.CommonSplunkSpec, instanceType InstanceType, extraEnv []corev1.EnvVar, secretToMount string) error {
-
 	logger := logging.FromContext(ctx).With("func", "updateSplunkPodTemplateWithConfig")
 	// Add custom ports to splunk containers
 	if spec.ServiceTemplate.Spec.Ports != nil {
 		for idx := range podTemplateSpec.Spec.Containers {
 			for _, p := range spec.ServiceTemplate.Spec.Ports {
-
 				podTemplateSpec.Spec.Containers[idx].Ports = append(podTemplateSpec.Spec.Containers[idx].Ports, corev1.ContainerPort{
 					Name:          p.Name,
 					ContainerPort: int32(p.TargetPort.IntValue()),
@@ -1144,6 +1138,13 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 		{Name: "SPLUNK_GENERAL_TERMS", Value: os.Getenv("SPLUNK_GENERAL_TERMS")},
 		{Name: "SPLUNK_SKIP_CLUSTER_BUNDLE_PUSH", Value: "true"},
 		{Name: "SPLUNK_NODE_SIDECAR_POSTGRES_DISABLED", Value: "true"},
+		{
+			Name: "AWS_ZONE",
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+				APIVersion: "v1",
+				FieldPath:  "metadata.labels['topology.kubernetes.io/zone']",
+			}},
+		},
 	}
 
 	// update variables for licensing, if configured
@@ -1184,7 +1185,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 			clusterManagerURL = splcommon.GetServiceFQDN(spec.ClusterManagerRef.Namespace, clusterManagerURL)
 		}
 		if spec.LicenseManagerRef.Name == "" && spec.LicenseMasterRef.Name == "" {
-			//Check if CM is connected to a LicenseManager
+			// Check if CM is connected to a LicenseManager
 			cmNamespace := cr.GetNamespace()
 			if spec.ClusterManagerRef.Namespace != "" {
 				cmNamespace = spec.ClusterManagerRef.Namespace
@@ -1233,7 +1234,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 			clusterManagerURL = splcommon.GetServiceFQDN(spec.ClusterMasterRef.Namespace, clusterManagerURL)
 		}
 		if spec.LicenseManagerRef.Name == "" && spec.LicenseMasterRef.Name == "" {
-			//Check if CM is connected to a LicenseManager
+			// Check if CM is connected to a LicenseManager
 			cmNamespace := cr.GetNamespace()
 			if spec.ClusterMasterRef.Namespace != "" {
 				cmNamespace = spec.ClusterMasterRef.Namespace
