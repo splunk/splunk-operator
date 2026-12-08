@@ -12,10 +12,13 @@ The chart exposes port 8080 on
 `<operator-name>-controller-manager-service.<operator-namespace>.svc`, where
 `operator-name` is `splunkOperator.nameOverride` (default `splunk-operator`).
 
-This change does **not** enable HTTPS by default. Configure verified HTTPS before
-sending scraper tokens over a network. The manager already supports
-`--metrics-secure=true` and `--metrics-cert-path=<mounted-serving-cert-directory>`;
-the serving certificate must cover the hostname used by the scraper.
+HTTP remains the default for compatibility. Set
+`splunkOperator.metrics.tls.enabled=true` for verified HTTPS using the existing
+server and certificate watcher. Authentication and reader authorization are
+required on both transports.
+
+The historical Service port name `http-metrics` stays the same when its listener
+serves HTTPS.
 
 ## Reader grants
 
@@ -34,8 +37,8 @@ The grant is `get` on the synthetic resource
 resource access nor API-server `/metrics` access. Existing unrelated grants still
 apply. Administrators can provision equivalent reader RBAC independently.
 
-When deploying following the operator-per-namespace method each namespace must be 
-able to grant reader access independently, including to a central scraper that 
+When deploying following the operator-per-namespace method each namespace must be
+able to grant reader access independently, including to a central scraper that
 reads those multiple operators.
 
 The default `/metrics` permission is cluster-wide and includes the Kubernetes API
@@ -102,10 +105,118 @@ bootstrap prerequisites still apply independently. In namespace mode,
 `namespaceOverride` must be empty or match the Helm release namespace; the chart
 rejects other values because watch and admission scope use the release namespace.
 
-## Configure HTTPS for Helm
+## Native TLS and optional ServiceMonitor
 
-The chart's default transport remains HTTP. This opt-in example uses an existing
-serving certificate and Helm post-rendering; it changes no chart defaults.
+Metrics TLS is separate from webhook TLS. When enabled, the chart configures the
+metrics listener and mounts its serving Secret into the operator Pod.
+
+With `splunkOperator.webhook.useCertManager=true` and
+`splunkOperator.metrics.tls.secretName` empty, the chart requests a dedicated
+metrics certificate. To supply your own serving material, set
+`splunkOperator.metrics.tls.secretName` to an existing Secret.
+
+When upgrading for metrics, prefer `--reset-then-reuse-values` to pick up the
+new chart defaults. Check that any pinned operator image supports the new
+metrics reader grants and webhooks. With `--reuse-values`, set a compatible
+operator image explicitly. If the old release lacks `cert-manager.enabled`,
+set it explicitly and use `false` when cert-manager is managed separately.
+
+For upgrades from charts predating bundled PostgreSQL controllers, `--reuse-values`
+requires explicit `cloudnative-pg.enabled` and `plugin-barman-cloud.enabled`
+settings. Set both to `false` unless intentionally installing those controllers;
+the chart rejects missing flags so Helm cannot enable them implicitly. See
+[Upgrading older charts](../deploy/Helm.md#upgrading-older-charts).
+
+Missing metrics, profiling, FIPS and shared PostgreSQL sections use compatible
+defaults:
+
+- Metrics endpoint uses HTTP.
+- pprof is disabled.
+- FIPS enforcement and shared PostgreSQL provisioning are disabled.
+- cert-manager handles the webhook certificates.
+
+`--reuse-values` preserves the existing Service port list. Older published charts
+may expose only port 80, so add a metrics port explicitly if needed. The
+ServiceMonitor requires a named Service port that targets TCP port 8080.
+
+```yaml
+splunkOperator:
+  metrics:
+    tls:
+      enabled: true
+      secretName: ""
+    serviceMonitor:
+      enabled: true
+      labels: {} # Match your Prometheus discovery policy.
+      authorization:
+        credentials:
+          name: existing-scraper-token
+          key: token
+```
+
+External metrics certificates have these requirements:
+
+- The Secret must be in the operator namespace and contain `tls.crt` and `tls.key`.
+- Its certificate must cover the metrics Service DNS name shown at the start
+  of this page. To share a Secret, set `splunkOperator.webhook.useCertManager=false`
+  and supply a certificate that covers both Service DNS names.
+- HTTPS ServiceMonitor scraping uses `ca.crt` from the serving Secret by default.
+  Set `serviceMonitor.caConfigMapName` to read `ca.crt` from a public ConfigMap
+  in the operator namespace instead.
+- If `splunkOperator.webhook.useCertManager=false`, an explicit metrics Secret is
+  required when metrics TLS is enabled. Webhook certificate and CA requirements
+  still apply separately.
+
+Kubernetes blocks Pod startup if a required Secret is missing. Invalid initial
+certificate files can also prevent manager startup.
+
+The ServiceMonitor is disabled by default and requires its CRD. It selects the
+operator metrics Service in the resolved namespace. Configure it under
+`splunkOperator.metrics.serviceMonitor`:
+
+- Set exactly one credential source: `authorization.credentials` (a Secret in
+  the ServiceMonitor namespace) or `bearerTokenFile` (a readable, rotating token
+  file in Prometheus).
+- Grant the token identity reader access as described above; the chart does not
+  create a scraper ServiceAccount.
+- Set `labels` to match Prometheus discovery rules. These labels do not change
+  the Service selected. A central Prometheus also needs its
+  `serviceMonitorNamespaceSelector` to include each operator namespace.
+- Keep custom Service port lists and set `port` to the existing metrics port name.
+- Set `scrapeTimeout` to at most the scrape interval. For an interval under
+  the default timeout of 10 seconds, set both values explicitly.
+
+### For HTTP scrape
+Requires explicit opt in using `allowInsecureHTTP`:
+
+```yaml
+splunkOperator:
+  metrics:
+    tls:
+      enabled: false
+    serviceMonitor:
+      enabled: true
+      allowInsecureHTTP: true
+      authorization:
+        credentials:
+          name: existing-scraper-token
+          key: token
+```
+
+HTTP sends bearer tokens and samples without TLS encryption. Choose it based on
+your network controls.
+- `splunkOperator.metrics.serviceMonitor.allowInsecureHTTP` never disables HTTPS
+ verification. With TLS enabled, the monitor verifies `ca.crt` and the Service
+ DNS name; it never falls back to HTTP after TLS failure.
+
+Serving certificate reload and Prometheus trust reload are separate.
+- Owners of external material must provide usable trust and renewal; the serving
+Secret's `ca.crt` is not an independent stable trust store.
+- Self-signed renewal may pause scraping while trust converges.
+
+### Legacy TLS post-renderer
+
+Existing installations may use the earlier post-renderer below.
 Complete the [Helm installation prerequisites](../deploy/Helm.md) first.
 For the default operator name in namespace `operator-a`, obtain `server.crt` and
 `server.key` with a certificate valid for
@@ -161,11 +272,27 @@ helm upgrade --install splunk-operator splunk/splunk-operator -n operator-a \
   --post-renderer ./metrics-tls-postrenderer.sh
 ```
 
-Keep this renderer on subsequent Helm upgrades. The values file supplies your
-existing access mode, reader accounts and review delegation. If you change
+Keep this renderer on subsequent Helm upgrades until migrating to native TLS.
+The values file supplies your existing access mode, reader accounts and review
+delegation. If you change
 `splunkOperator.nameOverride` or the installation namespace, update the patch
 target and certificate DNS name accordingly. Mount `ca.crt` in the scraper and
 configure its HTTPS target and CA verification as below.
+
+When enabling native TLS, remove the renderer's metrics flags, volume, and
+mount in the same upgrade. Keep unrelated patches. To reuse the legacy serving
+Secret with a ServiceMonitor, add `ca.crt` to it or set `caConfigMapName`.
+
+### Rollback and certificate trust
+
+Helm rollback reapplies the selected revision's stored manifest, including any
+legacy post-renderer patches. Use `helm get manifest --revision <REVISION>` to
+check the certificate mount, listener flags, Service port, and operator image
+before rolling back. Keep the legacy renderer for future upgrades if needed.
+
+The serving Secret may have changed since the revision was saved. Check its current certificate, key, and CA. If the CA changed, update scraper trust and give the scraper time to reload.
+
+After rollback, verify the CA and Service DNS checks, reader authorization, and fresh scrape samples. If the revision restores HTTP, update the scraper to match and make an explicit transport choice. Don’t assume the listener uses HTTPS when sending bearer tokens.
 
 ## Verify an HTTPS-configured endpoint
 

@@ -66,3 +66,19 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "namespaceOverride must match the Helm release namespace when splunkOperator.clusterWideAccess is false; install with --namespace set to the operator namespace"
+
+  - it: old namespace-mode values without metrics do not enable review delegation
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.metrics: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: an absent delegatedAuth section does not enable review delegation
+    set:
+      splunkOperator.clusterWideAccess: false
+      splunkOperator.metrics.delegatedAuth: null
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -1,0 +1,345 @@
+---
+suite: optional authenticated ServiceMonitor
+templates:
+- templates/servicemonitor.yaml
+tests:
+- it: disabled by default without a ServiceMonitor CRD
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: disabled ignores monitor-specific transport and credential requirements
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: false
+    splunkOperator.metrics.serviceMonitor.authorization:
+      type: Basic
+    splunkOperator.metrics.serviceMonitor.port: absent
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: HTTP opt-in None
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+  asserts:
+  - failedTemplate:
+      errorPattern: requires metrics.tls.enabled=true or explicit
+- it: rejects a quoted false HTTP opt-in
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: "false"
+  asserts:
+  - failedTemplate:
+      errorPattern: requires metrics.tls.enabled=true or explicit
+- it: HTTP opt-in True
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+  asserts:
+  - equal:
+      path: spec.endpoints[0].scheme
+      value: http
+  - notExists:
+      path: spec.endpoints[0].tlsConfig
+  - equal:
+      path: spec.endpoints[0].bearerTokenFile
+      value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+- it: TLS remains verified with allowInsecureHTTP False
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: false
+  asserts:
+  - equal:
+      path: spec.endpoints[0].scheme
+      value: https
+  - equal:
+      path: spec.endpoints[0].tlsConfig
+      value:
+        insecureSkipVerify: false
+        serverName: splunk-operator-controller-manager-service.NAMESPACE.svc
+        ca:
+          secret:
+            name: splunk-operator-metrics-cert
+            key: ca.crt
+  - equal:
+      path: spec.endpoints[0].port
+      value: http-metrics
+- it: TLS remains verified with allowInsecureHTTP True
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+  asserts:
+  - equal:
+      path: spec.endpoints[0].scheme
+      value: https
+  - equal:
+      path: spec.endpoints[0].tlsConfig
+      value:
+        insecureSkipVerify: false
+        serverName: splunk-operator-controller-manager-service.NAMESPACE.svc
+        ca:
+          secret:
+            name: splunk-operator-metrics-cert
+            key: ca.crt
+  - equal:
+      path: spec.endpoints[0].port
+      value: http-metrics
+- it: HTTP Secret authorization is still required and emitted
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials:
+        name: scraper-token
+        key: token
+  asserts:
+  - equal:
+      path: spec.endpoints[0].scheme
+      value: http
+  - equal:
+      path: spec.endpoints[0].authorization
+      value:
+        type: Bearer
+        credentials:
+          name: scraper-token
+          key: token
+  - notExists:
+      path: spec.endpoints[0].bearerTokenFile
+  - notExists:
+      path: spec.endpoints[0].tlsConfig
+- it: custom operator namespace and external CA are independent of watched namespaces
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: external-metrics
+    splunkOperator.metrics.serviceMonitor.caConfigMapName: metrics-trust
+    namespaceOverride: operator-ns
+    splunkOperator.nameOverride: custom
+    splunkOperator.watchNamespaces: tenant-a,tenant-b
+    splunkOperator.metrics.serviceMonitor.labels:
+      prometheus: customer
+  release:
+    name: same-release
+    namespace: release-ns
+  asserts:
+  - equal:
+      path: metadata.namespace
+      value: operator-ns
+  - equal:
+      path: spec.namespaceSelector.matchNames
+      value:
+      - operator-ns
+  - equal:
+      path: spec.selector.matchLabels
+      value:
+        metrics.splunk.com/endpoint: custom
+  - equal:
+      path: spec.endpoints[0].tlsConfig.ca
+      value:
+        configMap:
+          name: metrics-trust
+          key: ca.crt
+  - equal:
+      path: spec.endpoints[0].tlsConfig.serverName
+      value: custom-controller-manager-service.operator-ns.svc
+  - equal:
+      path: metadata.labels.prometheus
+      value: customer
+- it: custom named port and interval are retained
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.port: customer-metrics
+    splunkOperator.metrics.serviceMonitor.interval: 1m
+    splunkOperator.metrics.serviceMonitor.scrapeTimeout: 15s
+    splunkOperator.service.ports:
+    - name: customer-metrics
+      port: 9090
+      targetPort: 8080
+  asserts:
+  - equal:
+      path: spec.endpoints[0].port
+      value: customer-metrics
+  - equal:
+      path: spec.endpoints[0].interval
+      value: 1m
+  - equal:
+      path: spec.endpoints[0].scrapeTimeout
+      value: 15s
+- it: discovery labels can differ from the protected target Service identity
+  release:
+    name: operator-release
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: /token
+    splunkOperator.metrics.serviceMonitor.labels:
+      app.kubernetes.io/instance: shared-prometheus
+  asserts:
+  - equal:
+      path: metadata.labels["app.kubernetes.io/instance"]
+      value: shared-prometheus
+  - equal:
+      path: spec.selector.matchLabels["metrics.splunk.com/endpoint"]
+      value: splunk-operator
+- it: reject missing credentials
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+  asserts:
+  - failedTemplate:
+      errorPattern: exactly one
+- it: reject conflicting credentials
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials:
+        name: scraper-token
+        key: token
+  asserts:
+  - failedTemplate:
+      errorPattern: exactly one
+- it: reject missing Secret name
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials:
+        key: token
+  asserts:
+  - failedTemplate:
+      errorPattern: credentials.name
+- it: reject missing Secret key
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials:
+        name: token
+  asserts:
+  - failedTemplate:
+      errorPattern: credentials.name
+- it: reject non-Bearer authorization
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      type: Basic
+      credentials:
+        name: scraper-token
+        key: token
+  asserts:
+  - failedTemplate:
+      errorPattern: type must be Bearer
+- it: reject malformed credentials
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials: token
+  asserts:
+  - failedTemplate:
+      errorPattern: credentials.name
+- it: reject non-string Secret key
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: ''
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      credentials:
+        name: token
+        key: 42
+  asserts:
+  - failedTemplate:
+      errorPattern: credentials.name
+- it: reject missing named port
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.port: absent
+  asserts:
+  - failedTemplate:
+      errorPattern: port must name an existing
+- it: rejects the legacy HTTP port
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: /token
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.port: http
+  asserts:
+  - failedTemplate:
+      errorPattern: must target the manager metrics listener on TCP port 8080
+
+- it: absent allowInsecureHTTP and absent TLS map do not permit HTTP implicitly
+  set:
+    splunkOperator.metrics.tls: null
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: null
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: /token
+  asserts:
+  - failedTemplate:
+      errorPattern: requires metrics.tls.enabled=true or explicit
+- it: external webhook-only HTTP discovery requires no metrics material
+  set:
+    splunkOperator.webhook.useCertManager: false
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: /token
+  asserts:
+  - equal:
+      path: spec.endpoints[0].scheme
+      value: http
+  - notExists:
+      path: spec.endpoints[0].tlsConfig
+- it: HTTPS Secret-backed credentials retain verification
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.authorization:
+      type: Bearer
+      credentials:
+        name: reader-token
+        key: token
+  asserts:
+  - equal:
+      path: spec.endpoints[0].authorization.credentials
+      value:
+        name: reader-token
+        key: token
+  - equal:
+      path: spec.endpoints[0].tlsConfig.insecureSkipVerify
+      value: false
+- it: the CA Secret name stays a string even when YAML treats its spelling as a boolean
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: "true"
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: /token
+  asserts:
+  - equal:
+      path: spec.endpoints[0].tlsConfig.ca.secret.name
+      value: "true"
+
+- it: whitespace is not a token file path
+  set:
+    splunkOperator.metrics.serviceMonitor.enabled: true
+    splunkOperator.metrics.serviceMonitor.allowInsecureHTTP: true
+    splunkOperator.metrics.serviceMonitor.bearerTokenFile: "   "
+  asserts:
+  - failedTemplate:
+      errorPattern: bearerTokenFile must be a non-empty path

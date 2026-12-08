@@ -1,13 +1,13 @@
+{{- $defaults := include "splunk-operator.labels" . | fromYaml -}}
+{{- $custom := .Values.splunkOperator.labels | default dict -}}
+{{- $labels := mergeOverwrite (dict) $defaults $custom (dict "metrics.splunk.com/endpoint" (include "splunk-operator.operator.fullname" .)) -}}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "splunk-operator.operator.fullname" . }}-controller-manager-service
   namespace: {{ include "splunk-operator.namespace" . }}
   labels:
-{{- include "splunk-operator.labels" . | nindent 4 }}
-{{- if .Values.splunkOperator.labels }}
-{{ toYaml .Values.splunkOperator.labels | nindent 4 }}
-{{- end }}
+{{- toYaml $labels | nindent 4 }}
   annotations:
 {{ toYaml .Values.splunkOperator.annotations | nindent 4 }}
 spec:

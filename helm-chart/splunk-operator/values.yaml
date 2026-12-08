@@ -162,6 +162,28 @@ splunkOperator:
   # bearer token; grant access to it by listing readers below rather than
   # disabling authentication.
   metrics:
+    # Enable to serve metrics over HTTPS. Both HTTP and HTTPS require auth.
+    # Leaving secretName empty means cert-manager will create a separate metrics cert
+    # using the existing chart Issuer.
+    tls:
+      enabled: false
+      secretName: ""
+    # Requires an installed Prometheus Operator ServiceMonitor CRD when enabled.
+    serviceMonitor:
+      enabled: false
+      # Allow HTTP scraping when TLS is disabled.
+      # Sends access token and metrics unencrypted.
+      allowInsecureHTTP: false
+      labels: {}
+      port: http-metrics
+      # Optional ConfigMap with ca.crt in the operator namespace.
+      caConfigMapName: ""
+      interval: 30s
+      scrapeTimeout: 10s
+      # File must exist inside Prometheus and be allowed by its platform policy.
+      bearerTokenFile: ""
+      # Alternatively: {credentials: {name: existing-token-secret, key: token}}
+      authorization: {}
     # In namespace mode, let this chart create cluster-scoped auth review
     # permissions. If false, an administrator must provision them separately.
     delegatedAuth:

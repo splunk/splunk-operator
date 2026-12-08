@@ -1,0 +1,102 @@
+{{- $metrics := .Values.splunkOperator.metrics | default dict -}}
+{{- $monitor := $metrics.serviceMonitor | default dict -}}
+{{- $tls := $metrics.tls | default dict -}}
+{{- if $monitor.enabled }}
+{{- $allowHTTP := and (kindIs "bool" $monitor.allowInsecureHTTP) $monitor.allowInsecureHTTP -}}
+{{- if and (not $tls.enabled) (not $allowHTTP) -}}
+{{- fail "ServiceMonitor requires metrics.tls.enabled=true or explicit serviceMonitor.allowInsecureHTTP=true" -}}
+{{- end -}}
+{{- $file := $monitor.bearerTokenFile | default "" -}}
+{{- $auth := $monitor.authorization | default dict -}}
+{{- if eq (not (empty $file)) (not (empty $auth)) -}}
+{{- fail "ServiceMonitor requires exactly one of bearerTokenFile or authorization.credentials" -}}
+{{- end -}}
+{{- if $file -}}
+{{- if not (kindIs "string" $file) -}}
+{{- fail "ServiceMonitor bearerTokenFile must be a non-empty path string" -}}
+{{- end -}}
+{{- if empty (trim $file) -}}
+{{- fail "ServiceMonitor bearerTokenFile must be a non-empty path string" -}}
+{{- end -}}
+{{- else -}}
+{{- if not (kindIs "map" $auth) -}}
+{{- fail "ServiceMonitor authorization must contain credentials.name and credentials.key" -}}
+{{- end -}}
+{{- if ne ($auth.type | default "Bearer") "Bearer" -}}
+{{- fail "ServiceMonitor authorization.type must be Bearer" -}}
+{{- end -}}
+{{- $credentials := $auth.credentials | default dict -}}
+{{- if not (kindIs "map" $credentials) -}}
+{{- fail "ServiceMonitor authorization requires credentials.name and credentials.key" -}}
+{{- end -}}
+{{- range $field := list "name" "key" -}}
+{{- $value := index $credentials $field -}}
+{{- if or (not (kindIs "string" $value)) (empty (trim $value)) -}}
+{{- fail "ServiceMonitor authorization requires non-empty credentials.name and credentials.key strings" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $port := $monitor.port | default "http-metrics" -}}
+{{- $ports := dict -}}
+{{- range .Values.splunkOperator.service.ports -}}
+{{- $_ := set $ports (.name | default "") . -}}
+{{- end -}}
+{{- $selected := get $ports $port -}}
+{{- if not $selected -}}
+{{- fail "ServiceMonitor port must name an existing splunkOperator.service.ports entry" -}}
+{{- end -}}
+{{- $target := $selected.targetPort | default $selected.port -}}
+{{- if kindIs "string" $target -}}
+{{- $target = (get $ports $target | default dict).port -}}
+{{- end -}}
+{{- if or (ne (int $target) 8080) (ne ($selected.protocol | default "TCP") "TCP") -}}
+{{- fail "ServiceMonitor port must target the manager metrics listener on TCP port 8080" -}}
+{{- end -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "splunk-operator.operator.fullname" . }}-metrics
+  namespace: {{ include "splunk-operator.namespace" . }}
+  labels:
+{{- $labels := mergeOverwrite (dict) (include "splunk-operator.labels" . | fromYaml) ($monitor.labels | default dict) }}
+{{- toYaml $labels | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames:
+    - {{ include "splunk-operator.namespace" . }}
+  selector:
+    matchLabels:
+      metrics.splunk.com/endpoint: {{ include "splunk-operator.operator.fullname" . | quote }}
+  endpoints:
+  - port: {{ $port | quote }}
+    path: /metrics
+    interval: {{ $monitor.interval | default "30s" | quote }}
+    scrapeTimeout: {{ $monitor.scrapeTimeout | default "10s" | quote }}
+{{- if $tls.enabled }}
+    scheme: https
+    tlsConfig:
+      insecureSkipVerify: false
+      serverName: {{ include "splunk-operator.operator.fullname" . }}-controller-manager-service.{{ include "splunk-operator.namespace" . }}.svc
+      ca:
+{{- with $monitor.caConfigMapName }}
+        configMap:
+          name: {{ . | quote }}
+          key: ca.crt
+{{- else }}
+        secret:
+          name: {{ include "splunk-operator.metricsSecretName" . | quote }}
+          key: ca.crt
+{{- end }}
+{{- else }}
+    scheme: http
+{{- end }}
+{{- if $file }}
+    bearerTokenFile: {{ $file | quote }}
+{{- else }}
+    authorization:
+      type: Bearer
+      credentials:
+        name: {{ $auth.credentials.name | quote }}
+        key: {{ $auth.credentials.key | quote }}
+{{- end }}
+{{- end }}

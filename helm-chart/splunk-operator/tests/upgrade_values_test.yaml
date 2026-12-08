@@ -1,0 +1,87 @@
+suite: published values compatibility
+templates:
+  - templates/deployment.yaml
+  - templates/webhook.yaml
+  - templates/metrics-certificate.yaml
+  - templates/servicemonitor.yaml
+  - templates/shared_postgres.yaml
+  - templates/shared_postgres_state.yaml
+  - templates/shared_postgres_backup_secret.yaml
+  - templates/shared_kvservice.yaml
+  - templates/shared_kvservice_readiness.yaml
+  - templates/telemetry_configmap.yaml
+  - templates/validate-postgresql-dependencies.yaml
+set:
+  splunkOperator.metrics: null
+  splunkOperator.pprof: null
+  splunkOperator.fips: null
+  splunkOperator.webhook: null
+  splunkOperator.telemetry: null
+  sharedPostgres: null
+  sharedKVService: null
+tests:
+  - it: old values retain HTTP and disabled pprof without new certificate prerequisites
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [--leader-elect, --pprof=false]
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: webhook-cert
+            secret:
+              defaultMode: 420
+              secretName: webhook-server-cert
+        template: templates/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/metrics-certificate.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/servicemonitor.yaml
+      - equal:
+          path: spec.secretName
+          value: webhook-server-cert
+        documentIndex: 1
+        template: templates/webhook.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/shared_postgres.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/shared_postgres_state.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/shared_postgres_backup_secret.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/shared_kvservice.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/shared_kvservice_readiness.yaml
+      - matchRegex:
+          path: data.status
+          pattern: '"test":\s*"true"'
+        template: templates/telemetry_configmap.yaml
+  - it: missing CNPG opt-in fails with an upgrade hint
+    set:
+      cloudnative-pg.enabled: null
+    template: templates/validate-postgresql-dependencies.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: cloudnative-pg.enabled must be explicitly true or false.*legacy --reuse-values
+  - it: missing Barman opt-in fails with an upgrade hint
+    set:
+      plugin-barman-cloud.enabled: null
+    template: templates/validate-postgresql-dependencies.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: plugin-barman-cloud.enabled must be explicitly true or false.*legacy --reuse-values
+  - it: controller opt-in must be a boolean
+    set:
+      cloudnative-pg.enabled: "false"
+    template: templates/validate-postgresql-dependencies.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: cloudnative-pg.enabled must be explicitly true or false

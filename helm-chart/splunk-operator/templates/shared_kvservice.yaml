@@ -1,4 +1,4 @@
-{{- if .Values.sharedKVService.enabled -}}
+{{- if (.Values.sharedKVService | default dict).enabled -}}
 {{- include "splunk-operator.sharedKVServiceValidate" . -}}
 apiVersion: enterprise.splunk.com/v4
 kind: KVService

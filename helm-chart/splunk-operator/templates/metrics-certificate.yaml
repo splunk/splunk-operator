@@ -1,0 +1,25 @@
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
+{{- $tls := (.Values.splunkOperator.metrics | default dict).tls | default dict -}}
+{{- if $tls.enabled }}
+{{- $secretName := include "splunk-operator.metricsSecretName" . -}}
+{{- if and (dig "useCertManager" true $webhook) (not $tls.secretName) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "splunk-operator.operator.fullname" . }}-metrics-cert
+  namespace: {{ include "splunk-operator.namespace" . }}
+  labels:
+{{- include "splunk-operator.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $secretName }}
+  subject:
+    organizations:
+    - Splunk
+  dnsNames:
+  - {{ include "splunk-operator.operator.fullname" . }}-controller-manager-service.{{ include "splunk-operator.namespace" . }}.svc
+  - {{ include "splunk-operator.operator.fullname" . }}-controller-manager-service.{{ include "splunk-operator.namespace" . }}.svc.{{ .Values.splunkOperator.clusterDomain | default "cluster.local" }}
+  issuerRef:
+    kind: Issuer
+    name: {{ include "splunk-operator.operator.fullname" . }}-selfsigned-issuer
+{{- end }}
+{{- end }}
