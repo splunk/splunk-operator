@@ -1,0 +1,7 @@
+{{- /* Helm enables dependencies when retained values omit their condition flags. */ -}}
+{{- range $name := list "cloudnative-pg" "plugin-barman-cloud" -}}
+{{- $settings := index $.Values $name | default dict -}}
+{{- if not (kindIs "bool" (get $settings "enabled")) -}}
+{{- fail (printf "%s.enabled must be explicitly true or false; for legacy --reuse-values upgrades set both cloudnative-pg.enabled=false and plugin-barman-cloud.enabled=false unless installing those controllers" $name) -}}
+{{- end -}}
+{{- end -}}

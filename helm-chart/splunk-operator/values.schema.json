@@ -18,6 +18,23 @@
     "splunkOperator": {
       "type": "object",
       "properties": {
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            },
+            "serviceMonitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            }
+          }
+        },
         "webhook": {
           "type": "object",
           "properties": {

@@ -1,3 +1,4 @@
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
 {{/*
 Both configurations use failurePolicy Fail, so each is rendered only while the
 feature gate that serves it is on. Otherwise every matching write would fail.
@@ -9,7 +10,7 @@ metadata:
   name: {{ include "splunk-operator.webhookConfigurationName" (dict "ctx" . "suffix" "cross-version-field-protection") }}
   labels:
 {{- include "splunk-operator.labels" . | nindent 4 }}
-{{- if .Values.splunkOperator.webhook.useCertManager }}
+{{- if (dig "useCertManager" true $webhook) }}
   annotations:
     cert-manager.io/inject-ca-from: {{ include "splunk-operator.namespace" . }}/{{ include "splunk-operator.operator.fullname" . }}-serving-cert
 {{- end }}
@@ -18,7 +19,7 @@ webhooks:
   admissionReviewVersions:
   - v1
   clientConfig:
-{{- if not .Values.splunkOperator.webhook.useCertManager }}
+{{- if not (dig "useCertManager" true $webhook) }}
     caBundle: {{ include "splunk-operator.webhookCABundle" . }}
 {{- end }}
     service:
@@ -59,7 +60,7 @@ metadata:
   name: {{ include "splunk-operator.webhookConfigurationName" (dict "ctx" . "suffix" "validating-webhook-configuration") }}
   labels:
 {{- include "splunk-operator.labels" . | nindent 4 }}
-{{- if .Values.splunkOperator.webhook.useCertManager }}
+{{- if (dig "useCertManager" true $webhook) }}
   annotations:
     cert-manager.io/inject-ca-from: {{ include "splunk-operator.namespace" . }}/{{ include "splunk-operator.operator.fullname" . }}-serving-cert
 {{- end }}
@@ -68,7 +69,7 @@ webhooks:
   admissionReviewVersions:
   - v1
   clientConfig:
-{{- if not .Values.splunkOperator.webhook.useCertManager }}
+{{- if not (dig "useCertManager" true $webhook) }}
     caBundle: {{ include "splunk-operator.webhookCABundle" . }}
 {{- end }}
     service:
