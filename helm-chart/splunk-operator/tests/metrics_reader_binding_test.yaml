@@ -99,3 +99,10 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "splunkOperator.metrics.readerServiceAccounts\\[\\].namespace is required"
+
+  - it: old values without metrics create no reader binding
+    set:
+      splunkOperator.metrics: null
+    asserts:
+      - hasDocuments:
+          count: 0

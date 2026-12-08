@@ -1,3 +1,7 @@
+{{- $pprof := .Values.splunkOperator.pprof | default dict -}}
+{{- $fips := .Values.splunkOperator.fips | default dict -}}
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
+{{- $tls := (.Values.splunkOperator.metrics | default dict).tls | default dict -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,9 +51,13 @@ spec:
           imagePullPolicy: {{ .Values.splunkOperator.image.pullPolicy }}
           args:
             - --leader-elect
-            - --pprof={{ .Values.splunkOperator.pprof.enabled }}
-{{- if .Values.splunkOperator.pprof.enabled }}
-            - --pprof-bind-address={{ required "splunkOperator.pprof.bindAddress is required when pprof is enabled" .Values.splunkOperator.pprof.bindAddress }}
+{{- if $tls.enabled }}
+            - --metrics-secure=true
+            - --metrics-cert-path=/tmp/k8s-metrics-server/serving-certs
+{{- end }}
+            - --pprof={{ $pprof.enabled | default false }}
+{{- if $pprof.enabled | default false }}
+            - --pprof-bind-address={{ required "splunkOperator.pprof.bindAddress is required when pprof is enabled" $pprof.bindAddress }}
 {{- end }}
 {{- with include "splunk-operator.featureGates" . }}
             - --feature-gates={{ . }}
@@ -87,7 +95,7 @@ spec:
               value: {{ .Values.splunkOperator.clusterDomain | default "cluster.local" }}
             - name: SPLUNK_GENERAL_TERMS
               value: {{ .Values.splunkOperator.splunkGeneralTerms | default "" }}
-{{- if .Values.splunkOperator.fips.enabled }}
+{{- if $fips.enabled }}
             # Enable FIPS 140-3 enforcement in the operator. The binary links the
             # validated module at build time and defaults to off; this turns it on.
             - name: GODEBUG
@@ -110,6 +118,11 @@ spec:
           securityContext:
 {{- toYaml .Values.splunkOperator.containerSecurityContext | nindent 12 }}
           volumeMounts:
+{{- if $tls.enabled }}
+            - name: metrics-cert
+              mountPath: /tmp/k8s-metrics-server/serving-certs
+              readOnly: true
+{{- end }}
             - name: webhook-cert
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
@@ -130,10 +143,16 @@ spec:
 {{- end }}
       terminationGracePeriodSeconds: {{ .Values.splunkOperator.terminationGracePeriodSeconds }}
       volumes:
+{{- if $tls.enabled }}
+        - name: metrics-cert
+          secret:
+            defaultMode: 420
+            secretName: {{ include "splunk-operator.metricsSecretName" . | quote }}
+{{- end }}
         - name: webhook-cert
           secret:
             defaultMode: 420
-            secretName: {{ .Values.splunkOperator.webhook.certSecretName }}
+            secretName: {{ $webhook.certSecretName | default "webhook-server-cert" }}
 {{- with .Values.splunkOperator.volumes }}
 {{- toYaml .| nindent 8 }}
 {{- end }}

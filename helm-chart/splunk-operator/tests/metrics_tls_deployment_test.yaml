@@ -1,0 +1,180 @@
+---
+suite: opt-in metrics TLS deployment
+templates:
+- templates/deployment.yaml
+tests:
+- it: default HTTP has no metrics TLS flags or mount
+  asserts:
+  - equal:
+      path: spec.template.spec.containers[0].args
+      value:
+      - "--leader-elect"
+      - "--pprof=false"
+  - notContains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+      any: true
+  - notContains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: metrics-cert
+      any: true
+- it: explicit false HTTP has no metrics TLS flags or mount
+  set:
+    splunkOperator.metrics.tls.enabled: false
+  asserts:
+  - equal:
+      path: spec.template.spec.containers[0].args
+      value:
+      - "--leader-elect"
+      - "--pprof=false"
+  - notContains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+      any: true
+  - notContains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: metrics-cert
+      any: true
+- it: missing TLS map HTTP has no metrics TLS flags or mount
+  set:
+    splunkOperator.metrics.tls:
+  asserts:
+  - equal:
+      path: spec.template.spec.containers[0].args
+      value:
+      - "--leader-elect"
+      - "--pprof=false"
+  - notContains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+      any: true
+  - notContains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: metrics-cert
+      any: true
+- it: missing metrics map HTTP has no metrics TLS flags or mount
+  set:
+    splunkOperator.metrics:
+  asserts:
+  - equal:
+      path: spec.template.spec.containers[0].args
+      value:
+      - "--leader-elect"
+      - "--pprof=false"
+  - notContains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+      any: true
+  - notContains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: metrics-cert
+      any: true
+- it: TLS uses existing flags and a required whole-directory mount
+  set:
+    splunkOperator.metrics.tls.enabled: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--metrics-secure=true"
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--metrics-cert-path=/tmp/k8s-metrics-server/serving-certs"
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+        secret:
+          defaultMode: 420
+          secretName: splunk-operator-metrics-cert
+  - contains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: metrics-cert
+        mountPath: "/tmp/k8s-metrics-server/serving-certs"
+        readOnly: true
+- it: explicit external metrics material preserves webhook selection
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: external-metrics
+  asserts:
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+        secret:
+          defaultMode: 420
+          secretName: external-metrics
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: webhook-cert
+        secret:
+          defaultMode: 420
+          secretName: webhook-server-cert
+- it: an external metrics Secret name stays a string
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: "true"
+  asserts:
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: metrics-cert
+        secret:
+          defaultMode: 420
+          secretName: "true"
+- it: HTTP with external webhook-only material needs no metrics Secret
+  set:
+    splunkOperator.webhook.useCertManager: false
+    splunkOperator.webhook.certSecretName: external-webhook
+  asserts:
+  - equal:
+      path: spec.template.spec.containers[0].args
+      value:
+      - "--leader-elect"
+      - "--pprof=false"
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: webhook-cert
+        secret:
+          defaultMode: 420
+          secretName: external-webhook
+- it: external ownership requires metrics material only with TLS
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.webhook.useCertManager: false
+  asserts:
+  - failedTemplate:
+      errorPattern: secretName is required
+- it: TLS retains custom staging mounts and security settings
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.volumes:
+    - name: customer
+      emptyDir: {}
+    splunkOperator.volumeMounts:
+    - name: customer
+      mountPath: "/customer"
+  asserts:
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: customer
+        emptyDir: {}
+  - contains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: customer
+        mountPath: "/customer"
+  - equal:
+      path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+      value: true

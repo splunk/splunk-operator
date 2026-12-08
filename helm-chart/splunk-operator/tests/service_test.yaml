@@ -82,3 +82,43 @@ tests:
       - equal:
           path: metadata.annotations["prometheus.io/scrape"]
           value: "true"
+
+  - it: TLS enablement preserves the historical Service port and target
+    set:
+      splunkOperator.metrics.tls.enabled: true
+    asserts:
+      - equal:
+          path: spec.ports[1]
+          value:
+            name: http-metrics
+            port: 8080
+            protocol: TCP
+            targetPort: http-metrics
+
+  - it: custom labels cannot replace the metrics selection identity
+    release:
+      name: intended-release
+    set:
+      splunkOperator.labels:
+        metrics.splunk.com/endpoint: different
+        app.kubernetes.io/instance: different
+        customer: retained
+    asserts:
+      - equal:
+          path: metadata.labels["metrics.splunk.com/endpoint"]
+          value: splunk-operator
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: different
+      - equal:
+          path: metadata.labels.customer
+          value: retained
+
+  - it: custom labels outside the protected selector identity are retained
+    set:
+      splunkOperator.labels:
+        app.kubernetes.io/version: customer-image
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/version"]
+          value: customer-image

@@ -1,4 +1,6 @@
-{{- if or .Values.splunkOperator.clusterWideAccess .Values.splunkOperator.metrics.delegatedAuth.createClusterRBAC }}
+{{- $metrics := .Values.splunkOperator.metrics | default dict -}}
+{{- $delegatedAuth := $metrics.delegatedAuth | default dict -}}
+{{- if or .Values.splunkOperator.clusterWideAccess $delegatedAuth.createClusterRBAC }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
