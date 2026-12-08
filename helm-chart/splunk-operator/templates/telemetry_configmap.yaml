@@ -10,6 +10,6 @@ data:
   status: |
     {
       "lastTransmission": "",
-      "test": {{ .Values.splunkOperator.telemetry.test | quote }},
+      "test": {{ dig "test" true (.Values.splunkOperator.telemetry | default dict) | quote }},
       "sokVersion": {{ .Chart.AppVersion | quote }}
     }

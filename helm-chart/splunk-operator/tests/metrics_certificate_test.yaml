@@ -1,0 +1,75 @@
+---
+suite: metrics certificate ownership
+templates:
+- templates/metrics-certificate.yaml
+tests:
+- it: HTTP creates no metrics Certificate
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: absent old TLS map creates no Certificate
+  set:
+    splunkOperator.metrics.tls:
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: TLS dedicated Certificate has a subject and resolved identities
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.nameOverride: custom
+    namespaceOverride: operator-ns
+    splunkOperator.clusterDomain: example.internal
+  release:
+    namespace: release-ns
+  asserts:
+  - equal:
+      path: metadata.namespace
+      value: operator-ns
+  - equal:
+      path: spec.secretName
+      value: custom-metrics-cert
+  - equal:
+      path: spec.subject.organizations
+      value:
+      - Splunk
+  - equal:
+      path: spec.dnsNames
+      value:
+      - custom-controller-manager-service.operator-ns.svc
+      - custom-controller-manager-service.operator-ns.svc.example.internal
+  - equal:
+      path: spec.issuerRef
+      value:
+        kind: Issuer
+        name: custom-selfsigned-issuer
+- it: external metrics Secret has no competing Certificate
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: external-metrics
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: explicit external sharing has no competing Certificate
+  set:
+    splunkOperator.webhook.useCertManager: false
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: webhook-server-cert
+  asserts:
+  - hasDocuments:
+      count: 0
+
+- it: metrics cannot reuse the chart-managed webhook Secret
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.metrics.tls.secretName: webhook-server-cert
+  asserts:
+  - failedTemplate:
+      errorPattern: metrics TLS Secret must differ from webhook.certSecretName
+
+- it: dedicated metrics ownership cannot collide with the webhook Secret
+  set:
+    splunkOperator.metrics.tls.enabled: true
+    splunkOperator.webhook.certSecretName: splunk-operator-metrics-cert
+  asserts:
+  - failedTemplate:
+      errorPattern: metrics TLS Secret must differ from webhook.certSecretName

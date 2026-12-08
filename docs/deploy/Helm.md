@@ -314,6 +314,48 @@ splunk-operator-controller-manager-545cccf79f-9xpll   2/2     Running   0       
 ```
 The ```helm list``` command can be used to retrieve all deployed releases.
 
+### Upgrading older charts
+
+Charts predating the bundled PostgreSQL controllers have no settings for them in
+their retained values. Helm enables dependencies when their condition flags are
+missing, so the chart requires explicit boolean values for
+`cloudnative-pg.enabled` and `plugin-barman-cloud.enabled`.
+
+Choose the target chart version and look up its operator image:
+
+```sh
+helm show values splunk/splunk-operator --version <TARGET_CHART_VERSION>
+```
+
+Use the full image reference under `splunkOperator.image.repository`, or the
+equivalent image in your registry. Set it explicitly because `--reuse-values`
+can retain an older image that cannot serve the target chart's webhooks or honor
+its metrics reader grants.
+
+Set `cert-manager.enabled` explicitly. Use `false` when cert-manager is managed
+separately or you supply your own webhook certificates. Keep `true` if this
+release already manages cert-manager. To bundle it for the first time, use
+`true` only when the cluster has no cert-manager installation.
+
+This example uses separately managed cert-manager and leaves both PostgreSQL
+controllers disabled:
+
+```sh
+helm upgrade <RELEASE_NAME> splunk/splunk-operator -n <RELEASE_NAMESPACE> \
+  --version <TARGET_CHART_VERSION> \
+  --reuse-values \
+  --set cert-manager.enabled=false \
+  --set-string splunkOperator.image.repository='<COMPATIBLE_OPERATOR_IMAGE>' \
+  --set cloudnative-pg.enabled=false \
+  --set plugin-barman-cloud.enabled=false
+```
+
+If you already use bundled controllers (E.G. PostgreSQL), retain their existing enabled values.
+Missing FIPS and shared PostgreSQL sections default to disabled. Missing metrics,
+profiling and webhook settings follow the compatibility defaults described in
+[Operator metrics](../operate/OperatorMetrics.md#native-tls-and-optional-servicemonitor).
+Existing Service port lists remain unchanged.
+
 By default, the Splunk Operator has cluster-wide access. Let's upgrade the ```splunk-operator-test``` release by revoking cluster-wide access:
 ```
 helm upgrade --set splunkOperator.clusterWideAccess=false splunk-operator-test splunk/splunk-operator -n splunk-operator

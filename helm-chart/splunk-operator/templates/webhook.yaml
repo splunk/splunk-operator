@@ -1,9 +1,10 @@
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
 {{/*
 The webhook serving certificate, issued by cert-manager unless useCertManager is
 false, and the Service fronting the webhook server port. Every
 ValidatingWebhookConfiguration points at this Service.
 */}}
-{{- if .Values.splunkOperator.webhook.useCertManager }}
+{{- if (dig "useCertManager" true $webhook) }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -28,7 +29,7 @@ spec:
   issuerRef:
     kind: Issuer
     name: {{ include "splunk-operator.operator.fullname" . }}-selfsigned-issuer
-  secretName: {{ .Values.splunkOperator.webhook.certSecretName }}
+  secretName: {{ $webhook.certSecretName | default "webhook-server-cert" }}
 ---
 {{- end }}
 apiVersion: v1

@@ -1,4 +1,4 @@
-{{- if .Values.sharedKVService.enabled -}}
+{{- if (.Values.sharedKVService | default dict).enabled -}}
 {{- $namespace := include "splunk-operator.namespace" . -}}
 {{- $name := include "splunk-operator.sharedKVServiceReadinessName" . -}}
 {{- $postgres := include "splunk-operator.sharedKVServicePostgresName" . -}}
