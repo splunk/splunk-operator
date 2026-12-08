@@ -156,7 +156,8 @@ func checkManagerAccess(t *testing.T, ctx context.Context, admin kubernetes.Inte
 		{resource: "serviceaccounts", namespaces: []string{namespace}, verbs: []string{"get", "list", "watch"}, allowed: true},
 		{group: "enterprise.splunk.com", resource: "noahclusters", namespaces: []string{namespace}, verbs: []string{"get", "list", "watch"}, allowed: true},
 		{group: "enterprise.splunk.com", resource: "indexerclusters", subresource: "status", namespaces: []string{namespace}, verbs: []string{"get", "update", "patch"}, allowed: true},
-		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{namespace}, verbs: []string{"get", "create", "update", "delete"}, allowed: true},
+		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{namespace}, verbs: []string{"get", "create", "update"}, allowed: true},
+		{resource: "events", namespaces: []string{namespace}, verbs: []string{"create", "patch"}, allowed: true},
 		{resource: "secrets", namespaces: []string{otherNamespace}, verbs: []string{"get", "list", "watch", "create", "update", "delete"}, allowed: clusterWide},
 		{resource: "serviceaccounts", namespaces: []string{otherNamespace}, verbs: []string{"get", "list", "watch"}, allowed: clusterWide},
 		{group: "enterprise.splunk.com", resource: "noahclusters", namespaces: []string{otherNamespace}, verbs: []string{"get", "list", "watch"}, allowed: clusterWide},
@@ -167,7 +168,11 @@ func checkManagerAccess(t *testing.T, ctx context.Context, admin kubernetes.Inte
 		{group: rbacv1.GroupName, resource: "rolebindings", namespaces: []string{namespace, otherNamespace}, verbs: []string{"create", "patch", "update"}},
 		{group: rbacv1.GroupName, resource: "clusterrolebindings", namespaces: []string{""}, verbs: []string{"create", "patch", "update"}},
 		{resource: "serviceaccounts", subresource: "token", namespaces: []string{namespace, otherNamespace}, verbs: []string{"create"}},
-		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{otherNamespace}, verbs: []string{"get", "create", "update", "delete"}},
+		{resource: "endpoints", namespaces: []string{namespace, otherNamespace}, verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}},
+		{resource: "endpoints", namespaces: []string{metav1.NamespaceAll}, verbs: []string{"list", "watch"}},
+		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{namespace}, verbs: []string{"list", "watch", "patch", "delete"}},
+		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{otherNamespace}, verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}},
+		{group: "coordination.k8s.io", resource: "leases", namespaces: []string{metav1.NamespaceAll}, verbs: []string{"list", "watch"}},
 	}
 	var allows, denials []authorizationv1.ResourceAttributes
 	for _, spec := range checks {
