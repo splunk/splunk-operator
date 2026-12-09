@@ -103,6 +103,11 @@ func (f fixedProof) ResolveBlue(context.Context, *platformv1alpha1.PostgresClust
 	}
 	return f.proof.Blue, nil
 }
+func (f fixedProof) ResolveBlueRecovery(ctx context.Context, parent *platformv1alpha1.PostgresCluster, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (BlueRecoveryRouting, error) {
+	routing, err := f.ResolveBlue(ctx, parent, status)
+	return BlueRecoveryRouting{Current: routing}, err
+}
+
 func (f fixedProof) ResolveBlueAccess(context.Context, *platformv1alpha1.PostgresCluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (map[string]string, error) {
 	if f.failBlue {
 		return nil, errors.New("blue CNPG Cluster unavailable")

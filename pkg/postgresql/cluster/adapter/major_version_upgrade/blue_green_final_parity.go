@@ -115,11 +115,11 @@ func (s *postgresSwitchoverSQL) verifyStreamAt(ctx context.Context, source, targ
 	ready := true
 	for i := range status.DatabaseReplication {
 		r := &status.DatabaseReplication[i]
-		subscription, copyComplete, err := v.subscriptionState(ctx, target, r.DatabaseName, lsn, status.AttemptID)
+		subscription, copyComplete, err := v.subscriptionState(ctx, target, r, lsn, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
-		slots, slotReady, err := v.slotState(ctx, source, r.DatabaseName, lsn, instances, pods, status.AttemptID)
+		slots, slotReady, err := v.slotState(ctx, source, r, lsn, instances, pods, status.AttemptID)
 		if err != nil {
 			return false, err
 		}

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -60,6 +61,12 @@ func ValidateBlueGreenProgress(intent Intent, progress Progress) error {
 		current := intent.State[i]
 		if !MatchesIntent(current, intent) || current.BlueGreen == nil {
 			continue
+		}
+		if CutoverStageOf(current) == CutoverRestored && progress.BlueGreen != nil && progress.BlueGreen.Switchover != nil &&
+			current.BlueGreen.Switchover.Sequence != progress.BlueGreen.Switchover.Sequence {
+			if !RestoredRetryAuthorized(intent.RetryRequestedAt, current) || !sameOptionalTime(intent.RetryRequestedAt, progress.BlueGreen.Switchover.RetryRequestedAt) {
+				return fmt.Errorf("blue/green progress requires the authorized retry request for another switchover window in attempt %q", intent.AttemptID)
+			}
 		}
 		return validateExistingBlueGreenProgress(intent.AttemptID, current.BlueGreen, progress.BlueGreen)
 	}
@@ -152,6 +159,32 @@ func validateExistingBlueGreenProgress(attemptID string, current, proposed *plat
 	// durable attempt state. Persistence preserves it unchanged.
 	if proposed == nil {
 		return nil
+	}
+	if ptr.Deref(current.SubscriptionCreationAuthorized, false) && !ptr.Deref(proposed.SubscriptionCreationAuthorized, false) {
+		return fmt.Errorf("blue/green progress cannot revoke subscription creation authorization for attempt %q", attemptID)
+	}
+	if current.SubscriptionPublisher != nil {
+		if proposed.SubscriptionPublisher == nil || *proposed.SubscriptionPublisher != *current.SubscriptionPublisher {
+			return fmt.Errorf("blue/green progress cannot change the subscription publisher for attempt %q", attemptID)
+		}
+	} else if proposed.SubscriptionPublisher != nil || !ptr.Deref(current.SubscriptionCreationAuthorized, false) && ptr.Deref(proposed.SubscriptionCreationAuthorized, false) {
+		publisher := proposed.SubscriptionPublisher
+		if current.SubscriptionCreationAuthorized == nil || *current.SubscriptionCreationAuthorized ||
+			!ptr.Deref(proposed.SubscriptionCreationAuthorized, false) ||
+			publisher == nil || publisher.Primary == "" || publisher.Timeline <= 0 {
+			return fmt.Errorf("blue/green progress must record subscription authorization together with a valid publisher for attempt %q", attemptID)
+		}
+	}
+	for _, database := range current.DatabaseReplication {
+		if database.Failure == nil {
+			continue
+		}
+		if !slices.ContainsFunc(proposed.DatabaseReplication, func(next platformv1alpha1.BlueGreenDatabaseReplicationStatus) bool {
+			return database.PostgresDatabaseUID == next.PostgresDatabaseUID && database.DatabaseName == next.DatabaseName &&
+				next.Failure != nil && *database.Failure == *next.Failure
+		}) {
+			return fmt.Errorf("blue/green progress cannot remove recorded replication failure for database %q in attempt %q", database.DatabaseName, attemptID)
+		}
 	}
 	if err := validateRebuildClassification(attemptID, current, proposed); err != nil {
 		return err
@@ -256,7 +289,7 @@ func validateExistingBlueGreenProgress(attemptID string, current, proposed *plat
 func validateNextSwitchoverWindow(attemptID string, current *platformv1alpha1.PostgresBlueGreenUpgradeStatus, next *platformv1alpha1.BlueGreenSwitchoverStatus) error {
 	previous := current.Switchover
 	if !isNextSwitchoverSequence(previous.Sequence, next.Sequence) || current.CommitReceipt != nil ||
-		!isValidRetryTiming(previous, next) ||
+		!RestoredPublisherAllowsRetry(current, next.RetryRequestedAt) ||
 		!sameCutoverAccessStatus(previous.BlueGreenCutoverAccessStatus, next.BlueGreenCutoverAccessStatus) {
 		return fmt.Errorf("blue/green progress requires verified blue restoration and a newer retry for another switchover window in attempt %q", attemptID)
 	}
@@ -270,12 +303,6 @@ func validateNextSwitchoverWindow(attemptID string, current *platformv1alpha1.Po
 
 func isNextSwitchoverSequence(previous, next int64) bool {
 	return previous != math.MaxInt64 && next == previous+1
-}
-
-func isValidRetryTiming(previous, next *platformv1alpha1.BlueGreenSwitchoverStatus) bool {
-	return previous.SourceFenceRestoredAt != nil && next.RetryRequestedAt != nil &&
-		next.RetryRequestedAt.After(previous.SourceFenceRestoredAt.Time) &&
-		(previous.RetryRequestedAt == nil || next.RetryRequestedAt.After(previous.RetryRequestedAt.Time))
 }
 
 func sameCutoverAccessStatus(previous, next platformv1alpha1.BlueGreenCutoverAccessStatus) bool {

@@ -23,8 +23,10 @@ import (
 	"fmt"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	"github.com/jackc/pgx/v5"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
+	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	pginfra "github.com/splunk/splunk-operator/pkg/postgresql/shared/infrastructure/postgres"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -60,6 +62,80 @@ func (s *postgresSwitchoverSQL) VerifyOpen(ctx context.Context, cluster *cnpgv1.
 	if err != nil || len(hosts) == 0 {
 		return false, err
 	}
+	return s.verifyOpenOnHosts(ctx, cluster, id, originalRoles, hosts)
+}
+
+// VerifyRestoredBlue proves writable source access even while a standby
+// remains unavailable. Green availability and cutover still use full HA.
+func (s *postgresSwitchoverSQL) VerifyRestoredBlue(ctx context.Context, cluster *cnpgv1.Cluster, id cutoverIdentity, originalRoles []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error) {
+	var open bool
+	var err error
+	if sourceReadyForFailover(cluster) {
+		open, err = s.VerifyOpen(ctx, cluster, id, originalRoles)
+	} else {
+		primary, hostErr := s.restoringPrimaryHost(ctx, cluster)
+		if hostErr != nil || primary == nil {
+			return false, hostErr
+		}
+		open, err = s.verifyOpenOnHosts(ctx, cluster, id, originalRoles, []cutoverInstanceTarget{*primary})
+	}
+	if err != nil || !open {
+		return false, err
+	}
+	return s.verifyRestoredWriteService(ctx, cluster, id.AttemptID)
+}
+
+// Verify the direct write Service published in the access ConfigMap. A
+// writable primary pod can be ready before the Service routes to it.
+func (s *postgresSwitchoverSQL) verifyRestoredWriteService(ctx context.Context, cluster *cnpgv1.Cluster, attemptID string) (bool, error) {
+	if cluster.Status.WriteService == "" {
+		return false, nil
+	}
+	host, err := pgconninfo.ServiceFQDN(cluster.Status.WriteService, cluster.Namespace)
+	if err != nil {
+		return false, err
+	}
+	secret, err := s.roleSecret(ctx, cluster, "postgres")
+	if err != nil {
+		return false, err
+	}
+	identity := cutoverIdentity{Role: "postgres", Password: string(secret.Data["password"]), AttemptID: attemptID}
+	var writable bool
+	err = s.withConn(ctx, cluster, host, "postgres", identity, func(conn pginfra.Conn) error {
+		if err := queryOne(ctx, conn, &writable, cutoverPrimaryWritableSQL); err != nil || !writable {
+			return err
+		}
+		return proveCutoverWritable(ctx, conn)
+	})
+	if err != nil {
+		return false, fmt.Errorf("verifying blue write Service %q: %w", host, err)
+	}
+	return writable, nil
+}
+
+// VerifyRestoredWritePooler uses the published pooler host as the TLS identity.
+// A single statement without named preparation works with each pool mode.
+func (s *postgresSwitchoverSQL) VerifyRestoredWritePooler(ctx context.Context, cluster *cnpgv1.Cluster, host string) (bool, error) {
+	ca, err := clusterServerCA(ctx, s.client, cluster)
+	if err != nil {
+		return false, err
+	}
+	secret, err := s.roleSecret(ctx, cluster, "postgres")
+	if err != nil {
+		return false, err
+	}
+	conn, err := s.connect(ctx, host, "postgres", "postgres", string(secret.Data["password"]), host, ca)
+	if err != nil {
+		return false, err
+	}
+	var writable bool
+	err = withCutoverConn(ctx, conn, func(conn pginfra.Conn) error {
+		return queryOne(ctx, conn, &writable, cutoverPrimaryWritableSQL, pgx.QueryExecModeExec)
+	})
+	return writable, err
+}
+
+func (s *postgresSwitchoverSQL) verifyOpenOnHosts(ctx context.Context, cluster *cnpgv1.Cluster, id cutoverIdentity, originalRoles []platformv1alpha1.BlueGreenRoleLoginStatus, hosts []cutoverInstanceTarget) (bool, error) {
 	databases, err := listManagedDatabases(ctx, s.client, types.NamespacedName{Namespace: s.owner.Namespace, Name: s.owner.Name})
 	if err != nil {
 		return false, err

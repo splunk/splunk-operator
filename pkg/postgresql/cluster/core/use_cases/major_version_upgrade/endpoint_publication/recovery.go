@@ -32,6 +32,37 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+// BlueRecoveryRouting contains the two legitimate ways of publishing the same
+// blue services as standby readiness changes.
+type BlueRecoveryRouting struct {
+	Current           map[string]string
+	AlternateReadOnly map[string]string
+}
+
+func (r BlueRecoveryRouting) matches(data map[string]string) bool {
+	if !pgendpointprotocol.CompleteRouting(r.Current) {
+		return false
+	}
+	if endpointDataMatches(data, r.Current) {
+		return true
+	}
+	if r.AlternateReadOnly == nil || !endpointDataMatches(data, r.AlternateReadOnly) {
+		return false
+	}
+	// Confirm every non-optional routing key still matches current blue.
+	return endpointDataMatches(withCurrentReadOnlyRouting(maps.Clone(data), r.Current), r.Current)
+}
+
+func withCurrentReadOnlyRouting(data, current map[string]string) map[string]string {
+	for _, key := range []string{pgconninfo.KeyClusterROEndpoint, pgconninfo.KeyPoolerROEndpoint} {
+		delete(data, key)
+		if value, present := current[key]; present {
+			data[key] = value
+		}
+	}
+	return data
+}
+
 // ObserveCommit reads the external commit record before any rollback decision.
 // A receipt proves an earlier commit even if that record has since disappeared.
 // Read errors and ambiguous records are deliberately not treated as blue.
@@ -70,11 +101,11 @@ func (c *Coordinator) ObserveCommit(ctx context.Context, key types.NamespacedNam
 		}
 		return true, nil
 	}
-	blue, err := c.proof.ResolveBlue(ctx, parent, bg)
+	blue, err := c.proof.ResolveBlueRecovery(ctx, parent, bg)
 	if err != nil {
 		return false, err
 	}
-	if !endpointDataMatches(cm.Data, blue) {
+	if !canonicalBlueEnvironment(cm, bg) || !blue.matches(cm.Data) {
 		return false, ErrCanonicalMismatch
 	}
 	return false, nil
@@ -167,7 +198,7 @@ func (c *Coordinator) RestoreUncommittedCanonical(ctx context.Context, key types
 		if bg.CommitReceipt != nil || bg.Blue == nil || (bg.Switchover != nil && bg.Switchover.TargetAvailableAt != nil) {
 			return false, ErrCanonicalMismatch
 		}
-		blue, err := c.proof.ResolveBlue(ctx, parent, bg)
+		blue, err := c.proof.ResolveBlueRecovery(ctx, parent, bg)
 		if err != nil {
 			return false, err
 		}
@@ -183,7 +214,7 @@ func (c *Coordinator) RestoreUncommittedCanonical(ctx context.Context, key types
 			if cm.Data == nil {
 				cm.Data = map[string]string{}
 			}
-			maps.Copy(cm.Data, blue)
+			maps.Copy(cm.Data, blue.Current)
 			if err := c.store.CreateConfigMap(ctx, cm); err != nil && !apierrors.IsAlreadyExists(err) {
 				return false, err
 			}
@@ -194,7 +225,7 @@ func (c *Coordinator) RestoreUncommittedCanonical(ctx context.Context, key types
 		if err != nil {
 			return false, err
 		}
-		if !c.canonicalOwnedByParent(parent, cm) || cm.Annotations[pgconninfo.AnnotationActiveEnvironment] == bg.Green.Ref.Name || !endpointDataMatches(cm.Data, blue) {
+		if !c.canonicalOwnedByParent(parent, cm) || !canonicalBlueEnvironment(cm, bg) || !blue.matches(cm.Data) {
 			return false, ErrCanonicalMismatch
 		}
 		// A read that still sees blue does not settle an earlier Update whose
@@ -207,6 +238,9 @@ func (c *Coordinator) RestoreUncommittedCanonical(ctx context.Context, key types
 			cm.Annotations = map[string]string{}
 		}
 		cm.Annotations[pgconninfo.AnnotationSourceRestoreFence] = fence
+		if !endpointDataMatches(cm.Data, blue.Current) {
+			withCurrentReadOnlyRouting(cm.Data, blue.Current)
+		}
 		if err := c.store.UpdateConfigMap(ctx, cm); err != nil {
 			return false, fmt.Errorf("fencing unresolved canonical writes before source restoration: %w", err)
 		}
@@ -215,11 +249,16 @@ func (c *Coordinator) RestoreUncommittedCanonical(ctx context.Context, key types
 			return false, err
 		}
 		if !c.canonicalOwnedByParent(parent, latest) || latest.UID != cm.UID || latest.ResourceVersion == previousVersion ||
-			latest.Annotations[pgconninfo.AnnotationSourceRestoreFence] != fence || latest.Annotations[pgconninfo.AnnotationActiveEnvironment] == bg.Green.Ref.Name || !endpointDataMatches(latest.Data, blue) {
+			latest.Annotations[pgconninfo.AnnotationSourceRestoreFence] != fence || !canonicalBlueEnvironment(latest, bg) || !endpointDataMatches(latest.Data, blue.Current) {
 			return false, ErrCanonicalMismatch
 		}
 		return false, nil
 	})
+}
+
+func canonicalBlueEnvironment(cm *corev1.ConfigMap, bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+	active := cm.Annotations[pgconninfo.AnnotationActiveEnvironment]
+	return active == "" || active == bg.Blue.Ref.Name
 }
 
 func preparedRoutingValid(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {

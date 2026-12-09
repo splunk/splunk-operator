@@ -315,6 +315,7 @@ func TestRestoredSwitchoverRequiresNewRetryBeforeRelatchingDeadline(t *testing.T
 	hba := []string{"host all all 10.0.0.0/8 scram-sha-256"}
 	gate := &platformv1alpha1.BlueGreenGateConsumptionStatus{Generation: 3, ConsumedAt: &started}
 	status.Gates = &platformv1alpha1.BlueGreenGateStatus{Switchover: gate}
+	status.Conditions = append(status.Conditions, metav1.Condition{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: restored})
 	status.Switchover = &platformv1alpha1.BlueGreenSwitchoverStatus{
 		Sequence: 1, StartedAt: &started, SourceFenceRestoredAt: &restored, TimedOutAt: &restored,
 		LatchedTimeout: &metav1.Duration{Duration: time.Minute}, OriginalHBA: &hba,
@@ -356,6 +357,7 @@ func TestExplicitRetryResumesRestoredAttemptWithoutCandidateReplay(t *testing.T)
 	restored := metav1.NewTime(time.Now().Add(-time.Minute))
 	retryAt := metav1.Now()
 	status.Gates = &platformv1alpha1.BlueGreenGateStatus{Switchover: &platformv1alpha1.BlueGreenGateConsumptionStatus{Generation: 3, ConsumedAt: &started}}
+	status.Conditions = append(status.Conditions, metav1.Condition{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: restored})
 	status.Switchover = &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1, StartedAt: &started, SourceFenceRestoredAt: &restored}
 	strategy := mvutypes.MajorUpgradeFlowBlueGreen
 	intent := mvutypes.Intent{AttemptID: status.AttemptID, Strategy: strategy, SourcePgVersion: "17", TargetPgVersion: "18",
@@ -363,6 +365,7 @@ func TestExplicitRetryResumesRestoredAttemptWithoutCandidateReplay(t *testing.T)
 		State: []platformv1alpha1.PostgresMajorUpgradeStatus{{
 			Phase: new(string(mvutypes.Failed)), Strategy: &strategy,
 			SourcePgVersion: new("17"), TargetPgVersion: new("18"), BlueGreen: status,
+			Conditions: []metav1.Condition{{Type: mvutypes.ConditionMajorUpgradeTerminalFailure, Status: metav1.ConditionTrue, LastTransitionTime: restored}},
 		}},
 	}
 	candidate, source, switchover := &countingCandidate{}, &countingPreparer{}, &countingSwitchover{}
@@ -405,6 +408,10 @@ type countingSwitchover struct {
 	calls, revalidations int
 	notReady             bool
 	revalidateErr        error
+}
+
+func (*countingSwitchover) DiagnoseRestoredPublisher(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Outcome, error) {
+	return Outcome{}, nil
 }
 
 func (s *countingSwitchover) RevalidateCandidate(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
@@ -498,6 +505,10 @@ func SwitchoverStarted(intent mvutypes.Intent) bool {
 }
 
 type failedReadSwitchover struct{ cause error }
+
+func (failedReadSwitchover) DiagnoseRestoredPublisher(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Outcome, error) {
+	return Outcome{}, nil
+}
 
 func (failedReadSwitchover) RevalidateCandidate(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
 	return false, nil

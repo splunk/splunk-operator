@@ -505,6 +505,11 @@ func TestCNPGClusterPredicator(t *testing.T) {
 			Instances:      3,
 			ReadyInstances: 3,
 			CurrentPrimary: "pg1-1",
+			TargetPrimary:  "pg1-1",
+			TimelineID:     1,
+			InstancesReportedState: map[cnpgv1.PodName]cnpgv1.InstanceReportedState{
+				"pg1-1": {IsPrimary: true, TimeLineID: 1},
+			},
 		},
 	}
 
@@ -518,6 +523,18 @@ func TestCNPGClusterPredicator(t *testing.T) {
 		{name: "instances change", mutate: func(c *cnpgv1.Cluster) { c.Status.Instances = 4 }, want: true},
 		{name: "ready instances change", mutate: func(c *cnpgv1.Cluster) { c.Status.ReadyInstances = 2 }, want: true},
 		{name: "current primary change", mutate: func(c *cnpgv1.Cluster) { c.Status.CurrentPrimary = "pg1-2" }, want: true},
+		{name: "target primary changes before current primary", mutate: func(c *cnpgv1.Cluster) { c.Status.TargetPrimary = "pg1-2" }, want: true},
+		{name: "timeline changes with the same primary", mutate: func(c *cnpgv1.Cluster) {
+			c.Status.TimelineID++
+			c.Status.InstancesReportedState["pg1-1"] = cnpgv1.InstanceReportedState{IsPrimary: true, TimeLineID: c.Status.TimelineID}
+		}, want: true},
+		{name: "reported primary becomes ambiguous", mutate: func(c *cnpgv1.Cluster) {
+			c.Status.InstancesReportedState["pg1-2"] = cnpgv1.InstanceReportedState{IsPrimary: true, TimeLineID: 2}
+		}, want: true},
+		{name: "unrelated instance report changes", mutate: func(c *cnpgv1.Cluster) {
+			c.Status.InstancesReportedState["pg1-2"] = cnpgv1.InstanceReportedState{TimeLineID: 2}
+		}, want: false},
+
 		{name: "resizing pvc added", mutate: func(c *cnpgv1.Cluster) { c.Status.ResizingPVC = []string{"pg1-1"} }, want: true},
 		{name: "resizing pvc count reduced", mutate: func(c *cnpgv1.Cluster) { c.Status.ResizingPVC = []string{"pg1-1", "pg1-2"} }, want: true},
 		{

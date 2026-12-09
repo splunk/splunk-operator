@@ -249,12 +249,13 @@ func TestSourceSlotReadinessRequiresRunningNativeSettingsOnEveryInstance(t *test
 				connections[instance] = conn
 				return conn, nil
 			}}
-			proofs, ready, err := v.slotState(t.Context(), source, "orders", "0/16B6C50", instances, pods, "legacy")
+			const attempt = "s2-verifier-test"
+			proofs, ready, err := v.slotState(t.Context(), source, &platformv1alpha1.BlueGreenDatabaseReplicationStatus{DatabaseName: "orders"}, "0/16B6C50", instances, pods, attempt)
 			require.NoError(t, err)
 			assert.Equal(t, pendingInstance == "", ready)
 			require.Len(t, proofs, 2)
 			for _, proof := range proofs {
-				assert.Equal(t, replicationSlotName("orders", "orders"), proof.SlotName)
+				assert.Equal(t, attemptReplicationSlotName("orders", "orders", attempt), proof.SlotName)
 				assert.Equal(t, proof.ReplicaName != pendingInstance, *proof.Valid)
 				if proof.ReplicaName == pendingInstance {
 					require.NotNil(t, proof.Failure)
@@ -297,10 +298,13 @@ func TestSubscriptionStateRequiresRunningCaughtUpApplyWorkerAndEveryTableCopied(
 			verifier.connect = func(context.Context, string, string, string, string, []byte) (pginfra.Conn, error) {
 				return subscriptionStateConn{applyErrors: test.applyErrors, applyWorker: test.applyWorker, caughtUp: test.caughtUp, tablesCopied: test.tablesCopied, t: t}, nil
 			}
-			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50", "legacy")
+			replication := &platformv1alpha1.BlueGreenDatabaseReplicationStatus{DatabaseName: "orders"}
+			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, replication, "0/16B6C50", "legacy")
 			if test.applyErrors > 0 {
 				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
-				assert.ErrorContains(t, err, "transport", "an aggregate worker error must not be represented as proof of a conflict")
+				require.NotNil(t, replication.Failure)
+				assert.Equal(t, err.Error(), *replication.Failure)
+				assert.ErrorContains(t, err, "without enough detail to prove replication continuity")
 				report := mvutypes.ReportFromError(err)
 				assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, report.Reason)
 				assert.False(t, report.Retry)
