@@ -245,11 +245,11 @@ func (v *postgresCandidateVerifier) VerifyReplication(ctx context.Context, sourc
 		if !found {
 			return false, fmt.Errorf("%w: no candidate replication status for database %q", mvutypes.ErrUpgradeFlowFailed, database.name)
 		}
-		subscriptionReady, copyComplete, err := v.subscriptionState(ctx, target, database.name, sourceLSN, status.AttemptID)
+		subscriptionReady, copyComplete, err := v.subscriptionState(ctx, target, &status.DatabaseReplication[index], sourceLSN, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
-		slots, slotsReady, err := v.slotState(ctx, source, database.name, sourceLSN, healthy, pods, status.AttemptID)
+		slots, slotsReady, err := v.slotState(ctx, source, &status.DatabaseReplication[index], sourceLSN, healthy, pods, status.AttemptID)
 		if err != nil {
 			return false, err
 		}
@@ -336,10 +336,19 @@ func (v *postgresCandidateVerifier) healthySourcePods(ctx context.Context, sourc
 	return healthyInstancePods(ctx, v.client, source)
 }
 
+type replicationIntegrityFailure struct {
+	reason string
+}
+
+func (e *replicationIntegrityFailure) Error() string { return e.reason }
+
+func (*replicationIntegrityFailure) Unwrap() error { return mvutypes.ErrCandidateInvalid }
+
 const subscriptionApplyErrorsSQL = `SELECT COALESCE((SELECT stats.apply_error_count FROM pg_catalog.pg_stat_subscription_stats stats
   JOIN pg_catalog.pg_subscription sub ON sub.oid = stats.subid WHERE sub.subname = $1), 0)`
 
-func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, target *cnpgv1.Cluster, database, sourceLSN string, attempt string) (bool, bool, error) {
+func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, target *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN, attempt string) (bool, bool, error) {
+	database := replication.DatabaseName
 	conn, err := v.connectTarget(ctx, target, database)
 	if err != nil {
 		return false, false, err
@@ -357,13 +366,19 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
 )`, name, slotName, sourceLSN); err != nil {
 		return false, false, fmt.Errorf("checking green subscription %q: %w", name, err)
 	}
-	// The counter includes transport failures and conflicts; reconnect cannot prove safe reuse.
+	// PostgreSQL exposes an aggregate count, without the error kind. Neither
+	// a conflict nor a worker disconnect can be proved harmless from it.
 	var applyErrors int64
 	if err := queryOne(ctx, conn, &applyErrors, subscriptionApplyErrorsSQL, name); err != nil {
 		return false, false, fmt.Errorf("checking green subscription %q apply errors: %w", name, err)
 	}
 	if applyErrors > 0 {
-		return false, false, fmt.Errorf("%w: green subscription %q reported %d apply-worker errors (transport or conflict)", mvutypes.ErrCandidateInvalid, name, applyErrors)
+		failure := &replicationIntegrityFailure{
+			reason: fmt.Sprintf("green subscription %q reported %d apply errors without enough detail to prove replication continuity", name, applyErrors),
+		}
+		replication.Failure = new(failure.Error())
+		replication.SubscriptionHealthy = new(false)
+		return false, false, failure
 	}
 	var copyComplete bool
 	if err := queryOne(ctx, conn, &copyComplete, `SELECT NOT EXISTS (
@@ -381,7 +396,8 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
 	return subscriptionHealthy, copyComplete, nil
 }
 
-func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv1.Cluster, database, sourceLSN string, healthy []string, pods map[string]corev1.Pod, attempt string) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, error) {
+func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN string, healthy []string, pods map[string]corev1.Pod, attempt string) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, error) {
+	database := replication.DatabaseName
 	slotName := attemptReplicationSlotName(v.logicalName, database, attempt)
 	result := make([]platformv1alpha1.BlueGreenReplicaSlotStatus, 0, len(healthy))
 	standbySlots := make([]string, 0, max(len(healthy)-1, 0))
@@ -399,12 +415,26 @@ func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv
 	for _, instance := range healthy {
 		pod := pods[instance]
 		state, settingsReady, err := v.observeReplicaSlot(ctx, source, pod, database, slotName, sourceLSN, standbySlots)
+		replica := platformv1alpha1.BlueGreenReplicaSlotStatus{
+			ReplicaName: instance, ReplicaUID: string(pod.UID), SlotName: slotName, VerifiedAt: new(metav1.Now()),
+		}
+		// A successfully scanned invalidation survives a late cursor or
+		// connection error. A failed scan returns no slot observation.
+		if state.invalidation != "" && state.invalidation != "missing" {
+			failure := &replicationIntegrityFailure{
+				reason: fmt.Sprintf("blue logical slot %q on %q is invalidated: %s", slotName, instance, state.invalidation),
+			}
+			replication.Failure = new(failure.Error())
+			replication.SlotHealthy = new(false)
+			replica.Valid, replica.Failure = new(false), replication.Failure
+			replication.ReplicaSlots = append(result, replica)
+			return replication.ReplicaSlots, false, failure
+		}
 		if err != nil {
 			return result, false, err
 		}
 		valid := settingsReady && logicalSlotReady(state, instance == source.Status.CurrentPrimary)
-		now := metav1.Now()
-		replica := platformv1alpha1.BlueGreenReplicaSlotStatus{ReplicaName: instance, ReplicaUID: string(pod.UID), SlotName: slotName, Valid: new(valid), VerifiedAt: &now}
+		replica.Valid = new(valid)
 		if !valid {
 			failure := replicaSlotFailure(settingsReady, instance == source.Status.CurrentPrimary)
 			replica.Failure = &failure
@@ -431,9 +461,6 @@ func (v *postgresCandidateVerifier) observeReplicaSlot(ctx context.Context, sour
 	})
 	if err != nil {
 		return state, false, fmt.Errorf("checking blue logical slot %q on %q: %w", slotName, pod.Name, err)
-	}
-	if state.invalidation != "" && state.invalidation != "missing" {
-		return state, false, fmt.Errorf("%w: blue logical slot %q on %q is invalidated: %s", mvutypes.ErrCandidateInvalid, slotName, pod.Name, state.invalidation)
 	}
 	return state, settingsReady, nil
 }

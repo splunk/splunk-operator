@@ -17,10 +17,12 @@ limitations under the License.
 package majorupgradeadapter
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -168,6 +170,8 @@ func TestIntegrityFailureRacingCanonicalCommitIsNeverClassified(t *testing.T) {
 func TestRestoredWindowReportMatchesRebuildClassification(t *testing.T) {
 	now := metav1.Now()
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1, SourceFenceRestoredAt: &now}}
+	assert.Equal(t, mvutypes.ReasonSourcePublisherPending, restoredWindowReport(status).Reason)
+	status.Conditions = []metav1.Condition{{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: now}}
 	report := restoredWindowReport(status)
 	assert.Equal(t, "SwitchoverFailed", report.Reason)
 	assert.Contains(t, report.Message, "newer retry timestamp")
@@ -180,4 +184,203 @@ func TestRestoredWindowReportMatchesRebuildClassification(t *testing.T) {
 	assert.Equal(t, string(mvutypes.Failed), report.Phase)
 	assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, report.Reason, "a rebuild must not be advertised as retryable")
 	assert.NotContains(t, report.Message, "retry timestamp")
+}
+
+func TestControlledSourcePromotionRestoresBlueAndRequiresRebuild(t *testing.T) {
+	f := newCutoverFixture(t)
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.FenceVerifiedAt != nil
+	})
+
+	blue := new(cnpgv1.Cluster)
+	require.NoError(t, f.runtime.reader.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "blue"}, blue))
+	blue.Status.CurrentPrimary = "blue-2"
+	blue.Status.TargetPrimary = "blue-2"
+	blue.Status.TimelineID = 2
+	blue.Status.InstancesReportedState = map[cnpgv1.PodName]cnpgv1.InstanceReportedState{
+		"blue-1": {TimeLineID: 1},
+		"blue-2": {IsPrimary: true, TimeLineID: 2},
+	}
+	require.NoError(t, f.runtime.client.Update(t.Context(), blue))
+
+	_, err := f.step()
+	require.NoError(t, err)
+	status := f.status()
+	require.NotNil(t, status.RebuildRequired, "a confirmed promotion invalidates this candidate even if parity would report success")
+	assert.Contains(t, *status.RebuildRequired, "blue-1")
+	assert.Contains(t, *status.RebuildRequired, "blue-2")
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.SourceFenceRestoredAt != nil
+	})
+	assert.Contains(t, f.calls, "restore-blue")
+	assert.NotContains(t, f.calls, "open-green")
+	assert.Zero(t, f.endpoints.commits)
+	assert.Nil(t, f.status().CommitReceipt)
+}
+
+// reportTestPublisher models the CNPG status after reconciling the current primary.
+func reportTestPublisher(source *cnpgv1.Cluster, primary string, timeline int) {
+	source.Status.CurrentPrimary = primary
+	source.Status.TargetPrimary = primary
+	source.Status.TimelineID = timeline
+	source.Status.InstancesReportedState = map[cnpgv1.PodName]cnpgv1.InstanceReportedState{
+		cnpgv1.PodName(primary): {IsPrimary: true, TimeLineID: timeline},
+	}
+}
+
+func TestUnresolvedPublisherKeepsTheExistingWindowUntilDeadline(t *testing.T) {
+	f := newCutoverFixture(t)
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.FenceVerifiedAt != nil
+	})
+	before := f.status().Switchover.DeepCopy()
+	blue := new(cnpgv1.Cluster)
+	require.NoError(t, f.runtime.reader.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "blue"}, blue))
+	blue.Status.TargetPrimary = "blue-2"
+	require.NoError(t, f.runtime.client.Update(t.Context(), blue))
+
+	f.calls = nil
+	outcome, err := f.step()
+	require.NoError(t, err)
+	require.Equal(t, mvutypes.ReasonSourcePublisherPending, outcome.Report.Reason)
+	require.Equal(t, before, f.status().Switchover)
+	require.Empty(t, f.calls)
+
+	f.clock = before.DeadlineAt.Add(time.Second)
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.SourceFenceRestoredAt != nil
+	})
+	require.NotNil(t, f.status().Switchover.TimedOutAt)
+	require.Nil(t, f.status().RebuildRequired)
+	require.Zero(t, f.endpoints.commits)
+	assert.Contains(t, f.calls, "restore-blue", "source restoration must not wait for a publisher observation")
+}
+
+func TestRetryAfterRestorationRechecksPublisherBeforeFencing(t *testing.T) {
+	f := timedOutFixture(t)
+	before := f.status().Switchover.DeepCopy()
+	blue := new(cnpgv1.Cluster)
+	require.NoError(t, f.runtime.reader.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "blue"}, blue))
+	reportTestPublisher(blue, "blue-2", 2)
+	require.NoError(t, f.runtime.client.Update(t.Context(), blue))
+
+	status := f.status()
+	ready, err := f.runtime.RevalidateCandidate(t.Context(), mvutypes.Intent{AttemptID: status.AttemptID}, status)
+	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+	assert.False(t, ready)
+	assert.Equal(t, before, f.status().Switchover)
+	assert.Empty(t, f.calls)
+	assert.Zero(t, f.endpoints.commits)
+}
+
+func TestPublisherVerificationDistinguishesPendingFromLostBinding(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		timeline *int
+		change   func(*cnpgv1.ClusterStatus)
+		want     error
+	}{
+		{name: "unchanged publisher", timeline: new(1)},
+		{name: "missing binding", want: mvutypes.ErrCandidateInvalid},
+		{name: "malformed binding", timeline: new(0), want: mvutypes.ErrCandidateInvalid},
+		{name: "same primary on a new timeline", timeline: new(2), want: mvutypes.ErrCandidateInvalid},
+		{name: "target primary differs", timeline: new(1), want: mvutypes.ErrSourcePublisherPending,
+			change: func(s *cnpgv1.ClusterStatus) { s.TargetPrimary = "blue-2" }},
+		{name: "timeline observation is stale", timeline: new(1), want: mvutypes.ErrSourcePublisherPending,
+			change: func(s *cnpgv1.ClusterStatus) { s.TimelineID++ }},
+		{name: "no reported primary", timeline: new(1), want: mvutypes.ErrSourcePublisherPending,
+			change: func(s *cnpgv1.ClusterStatus) { s.InstancesReportedState = nil }},
+		{name: "multiple reported primaries", timeline: new(1), want: mvutypes.ErrSourcePublisherPending,
+			change: func(s *cnpgv1.ClusterStatus) {
+				s.InstancesReportedState["blue-2"] = cnpgv1.InstanceReportedState{IsPrimary: true, TimeLineID: 2}
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blue := new(cnpgv1.Cluster)
+			reportTestPublisher(blue, "blue-1", 1)
+			if test.change != nil {
+				test.change(&blue.Status)
+			}
+			status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{SubscriptionCreationAuthorized: new(true)}
+			if test.timeline != nil {
+				status.SubscriptionPublisher = &platformv1alpha1.BlueGreenPublisherStatus{Primary: "blue-1", Timeline: *test.timeline}
+			}
+			require.ErrorIs(t, verifySourcePublisher(blue, status), test.want)
+		})
+	}
+}
+
+func TestMissingGreenRequiresRebuildAfterRestoringBlue(t *testing.T) {
+	f := newCutoverFixture(t)
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.FenceVerifiedAt != nil
+	})
+	require.NoError(t, f.runtime.client.Delete(t.Context(), &cnpgv1.Cluster{Name: "green", Namespace: f.runtime.key.Namespace}))
+
+	outcome, err := f.step()
+	require.NoError(t, err)
+	require.Equal(t, string(mvutypes.SwitchingOver), outcome.Report.Phase)
+	require.NotNil(t, outcome.BlueGreen.RebuildRequired)
+	require.Nil(t, outcome.BlueGreen.Switchover.SourceFenceRestoredAt)
+	assert.Contains(t, *outcome.BlueGreen.RebuildRequired, "recorded green CNPG Cluster is missing")
+
+	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+		return bg.Switchover.SourceFenceRestoredAt != nil
+	})
+	outcome, err = f.step()
+	require.NoError(t, err)
+	assert.Contains(t, f.calls, "restore-blue")
+	assert.Zero(t, f.endpoints.commits)
+	assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, outcome.Report.Reason)
+}
+
+type cutoverApplyErrorSQL struct {
+	cutoverSQL
+	applyError func(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error
+}
+
+func (sql cutoverApplyErrorSQL) VerifyFinalParity(ctx context.Context, _, _ *cnpgv1.Cluster, _ []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, _ cutoverIdentity) (bool, error) {
+	return false, sql.applyError(ctx, status)
+}
+
+func (sql cutoverApplyErrorSQL) VerifyCandidateCatchUp(ctx context.Context, _, _ *cnpgv1.Cluster, _ []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, _ cutoverIdentity) (bool, error) {
+	return false, sql.applyError(ctx, status)
+}
+
+func TestCutoverReplicationApplyErrorPrefersConfirmedPublisherChange(t *testing.T) {
+	for _, scenario := range []string{"final parity", "retry catch-up"} {
+		t.Run(scenario, func(t *testing.T) {
+			var f *cutoverFixture
+			if scenario == "final parity" {
+				f = newCutoverFixture(t)
+				f.until(func(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+					return status.Switchover.FinalBlueLSN != nil
+				})
+			} else {
+				f = timedOutFixture(t)
+			}
+			f.runtime.sql = cutoverApplyErrorSQL{cutoverSQL: f.sql, applyError: func(ctx context.Context, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+				blue := new(cnpgv1.Cluster)
+				require.NoError(t, f.runtime.client.Get(ctx, client.ObjectKey{Namespace: f.runtime.key.Namespace, Name: "blue"}, blue))
+				reportTestPublisher(blue, "blue-2", 2)
+				require.NoError(t, f.runtime.client.Update(ctx, blue))
+				failure := &replicationIntegrityFailure{reason: "green subscription orders reported 1 apply errors"}
+				status.DatabaseReplication[0].Failure = new(failure.Error())
+				return failure
+			}}
+			if scenario == "final parity" {
+				_, err := f.step()
+				require.NoError(t, err)
+				require.NotNil(t, f.status().RebuildRequired)
+				require.Contains(t, *f.status().RebuildRequired, "blue-1 (timeline 1) to blue-2 (timeline 2)")
+				require.Zero(t, f.endpoints.commits)
+			} else {
+				ready, err := f.runtime.RevalidateCandidate(t.Context(), mvutypes.Intent{}, f.status())
+				require.False(t, ready)
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				require.ErrorContains(t, err, "blue-1 (timeline 1) to blue-2 (timeline 2)")
+				require.NotContains(t, f.calls, "apply-fence")
+			}
+		})
+	}
 }

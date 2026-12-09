@@ -86,13 +86,22 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		}
 		return reconcileCutoverHandoff(ctx, rc, parent, stage, class, merged, configErr, newRoleSweeper, customMetricsFactory)
 	}
-	if parent.DeletionTimestamp == nil && mvutypes.ClusterCleanupPending(parent) {
-		result, cleanupErr := reconcileEnvironmentCleanup(ctx, rc, parent)
+	cleanup := mvutypes.ClusterCleanupPending(parent)
+	diagnose := mvutypes.MonitorRestoredSource(latest)
+	deferMutatingUpgrade := cleanup || diagnose && mvutypes.RestoredPublisherDiagnosisPending(latest.BlueGreen)
+	if cleanup || diagnose {
+		var result ctrl.Result
+		var followUpErr error
+		if cleanup {
+			result, followUpErr = reconcileEnvironmentCleanup(ctx, rc, parent)
+		} else {
+			result, followUpErr = reconcileRestoredPublisher(ctx, rc, parent)
+		}
 		if err := refreshCutoverParent(ctx, rc.APIReader, parent); err != nil {
-			return result, errors.Join(cleanupErr, err)
+			return result, errors.Join(followUpErr, err)
 		}
 		ordinary := *rc
-		if rc.UseCaseRegistryProvider != nil {
+		if deferMutatingUpgrade && rc.UseCaseRegistryProvider != nil {
 			ordinary.UseCaseRegistryProvider = func(key types.NamespacedName, cluster *platformv1alpha1.PostgresCluster, config *MergedConfig) map[string]usecases.Factory {
 				registry := maps.Clone(rc.UseCaseRegistryProvider(key, cluster, config))
 				delete(registry, mvutypes.UseCaseName)
@@ -100,9 +109,31 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 			}
 		}
 		ordinaryResult, ordinaryErr := reconcileOrdinaryCluster(ctx, &ordinary, parent, newRoleSweeper, backupBackend, customMetricsFactory, recoveryBackend)
-		return soonerRequeue(result, ordinaryResult), errors.Join(cleanupErr, ordinaryErr)
+		return soonerRequeue(result, ordinaryResult), errors.Join(followUpErr, ordinaryErr)
 	}
 	return reconcileOrdinaryCluster(ctx, rc, parent, newRoleSweeper, backupBackend, customMetricsFactory, recoveryBackend)
+}
+
+func reconcileRestoredPublisher(ctx context.Context, rc *ReconcileContext, parent *platformv1alpha1.PostgresCluster) (ctrl.Result, error) {
+	if rc.UseCaseRegistryProvider == nil {
+		return ctrl.Result{}, fmt.Errorf("restored publisher check requires its use case registry")
+	}
+	factory := rc.UseCaseRegistryProvider(client.ObjectKeyFromObject(parent), parent, nil)[mvutypes.UseCaseName]
+	if factory == nil {
+		return ctrl.Result{}, fmt.Errorf("restored publisher check use case is unavailable")
+	}
+	runtime, err := factory()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	diagnoser, ok := runtime.(interface {
+		DiagnoseRestoredPublisher(context.Context) (reconciliationtypes.Report, error)
+	})
+	if !ok {
+		return ctrl.Result{}, fmt.Errorf("restored publisher check runtime is unavailable")
+	}
+	report, err := diagnoser.DiagnoseRestoredPublisher(ctx)
+	return resultFromUseCaseReport(&report), err
 }
 
 func reconcileEnvironmentCleanup(ctx context.Context, rc *ReconcileContext, parent *platformv1alpha1.PostgresCluster) (ctrl.Result, error) {

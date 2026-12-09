@@ -119,7 +119,8 @@ func HasBlueGreenConfigurationFreeze(entries []platformv1alpha1.PostgresMajorUpg
 	return false
 }
 
-func RetryRequestedAfterTerminalFailure(retryRequestedAt *metav1.Time, entry platformv1alpha1.PostgresMajorUpgradeStatus) bool {
+// RetryRequestUnconsumed rejects requests at or before the durable retry receipt.
+func RetryRequestUnconsumed(retryRequestedAt *metav1.Time, entry platformv1alpha1.PostgresMajorUpgradeStatus) bool {
 	if retryRequestedAt == nil {
 		return false
 	}
@@ -132,6 +133,14 @@ func RetryRequestedAfterTerminalFailure(retryRequestedAt *metav1.Time, entry pla
 				return false
 			}
 		}
+	}
+
+	return true
+}
+
+func RetryRequestedAfterTerminalFailure(retryRequestedAt *metav1.Time, entry platformv1alpha1.PostgresMajorUpgradeStatus) bool {
+	if !RetryRequestUnconsumed(retryRequestedAt, entry) {
+		return false
 	}
 
 	for _, condition := range entry.Conditions {

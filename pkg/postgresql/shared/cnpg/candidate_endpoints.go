@@ -18,12 +18,12 @@ package cnpg
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -200,18 +200,48 @@ func validateCandidatePoolerService(ctx context.Context, reader client.Reader, g
 	if err != nil {
 		return err
 	}
-	service, err := readCandidateService(ctx, reader, green.Namespace, name, ref, poolerServiceExpectation(name))
+	ready, err := poolerEndpointReady(ctx, reader, pooler, ref)
 	if err != nil {
-		return fmt.Errorf("candidate %s Pooler Service: %w", strings.ToUpper(string(side)), err)
-	}
-	ready, err := PoolerDeploymentReady(ctx, reader, pooler, service)
-	if err != nil {
-		return err
+		return fmt.Errorf("candidate Pooler: %w", err)
 	}
 	if !ready {
 		return fmt.Errorf("candidate Pooler %s Deployment is not ready", name)
 	}
 	return nil
+}
+
+// PublishedWritePoolerReady checks that the published host belongs to the
+// parent's read-write pooler for this environment, with an available rollout.
+func PublishedWritePoolerReady(ctx context.Context, reader client.Reader, parent *platformv1alpha1.PostgresCluster, cluster *cnpgv1.Cluster, host string) (bool, error) {
+	if reader == nil || parent == nil || parent.UID == "" || cluster == nil || cluster.Namespace != parent.Namespace {
+		return false, fmt.Errorf("published write pooler requires its parent and CNPG Cluster")
+	}
+	name := fmt.Sprintf(poolerServiceNameTemplate, cluster.Name, "rw")
+	expectedHost, err := pgconninfo.ServiceFQDN(name, cluster.Namespace)
+	if err != nil {
+		return false, err
+	}
+	if host != expectedHost {
+		return false, fmt.Errorf("published write pooler host does not match blue")
+	}
+	pooler, err := readCandidatePooler(ctx, reader, cluster.Namespace, name, cluster.Name, cnpgv1.PoolerTypeRW)
+	if err != nil {
+		return false, err
+	}
+	owner := metav1.GetControllerOf(pooler)
+	if owner == nil || owner.UID != parent.UID || owner.Name != parent.Name || owner.Kind != "PostgresCluster" ||
+		owner.APIVersion != platformv1alpha1.GroupVersion.String() {
+		return false, fmt.Errorf("published write pooler is not controlled by the PostgresCluster")
+	}
+	return poolerEndpointReady(ctx, reader, pooler, nil)
+}
+
+func poolerEndpointReady(ctx context.Context, reader client.Reader, pooler *cnpgv1.Pooler, ref *corev1.ObjectReference) (bool, error) {
+	service, err := readCandidateService(ctx, reader, pooler.Namespace, pooler.Name, ref, poolerServiceExpectation(pooler.Name))
+	if err != nil {
+		return false, err
+	}
+	return PoolerDeploymentReady(ctx, reader, pooler, service)
 }
 
 func validateCandidateServiceSpec(service *corev1.Service, namespace, name string, ref *corev1.ObjectReference, expectation candidateServiceExpectation) error {

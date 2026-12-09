@@ -2125,6 +2125,22 @@ spec:
                             SubscriptionCreationAuthorized is false for new attempts until a status
                             write authorizes creating subscriptions. Omission identifies legacy attempts.
                           type: boolean
+                        subscriptionPublisher:
+                          description: |-
+                            SubscriptionPublisher identifies the blue primary and timeline authorized
+                            to seed this attempt's logical subscriptions. It is recorded together with
+                            SubscriptionCreationAuthorized and is immutable for the attempt.
+                          properties:
+                            primary:
+                              minLength: 1
+                              type: string
+                            timeline:
+                              minimum: 1
+                              type: integer
+                          required:
+                          - primary
+                          - timeline
+                          type: object
                         switchover:
                           description: Switchover records the latched timeout and
                             the durable handoff milestones.

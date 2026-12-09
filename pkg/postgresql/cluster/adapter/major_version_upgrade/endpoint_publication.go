@@ -28,8 +28,18 @@ func NewEndpointCoordinator(writer client.Client, reader client.Reader) (*endpoi
 		return nil, fmt.Errorf("endpoint coordinator requires a writer and reader")
 	}
 	return endpointpublication.NewCoordinator(&EndpointCoordinatorStore{Writer: writer, Reader: reader}, &EndpointProofResolver{Reader: reader},
-		func(_ context.Context, _ *platformv1alpha1.PostgresCluster, bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus, now time.Time) error {
-			return mvutypes.AuthorizeCutoverCommit(bg, now)
+		func(ctx context.Context, parent *platformv1alpha1.PostgresCluster, bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus, now time.Time) error {
+			if err := mvutypes.AuthorizeCutoverCommit(bg, now); err != nil {
+				return err
+			}
+			bounded, cancel := context.WithDeadline(ctx, bg.Switchover.DeadlineAt.Time)
+			defer cancel()
+			// This is the last publisher observation before the ConfigMap CAS.
+			// CNPG status updates and routing writes are independent.
+			if err := verifyBoundPublisher(bounded, reader, parent, bg); err != nil {
+				return err
+			}
+			return bounded.Err()
 		}, time.Now)
 }
 
@@ -118,17 +128,48 @@ func (r *EndpointProofResolver) ResolveBlue(ctx context.Context, parent *platfor
 	if blue.UID != bg.Blue.Ref.UID {
 		return nil, fmt.Errorf("blue CNPG Cluster UID changed")
 	}
-	var pooler pgcnpg.PoolerAvailability
-	if parent.Status.ConnectionPoolerStatus != nil && parent.Status.ConnectionPoolerStatus.Enabled {
-		pooler.Enabled = true
-		pooler.RWReady = parent.Status.ConnectionPoolerStatus.ReadWriteEnabled
-		pooler.ROReady = parent.Status.ConnectionPoolerStatus.ReadOnlyEnabled
+	return blueRouting(blue, bluePoolerAvailability(parent), blue.Status.ReadyInstances)
+}
+
+func bluePoolerAvailability(parent *platformv1alpha1.PostgresCluster) pgcnpg.PoolerAvailability {
+	if pooler := parent.Status.ConnectionPoolerStatus; pooler != nil && pooler.Enabled {
+		return pgcnpg.PoolerAvailability{Enabled: true, RWReady: pooler.ReadWriteEnabled, ROReady: pooler.ReadOnlyEnabled}
 	}
-	endpoints, err := pgcnpg.ResolveConnectionEndpoints(blue.Name, parent.Namespace, blue.Status.WriteService, blue.Status.ReadService, blue.Status.ReadyInstances, pooler)
+	return pgcnpg.PoolerAvailability{}
+}
+
+func blueRouting(blue *cnpgv1.Cluster, pooler pgcnpg.PoolerAvailability, readyInstances int) (map[string]string, error) {
+	endpoints, err := pgcnpg.ResolveConnectionEndpoints(blue.Name, blue.Namespace, blue.Status.WriteService, blue.Status.ReadService, readyInstances, pooler)
 	if err != nil {
 		return nil, err
 	}
 	return pgconninfo.RoutingData(endpoints)
+}
+
+// ResolveBlueRecovery also recognizes the previous read-only endpoint
+// projection while the same blue cluster gains or loses a ready standby.
+func (r *EndpointProofResolver) ResolveBlueRecovery(ctx context.Context, parent *platformv1alpha1.PostgresCluster, bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (endpointpublication.BlueRecoveryRouting, error) {
+	if r == nil || r.Reader == nil || parent == nil || bg == nil {
+		return endpointpublication.BlueRecoveryRouting{}, fmt.Errorf("blue CNPG Cluster identity and API reader are required")
+	}
+	blue, err := readCutoverEnvironment(ctx, r.Reader, parent, bg.Blue)
+	if err != nil {
+		return endpointpublication.BlueRecoveryRouting{}, err
+	}
+	pooler := bluePoolerAvailability(parent)
+	routing, err := blueRouting(blue, pooler, blue.Status.ReadyInstances)
+	if err != nil {
+		return endpointpublication.BlueRecoveryRouting{}, err
+	}
+	recovery := endpointpublication.BlueRecoveryRouting{Current: routing}
+	if blue.Status.ReadyInstances >= pgcnpg.MinInstancesForReadOnly {
+		recovery.AlternateReadOnly, err = blueRouting(blue, pooler, pgcnpg.MinInstancesForReadOnly-1)
+		return recovery, err
+	}
+	if blue.Status.ReadService != "" {
+		recovery.AlternateReadOnly, err = blueRouting(blue, pooler, pgcnpg.MinInstancesForReadOnly)
+	}
+	return recovery, err
 }
 
 func (s *EndpointCoordinatorStore) ReadParent(ctx context.Context, key types.NamespacedName) (*platformv1alpha1.PostgresCluster, error) {

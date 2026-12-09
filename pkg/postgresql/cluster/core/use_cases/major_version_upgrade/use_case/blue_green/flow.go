@@ -47,6 +47,9 @@ type CandidatePreparer interface {
 // Switchover advances a Candidate Ready attempt through its guarded production
 // handoff. It is invoked only after candidate readiness has been verified.
 type Switchover interface {
+	// DiagnoseRestoredPublisher checks publisher continuity after blue access
+	// has been durably restored. It performs no application or SQL writes.
+	DiagnoseRestoredPublisher(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Outcome, error)
 	AdvanceSwitchover(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Outcome, error)
 	// RevalidateCandidate re-proves Candidate Ready before another window.
 	RevalidateCandidate(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error)
@@ -154,11 +157,26 @@ func (f Flow) advance(ctx context.Context, intent mvutypes.Intent) (Outcome, err
 		if status.Gates == nil || status.Gates.Switchover == nil || status.Gates.Switchover.ConsumedAt == nil {
 			return Outcome{BlueGreen: status}, errors.Join(mvutypes.ErrInvalidUpgradeIntent, errors.New("a restored interruption window requires its original consumed switchover gate"))
 		}
-		if intent.RetryRequestedAt == nil || !intent.RetryRequestedAt.After(status.Switchover.SourceFenceRestoredAt.Time) ||
-			status.Switchover.RetryRequestedAt != nil && !intent.RetryRequestedAt.After(status.Switchover.RetryRequestedAt.Time) {
+		if mvutypes.RestoredPublisherDiagnosisPending(status) {
+			if f.switchover == nil {
+				return Outcome{BlueGreen: status}, fmt.Errorf("%w: blue/green publisher diagnosis is not configured", mvutypes.ErrUpgradeFlowFailed)
+			}
+			return f.switchover.DiagnoseRestoredPublisher(ctx, status)
+		}
+		if mvutypes.BlueGreenRebuildRequired(status) {
+			return Outcome{BlueGreen: status, Report: reconciliationTypes.Report{
+				Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed), Reason: mvutypes.ReasonCandidateRebuildRequired,
+				Message: *status.RebuildRequired + ". " + mvutypes.ReportFromError(mvutypes.ErrCandidateInvalid).Message,
+			}}, nil
+		}
+		entry := mvutypes.LatestAttempt(intent.State)
+		if !mvutypes.MatchesIntent(*entry, intent) || !mvutypes.RestoredRetryAuthorized(intent.RetryRequestedAt, *entry) {
+			if f.phase == mvutypes.Upgrading {
+				return Outcome{BlueGreen: status, Report: mvutypes.RetryRequestChangedReport()}, nil
+			}
 			return Outcome{BlueGreen: status, Report: reconciliationTypes.Report{
 				Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed), Reason: "SwitchoverFailed",
-				Message: "Blue access is restored; another interruption requires a newer explicit retry timestamp.",
+				Message: "Direct blue write access is restored. Submit a newer retry timestamp to open another switchover window.",
 			}}, nil
 		}
 		return f.revalidateRestoredCandidate(ctx, intent, status)
@@ -245,7 +263,11 @@ func (f Flow) checkCandidate(ctx context.Context, intent mvutypes.Intent) (*plat
 // candidateFailureOutcome classifies a candidate preparation or revalidation
 // failure as pending, retryable, or terminal.
 func candidateFailureOutcome(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, intent mvutypes.Intent, err error) (Outcome, error) {
-	if errors.Is(err, mvutypes.ErrCandidatePluginPending) {
+	if errors.Is(err, mvutypes.ErrSourcePublisherPending) && mvutypes.CutoverStageOfStatus(status) == mvutypes.CutoverRestored {
+		mvutypes.MarkRestoredPublisherPending(status, metav1.Now())
+		return Outcome{BlueGreen: status, Report: mvutypes.RestoredPublisherPendingReport()}, nil
+	}
+	if errors.Is(err, mvutypes.ErrCandidatePluginPending) || errors.Is(err, mvutypes.ErrSourcePublisherPending) {
 		return Outcome{BlueGreen: status, Report: mvutypes.ReportFromError(err)}, nil
 	}
 	if sourcePreparationRetryable(err) {
@@ -261,12 +283,6 @@ func candidateFailureOutcome(status *platformv1alpha1.PostgresBlueGreenUpgradeSt
 // again. Once control bootstrap was authorized, its SQL overlay may exist
 // even without StartedAt. Resume and verify it through the attempt identity.
 func (f Flow) revalidateRestoredCandidate(ctx context.Context, intent mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Outcome, error) {
-	if mvutypes.BlueGreenRebuildRequired(status) {
-		return Outcome{BlueGreen: status, Report: reconciliationTypes.Report{
-			Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed), Reason: mvutypes.ReasonCandidateRebuildRequired,
-			Message: *status.RebuildRequired + ". " + mvutypes.ReportFromError(mvutypes.ErrCandidateInvalid).Message,
-		}}, nil
-	}
 	if status.Switchover.StartedAt == nil && status.Switchover.ControlIdentity == nil {
 		status, ready, outcome, err := f.checkCandidate(ctx, intent)
 		if !ready {
@@ -296,9 +312,7 @@ func beginSwitchover(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, in
 	}
 	status = status.DeepCopy()
 	if previous := status.Switchover; previous != nil && previous.SourceFenceRestoredAt != nil {
-		if status.CommitReceipt != nil || intent.RetryRequestedAt == nil ||
-			!intent.RetryRequestedAt.After(previous.SourceFenceRestoredAt.Time) ||
-			previous.RetryRequestedAt != nil && !intent.RetryRequestedAt.After(previous.RetryRequestedAt.Time) {
+		if !mvutypes.RestoredPublisherAllowsRetry(status, intent.RetryRequestedAt) {
 			return Outcome{BlueGreen: status}, errors.Join(mvutypes.ErrInvalidUpgradeIntent, errors.New("another switchover requires verified blue restoration and a newer explicit retry request"))
 		}
 		if previous.Sequence == math.MaxInt64 {
