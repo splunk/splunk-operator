@@ -125,8 +125,8 @@ func (s *ClusterStateStore) GetMajorUpgradeStatus(ctx context.Context) ([]platfo
 
 // UpdateMajorUpgradeStatus binds the merge decision to the parent resource
 // version being written. A concurrent coordinator status write causes the
-// merge to run again against its durable result rather than replacing it.
-func (s *ClusterStateStore) UpdateMajorUpgradeStatus(ctx context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
+// merge to run again with status and annotations from the same parent snapshot.
+func (s *ClusterStateStore) UpdateMajorUpgradeStatus(ctx context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus, map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
 	if update == nil {
 		return fmt.Errorf("major upgrade status update is not configured")
 	}
@@ -135,7 +135,7 @@ func (s *ClusterStateStore) UpdateMajorUpgradeStatus(ctx context.Context, update
 		if err != nil {
 			return err
 		}
-		entries, err := update(cluster.Status.PostgresMajorUpgradeStatus)
+		entries, err := update(cluster.Status.PostgresMajorUpgradeStatus, cluster.Annotations)
 		if err != nil {
 			return err
 		}

@@ -63,6 +63,7 @@ type Proof struct {
 type ProofResolver interface {
 	Resolve(context.Context, *platformv1alpha1.PostgresCluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (Proof, error)
 	ResolveBlue(context.Context, *platformv1alpha1.PostgresCluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (map[string]string, error)
+	ResolveBlueRecovery(context.Context, *platformv1alpha1.PostgresCluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (BlueRecoveryRouting, error)
 	ResolveBlueAccess(context.Context, *platformv1alpha1.PostgresCluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (map[string]string, error)
 }
 

@@ -80,22 +80,19 @@ func observedInstancePods(ctx context.Context, reader client.Reader, cluster *cn
 			}
 			return nil, nil, fmt.Errorf("%w: reading CNPG instance %q: %w", mvutypes.ErrUpgradeFlowPending, name, err)
 		}
-		owner := metav1.GetControllerOf(pod)
-		if pod.UID == "" || pod.Name != name || pod.Namespace != cluster.Namespace || pod.Labels["cnpg.io/cluster"] != cluster.Name ||
-			owner == nil || owner.UID != cluster.UID || owner.Name != cluster.Name || owner.Kind != "Cluster" || owner.APIVersion != cnpgv1.SchemeGroupVersion.String() {
+		if !ownedCNPGInstance(cluster, pod, name) {
 			return nil, nil, fmt.Errorf("%w: CNPG instance %q does not belong to the recorded environment", mvutypes.ErrUpgradeFlowFailed, name)
 		}
-		if !retained && (!pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning || !instancePodReady(pod)) {
+		if !retained && !readyCNPGInstance(pod) {
 			return nil, nil, fmt.Errorf("%w: CNPG instance %q is not currently ready", mvutypes.ErrUpgradeFlowPending, name)
 		}
 		if retained && pod.Status.PodIP == "" {
 			continue
 		}
-		address, err := netip.ParseAddr(pod.Status.PodIP)
-		if err != nil || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		address, valid := cnpgInstanceAddress(pod)
+		if !valid {
 			return nil, nil, fmt.Errorf("%w: CNPG instance %q has no valid direct address", mvutypes.ErrUpgradeFlowPending, name)
 		}
-		address = address.Unmap()
 		if previous, found := addresses[address]; found {
 			return nil, nil, fmt.Errorf("%w: CNPG instances %q and %q share a direct address", mvutypes.ErrUpgradeFlowFailed, previous, name)
 		}
@@ -104,6 +101,41 @@ func observedInstancePods(ctx context.Context, reader client.Reader, cluster *cn
 		observed = append(observed, name)
 	}
 	return observed, pods, nil
+}
+
+func ownedCNPGInstance(cluster *cnpgv1.Cluster, pod *corev1.Pod, name string) bool {
+	owner := metav1.GetControllerOf(pod)
+	return pod.UID != "" && pod.Name == name && pod.Namespace == cluster.Namespace && pod.Labels["cnpg.io/cluster"] == cluster.Name &&
+		owner != nil && owner.UID == cluster.UID && owner.Name == cluster.Name && owner.Kind == "Cluster" && owner.APIVersion == cnpgv1.SchemeGroupVersion.String()
+}
+
+func readyCNPGInstance(pod *corev1.Pod) bool {
+	return pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning && instancePodReady(pod)
+}
+
+func cnpgInstanceAddress(pod *corev1.Pod) (netip.Addr, bool) {
+	address, err := netip.ParseAddr(pod.Status.PodIP)
+	address = address.Unmap()
+	return address, err == nil && !address.IsUnspecified() && !address.IsLoopback() && !address.IsMulticast()
+}
+
+func (s *postgresSwitchoverSQL) restoringPrimaryHost(ctx context.Context, cluster *cnpgv1.Cluster) (*cutoverInstanceTarget, error) {
+	name := cluster.Status.CurrentPrimary
+	if name == "" || !slices.Contains(cluster.Status.InstancesStatus[cnpgv1.PodHealthy], name) {
+		return nil, nil
+	}
+	pod := new(corev1.Pod)
+	if err := s.client.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, pod); err != nil {
+		return nil, fmt.Errorf("reading the primary during blue restoration: %w", err)
+	}
+	if !ownedCNPGInstance(cluster, pod, name) {
+		return nil, fmt.Errorf("%w: current primary %q does not belong to the recorded blue environment", mvutypes.ErrUpgradeFlowFailed, name)
+	}
+	address, valid := cnpgInstanceAddress(pod)
+	if !readyCNPGInstance(pod) || !valid {
+		return nil, nil
+	}
+	return &cutoverInstanceTarget{name: name, address: address.String()}, nil
 }
 
 func instancePodReady(pod *corev1.Pod) bool {

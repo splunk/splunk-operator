@@ -35,6 +35,10 @@ import (
 
 type matrixSwitchover struct{ advances, revalidations int }
 
+func (*matrixSwitchover) DiagnoseRestoredPublisher(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
+	return bluegreen.Outcome{}, nil
+}
+
 func (s *matrixSwitchover) AdvanceSwitchover(_ context.Context, _ mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
 	s.advances++
 	phase := mvutypes.SwitchingOver
@@ -73,7 +77,9 @@ func matrixStatus(state string) (mvutypes.Status, *platformv1alpha1.PostgresBlue
 			Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1, StartedAt: at(2 * time.Second),
 				TargetAvailableAt: at(4 * time.Second), EndpointPublicationEventRef: &corev1.ObjectReference{Name: "event"}}}
 	case "restored window":
-		return mvutypes.Failed, &platformv1alpha1.PostgresBlueGreenUpgradeStatus{SourcePreparation: prepared, Green: green, Gates: consumed,
+		return mvutypes.Failed, &platformv1alpha1.PostgresBlueGreenUpgradeStatus{
+			Conditions:        []metav1.Condition{{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: *at(4 * time.Second)}},
+			SourcePreparation: prepared, Green: green, Gates: consumed,
 			Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1, StartedAt: at(2 * time.Second), SourceFenceRestoredAt: at(3 * time.Second)}}
 	case "candidate failure":
 		return mvutypes.Failed, &platformv1alpha1.PostgresBlueGreenUpgradeStatus{SourcePreparation: prepared}

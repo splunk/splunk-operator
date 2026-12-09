@@ -184,6 +184,10 @@ func TestCandidateCatchUpUsesFrozenCatalogsAndAllSourceSlots(t *testing.T) {
 
 func TestRevalidationResumesPartialBootstrapWithProductionVerifier(t *testing.T) {
 	sql, blue, green, db, status, _, model := candidateCatchUpSQLFixture(t)
+	reportTestPublisher(blue, blue.Status.CurrentPrimary, 1)
+	status.SubscriptionCreationAuthorized = new(true)
+	status.SubscriptionPublisher = &platformv1alpha1.BlueGreenPublisherStatus{Primary: blue.Status.CurrentPrimary, Timeline: 1}
+	green.Labels = map[string]string{blueGreenAttemptLabel: status.AttemptID}
 	green.Status.WriteService = green.GetServiceReadWriteName()
 	status.CandidateEndpoints = &platformv1alpha1.BlueGreenCandidateEndpointsStatus{DirectService: serviceReference(createCandidateDirectServices(t, sql.client, green))}
 	status.CommitReceipt = nil
@@ -238,4 +242,135 @@ func TestRevalidationResumesPartialBootstrapWithProductionVerifier(t *testing.T)
 	assert.Equal(t, int64(1), status.Switchover.Sequence)
 	require.NoError(t, sql.client.Get(t.Context(), client.ObjectKeyFromObject(green), green))
 	assert.True(t, accessMatches(green, status, sideGreen, fenceApplied))
+}
+
+func TestCandidateApplyFailureRefreshesPublisherBeforeClassification(t *testing.T) {
+	for _, scenario := range []string{"same publisher", "confirmed promotion", "pending promotion"} {
+		t.Run(scenario, func(t *testing.T) {
+			sql, blue, green, database, status, _, _ := candidateCatchUpSQLFixture(t)
+			require.True(t, sourceReadyForFailover(blue))
+			reportTestPublisher(blue, blue.Status.CurrentPrimary, 1)
+			require.NoError(t, sql.client.Update(t.Context(), blue))
+			status.SubscriptionCreationAuthorized = new(true)
+			status.SubscriptionPublisher = &platformv1alpha1.BlueGreenPublisherStatus{Primary: blue.Status.CurrentPrimary, Timeline: 1}
+			verifier := newPostgresCandidateVerifier(sql.client, sql.logicalName, sql.owner)
+			verifier.connectEnvironment = func(ctx context.Context, cluster *cnpgv1.Cluster, _, _ string) (pginfra.Conn, error) {
+				if cluster.UID == blue.UID {
+					return &cutoverSQLTestConn{query: func(string, []any) ([][]any, error) {
+						return [][]any{{"0/16B6C50"}}, nil
+					}}, nil
+				}
+				current := blue.DeepCopy()
+				switch scenario {
+				case "confirmed promotion":
+					reportTestPublisher(current, "orders-blue-2", 2)
+				case "pending promotion":
+					current.Status.TargetPrimary = "orders-blue-2"
+				}
+				require.NoError(t, sql.client.Update(ctx, current))
+				return subscriptionStateConn{applyErrors: 1, t: t}, nil
+			}
+			preparer := &BlueGreenCandidatePreparer{client: sql.client, key: client.ObjectKeyFromObject(sql.owner), verifier: verifier}
+			err := preparer.verifyCandidateReplication(t.Context(), blue, green, []declaredDatabase{database}, status)
+			require.NotNil(t, status.DatabaseReplication[0].Failure)
+			assert.Contains(t, *status.DatabaseReplication[0].Failure, "reported 1 apply errors")
+			switch scenario {
+			case "confirmed promotion":
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, err, "orders-blue-1 (timeline 1) to orders-blue-2 (timeline 2)")
+			case "pending promotion":
+				require.ErrorIs(t, err, mvutypes.ErrSourcePublisherPending)
+				// A restart reuses the saved evidence even if PostgreSQL statistics reset.
+				reloadedAttempt := status.DeepCopy()
+				require.ErrorIs(t, recordedReplicationFailure(reloadedAttempt), mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, recordedReplicationFailure(reloadedAttempt), "reported 1 apply errors")
+			default:
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, err, "reported 1 apply errors")
+			}
+		})
+	}
+}
+
+type failedSlotClose struct {
+	pginfra.Conn
+}
+
+func (failedSlotClose) Close(context.Context) error {
+	return errors.New("closing the slot connection after a disconnect")
+}
+
+func TestCandidateSlotInvalidationRefreshesPublisherBeforeClassification(t *testing.T) {
+	for _, scenario := range []string{"same publisher", "confirmed promotion", "pending promotion"} {
+		t.Run(scenario, func(t *testing.T) {
+			sql, blue, green, database, status, _, _ := candidateCatchUpSQLFixture(t)
+			require.True(t, sourceReadyForFailover(blue))
+			reportTestPublisher(blue, blue.Status.CurrentPrimary, 1)
+			require.NoError(t, sql.client.Update(t.Context(), blue))
+			status.SubscriptionCreationAuthorized = new(true)
+			status.SubscriptionPublisher = &platformv1alpha1.BlueGreenPublisherStatus{Primary: blue.Status.CurrentPrimary, Timeline: 1}
+			status.DatabaseReplication[0].SlotHealthy = new(true)
+
+			verifier := newPostgresCandidateVerifier(sql.client, sql.logicalName, sql.owner)
+			verifier.connectEnvironment = func(ctx context.Context, cluster *cnpgv1.Cluster, host, _ string) (pginfra.Conn, error) {
+				switch {
+				case cluster.UID == green.UID:
+					return subscriptionStateConn{applyWorker: true, caughtUp: true, tablesCopied: true, t: t}, nil
+				case !strings.HasPrefix(host, "10.0.0."):
+					return &cutoverSQLTestConn{query: func(string, []any) ([][]any, error) {
+						return [][]any{{"0/16B6C50"}}, nil
+					}}, nil
+				default:
+					conn := &cutoverSQLTestConn{query: func(query string, _ []any) ([][]any, error) {
+						if strings.Contains(query, "current_setting('hot_standby_feedback')") {
+							return [][]any{{true}}, nil
+						}
+						require.Contains(t, query, "pg_replication_slots")
+						current := blue.DeepCopy()
+						switch scenario {
+						case "confirmed promotion":
+							reportTestPublisher(current, "orders-blue-2", 2)
+						case "pending promotion":
+							current.Status.TargetPrimary = "orders-blue-2"
+						}
+						require.NoError(t, sql.client.Update(ctx, current))
+						return [][]any{{true, true, "wal_removed", true, false, false, true}}, nil
+					}}
+					if scenario == "pending promotion" {
+						conn.rowError = func(query string, _ []any) error {
+							if strings.Contains(query, "pg_replication_slots") {
+								return errors.New("slot cursor disconnected after returning its row")
+							}
+							return nil
+						}
+						return conn, nil
+					}
+					// Other cases fail during connection close.
+					return failedSlotClose{Conn: conn}, nil
+				}
+			}
+			preparer := &BlueGreenCandidatePreparer{client: sql.client, key: client.ObjectKeyFromObject(sql.owner), verifier: verifier}
+			err := preparer.verifyCandidateReplication(t.Context(), blue, green, []declaredDatabase{database}, status)
+			replication := status.DatabaseReplication[0]
+			require.NotNil(t, replication.Failure)
+			assert.Contains(t, *replication.Failure, "invalidated: wal_removed")
+			assert.Equal(t, new(false), replication.SlotHealthy)
+			require.Len(t, replication.ReplicaSlots, 1)
+			assert.Equal(t, new(false), replication.ReplicaSlots[0].Valid)
+			assert.Equal(t, replication.Failure, replication.ReplicaSlots[0].Failure)
+			switch scenario {
+			case "confirmed promotion":
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, err, "orders-blue-1 (timeline 1) to orders-blue-2 (timeline 2)")
+			case "pending promotion":
+				require.ErrorIs(t, err, mvutypes.ErrSourcePublisherPending)
+				reloadedAttempt := status.DeepCopy()
+				require.ErrorIs(t, recordedReplicationFailure(reloadedAttempt), mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, recordedReplicationFailure(reloadedAttempt), "invalidated: wal_removed")
+			default:
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.ErrorContains(t, err, "invalidated: wal_removed")
+			}
+		})
+	}
 }

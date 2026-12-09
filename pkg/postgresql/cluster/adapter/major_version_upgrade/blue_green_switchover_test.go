@@ -127,12 +127,14 @@ func newCutoverFixture(t *testing.T) *cutoverFixture {
 	green.Name, green.UID = "green", "green-uid"
 	green.Spec.SuperuserSecret = &cnpgv1.LocalObjectReference{Name: "green-superuser"}
 	green.Labels = map[string]string{blueGreenAttemptLabel: "attempt"}
+	reportTestPublisher(blue, "blue-1", 1)
 	green.Status.Phase, green.Status.ReadyInstances, green.Status.WriteService = cnpgv1.PhaseHealthy, 1, green.GetServiceReadWriteName()
 	child := &platformv1alpha1.PostgresDatabase{Name: "orders-database", Namespace: parent.Namespace, UID: "database-uid", Generation: 1,
 		Spec: platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: parent.Name}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "orders"}}}}
 	strategy := mvutypes.MajorUpgradeFlowBlueGreen
 	now := metav1.NewTime(f.clock)
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt",
+		SubscriptionCreationAuthorized: new(true), SubscriptionPublisher: &platformv1alpha1.BlueGreenPublisherStatus{Primary: "blue-1", Timeline: 1},
 		Blue:                &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: blue.Name, Namespace: blue.Namespace, UID: blue.UID}},
 		Green:               &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: green.Name, Namespace: green.Namespace, UID: green.UID}},
 		Gates:               &platformv1alpha1.BlueGreenGateStatus{Switchover: &platformv1alpha1.BlueGreenGateConsumptionStatus{Generation: parent.Generation, ConsumedAt: &now}},
@@ -199,7 +201,14 @@ func (f *cutoverFixture) step() (bluegreen.Outcome, error) {
 	require.NoError(f.t, f.runtime.reader.Get(f.t.Context(), f.runtime.key, parent))
 	intent := mvutypes.Intent{Strategy: mvutypes.MajorUpgradeFlowBlueGreen, SourcePgVersion: "17", TargetPgVersion: "18", AttemptID: "attempt", Generation: parent.Generation,
 		SwitchoverTimeout: time.Minute, State: parent.Status.PostgresMajorUpgradeStatus}
-	outcome, err := f.runtime.AdvanceSwitchover(f.t.Context(), intent, parent.Status.PostgresMajorUpgradeStatus[0].BlueGreen)
+	status := parent.Status.PostgresMajorUpgradeStatus[0].BlueGreen.DeepCopy()
+	var outcome bluegreen.Outcome
+	var err error
+	if mvutypes.RestoredPublisherDiagnosisPending(status) {
+		outcome, err = f.runtime.DiagnoseRestoredPublisher(f.t.Context(), status)
+	} else {
+		outcome, err = f.runtime.AdvanceSwitchover(f.t.Context(), intent, status)
+	}
 	if outcome.BlueGreen != nil {
 		store := NewMajorUpgradeStateStore(newTestClusterStateStore(f.t, f.runtime.client, f.runtime.key))
 		require.NoError(f.t, progressError(store.SaveMajorUpgradeProgress(f.t.Context(), intent, mvutypes.Progress{BlueGreen: outcome.BlueGreen, Report: outcome.Report})))
@@ -369,6 +378,10 @@ func (s *cutoverSQLFake) RemoveGuards(context.Context, *cnpgv1.Cluster, []declar
 	s.f.calls = append(s.f.calls, "remove-guards")
 	s.guardsAbsent = true
 	return nil
+}
+
+func (*cutoverSQLFake) VerifyRestoredWritePooler(context.Context, *cnpgv1.Cluster, string) (bool, error) {
+	return true, nil
 }
 
 func (s *cutoverSQLFake) VerifyTargetDurability(context.Context, *cnpgv1.Cluster, cutoverIdentity) (bool, error) {
@@ -684,12 +697,22 @@ func (r *cutoverFailOnceReader) Get(ctx context.Context, key client.ObjectKey, o
 
 func (f *cutoverFixture) retryRestoredWindow() {
 	f.t.Helper()
+	if mvutypes.RestoredPublisherDiagnosisPending(f.status()) {
+		_, err := f.step()
+		require.NoError(f.t, err)
+	}
 	parent := new(platformv1alpha1.PostgresCluster)
 	require.NoError(f.t, f.runtime.reader.Get(f.t.Context(), f.runtime.key, parent))
-	f.clock = f.clock.Add(time.Second)
-	retryAt := metav1.NewTime(f.clock)
-	intent := mvutypes.Intent{Strategy: mvutypes.MajorUpgradeFlowBlueGreen, SourcePgVersion: "17", TargetPgVersion: "18", AttemptID: "attempt", Generation: parent.Generation, RetryRequestedAt: &retryAt, State: parent.Status.PostgresMajorUpgradeStatus}
-	outcome, err := bluegreen.New(mvutypes.Scheduled, nil, f.candidate, f.runtime).Advance(f.t.Context(), intent)
+	phase := mvutypes.Status(*parent.Status.PostgresMajorUpgradeStatus[0].Phase)
+	if phase == mvutypes.Failed {
+		f.clock = f.clock.Add(time.Second)
+		parent.Annotations = map[string]string{mvutypes.AnnotationMajorUpgradeRetryAt: f.clock.Format(time.RFC3339Nano)}
+		require.NoError(f.t, f.runtime.client.Update(f.t.Context(), parent))
+	}
+	request, err := retryRequestedAt(parent.Annotations)
+	require.NoError(f.t, err)
+	intent := mvutypes.Intent{Strategy: mvutypes.MajorUpgradeFlowBlueGreen, SourcePgVersion: "17", TargetPgVersion: "18", AttemptID: "attempt", Generation: parent.Generation, RetryRequestedAt: request, State: parent.Status.PostgresMajorUpgradeStatus}
+	outcome, err := bluegreen.New(phase, nil, f.candidate, f.runtime).Advance(f.t.Context(), intent)
 	require.NoError(f.t, err)
 	store := NewMajorUpgradeStateStore(newTestClusterStateStore(f.t, f.runtime.client, f.runtime.key))
 	require.NoError(f.t, progressError(store.SaveMajorUpgradeProgress(f.t.Context(), intent, mvutypes.Progress{BlueGreen: outcome.BlueGreen, Report: outcome.Report})))

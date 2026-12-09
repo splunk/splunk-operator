@@ -45,6 +45,8 @@ func timedOutFixture(t *testing.T) *cutoverFixture {
 	f.until(func(bg *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
 		return bg.Switchover.SourceFenceRestoredAt != nil
 	})
+	_, err := f.step()
+	require.NoError(t, err)
 	f.calls = nil
 	return f
 }

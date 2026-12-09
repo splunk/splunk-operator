@@ -97,17 +97,37 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 		status.Blue.Ref.Name == "" || status.SourceConfigurationFingerprint == nil {
 		return status, fmt.Errorf("%w: completed blue/green source preparation is required before creating green", mvutypes.ErrUpgradeFlowFailed)
 	}
-	source := &cnpgv1.Cluster{}
-	sourceKey := types.NamespacedName{Namespace: status.Blue.Ref.Namespace, Name: status.Blue.Ref.Name}
-	if sourceKey.Namespace == "" {
-		sourceKey.Namespace = p.key.Namespace
+	source, err := p.readPreparedSource(ctx, status.Blue.Ref)
+	if err != nil {
+		return status, err
 	}
-	if err := p.client.Get(ctx, sourceKey, source); err != nil {
-		return status, fmt.Errorf("reading prepared blue CNPG Cluster: %w", err)
+
+	candidate := new(cnpgv1.Cluster)
+	candidateKey := types.NamespacedName{Namespace: p.key.Namespace, Name: candidateClusterName(p.key.Name, intent.AttemptID)}
+	err = p.client.Get(ctx, candidateKey, candidate)
+	candidateExists := err == nil
+	// A missing authorization on an old attempt cannot prove replication
+	// never started. It must already have a publisher binding to continue.
+	creationAuthorized := status.SubscriptionCreationAuthorized == nil || *status.SubscriptionCreationAuthorized
+	switch {
+	case err == nil:
+		if err := p.validateCandidateIdentity(candidate, status); err != nil {
+			return status, err
+		}
+		if creationAuthorized {
+			if err := verifySourcePublisher(source, status); err != nil {
+				return status, err
+			}
+			if err := recordedReplicationFailure(status); err != nil {
+				return status, err
+			}
+		}
+	case !apierrors.IsNotFound(err):
+		return status, fmt.Errorf("reading green CNPG Cluster: %w", err)
+	case status.Green != nil || creationAuthorized:
+		return status, fmt.Errorf("%w: recorded green CNPG Cluster %q is missing", mvutypes.ErrCandidateInvalid, candidateKey.Name)
 	}
-	if status.Blue.Ref.UID != "" && source.UID != status.Blue.Ref.UID {
-		return status, fmt.Errorf("%w: prepared blue CNPG Cluster UID changed", mvutypes.ErrCandidateInvalid)
-	}
+
 	databases, err := listManagedDatabases(ctx, p.client, p.key)
 	if err != nil {
 		return status, err
@@ -135,23 +155,13 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 		}
 	}
 
-	candidate := &cnpgv1.Cluster{}
-	err = p.client.Get(ctx, client.ObjectKeyFromObject(desired), candidate)
-	if apierrors.IsNotFound(err) {
+	if !candidateExists {
 		if err := p.client.Create(ctx, desired); err != nil {
 			return status, fmt.Errorf("creating green CNPG Cluster: %w", err)
 		}
 		candidate = desired
-	} else if err != nil {
-		return status, fmt.Errorf("reading green CNPG Cluster: %w", err)
-	} else if err := p.validateCandidate(candidate, desired, source, intent.AttemptID); err != nil {
+	} else if err := p.validateCandidate(candidate, desired, source); err != nil {
 		return status, err
-	}
-
-	if status.Green != nil && (status.Green.Ref.Name != candidate.Name ||
-		status.Green.Ref.Namespace != candidate.Namespace ||
-		(status.Green.Ref.UID != "" && status.Green.Ref.UID != candidate.UID)) {
-		return status, fmt.Errorf("%w: recorded green CNPG Cluster does not match this attempt", mvutypes.ErrCandidateInvalid)
 	}
 	status.Green = &platformv1alpha1.BlueGreenEnvironmentStatus{
 		Ref: corev1.ObjectReference{
@@ -167,9 +177,23 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	if err := p.verifier.VerifyAndGuard(ctx, candidate, databases, status); err != nil {
 		return status, err
 	}
-	if status.SubscriptionCreationAuthorized != nil && !*status.SubscriptionCreationAuthorized {
+	// Schema and guard verification can overlap a CNPG promotion. Refresh
+	// blue at the boundary that binds or starts replication.
+	publisherSource, err := p.readPreparedSource(ctx, status.Blue.Ref)
+	if err != nil {
+		return status, err
+	}
+	if !creationAuthorized {
+		publisher, err := observeSourcePublisher(publisherSource)
+		if err != nil {
+			return status, err
+		}
+		status.SubscriptionPublisher = &publisher
 		status.SubscriptionCreationAuthorized = new(true)
 		return status, fmt.Errorf("%w: recording subscription creation authorization", mvutypes.ErrUpgradeFlowPending)
+	}
+	if err := verifySourcePublisher(publisherSource, status); err != nil {
+		return status, err
 	}
 	subscriptionsReady, err := p.reconcileSubscriptions(ctx, candidate, databases, intent.AttemptID, status)
 	if err != nil {
@@ -192,14 +216,59 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	if !endpointsReady {
 		return status, fmt.Errorf("%w: waiting for green candidate endpoints", mvutypes.ErrUpgradeFlowPending)
 	}
-	replicationReady, err := p.verifier.VerifyReplication(ctx, source, candidate, databases, status)
+	return status, p.verifyCandidateReplication(ctx, publisherSource, candidate, databases, status)
+}
+
+func (p *BlueGreenCandidatePreparer) verifyCandidateReplication(ctx context.Context, source, candidate *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	ready, err := p.verifier.VerifyReplication(ctx, source, candidate, databases, status)
+	readSource := func(ctx context.Context) (*cnpgv1.Cluster, error) {
+		return p.readPreparedSource(ctx, status.Blue.Ref)
+	}
 	if err != nil {
-		return status, err
+		return classifyReplicationIntegrityFailure(ctx, status, err, readSource)
 	}
-	if !replicationReady {
-		return status, fmt.Errorf("%w: waiting for green initial-copy and logical-slot verification", mvutypes.ErrUpgradeFlowPending)
+	if !ready {
+		return fmt.Errorf("%w: waiting for green initial-copy and logical-slot verification", mvutypes.ErrUpgradeFlowPending)
 	}
-	return status, nil
+	return refreshSourcePublisher(ctx, status, readSource)
+}
+
+// A replication integrity failure stays actionable while the operator is
+// waiting for a consistent publisher report, including across restarts.
+func recordedReplicationFailure(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	for _, database := range status.DatabaseReplication {
+		if database.Failure != nil {
+			return fmt.Errorf("%w: %s", mvutypes.ErrCandidateInvalid, *database.Failure)
+		}
+	}
+	return nil
+}
+
+func (p *BlueGreenCandidatePreparer) readPreparedSource(ctx context.Context, reference corev1.ObjectReference) (*cnpgv1.Cluster, error) {
+	source := new(cnpgv1.Cluster)
+	key := types.NamespacedName{Namespace: reference.Namespace, Name: reference.Name}
+	if key.Namespace == "" {
+		key.Namespace = p.key.Namespace
+	}
+	if err := p.client.Get(ctx, key, source); err != nil {
+		return nil, fmt.Errorf("reading prepared blue CNPG Cluster: %w", err)
+	}
+	if source.DeletionTimestamp != nil || reference.UID != "" && source.UID != reference.UID {
+		return nil, fmt.Errorf("%w: prepared blue CNPG Cluster was replaced or is deleting", mvutypes.ErrCandidateInvalid)
+	}
+	return source, nil
+}
+
+func (p *BlueGreenCandidatePreparer) validateCandidateIdentity(candidate *cnpgv1.Cluster, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	if candidate.DeletionTimestamp != nil || candidate.Labels[blueGreenAttemptLabel] != status.AttemptID || !metav1.IsControlledBy(candidate, p.cluster) {
+		return fmt.Errorf("%w: green CNPG Cluster %q is deleting or belongs to another attempt", mvutypes.ErrCandidateInvalid, candidate.Name)
+	}
+	if status.Green != nil && (status.Green.Ref.Name != candidate.Name ||
+		status.Green.Ref.Namespace != candidate.Namespace ||
+		(status.Green.Ref.UID != "" && status.Green.Ref.UID != candidate.UID)) {
+		return fmt.Errorf("%w: recorded green CNPG Cluster does not match this attempt", mvutypes.ErrCandidateInvalid)
+	}
+	return nil
 }
 
 // verifyFrozenSource is read-only. The source remains production while green
@@ -382,10 +451,7 @@ func candidatePublisherShadowSQL(role string) string {
 	return "CREATE ROLE " + pginfra.QuoteIdentifier(role) + " NOLOGIN NOREPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT CONNECTION LIMIT -1 PASSWORD NULL"
 }
 
-func (p *BlueGreenCandidatePreparer) validateCandidate(candidate, desired, source *cnpgv1.Cluster, attemptID string) error {
-	if candidate.Labels[blueGreenAttemptLabel] != attemptID || !metav1.IsControlledBy(candidate, p.cluster) {
-		return fmt.Errorf("%w: green CNPG Cluster %s belongs to another attempt", mvutypes.ErrCandidateInvalid, candidate.Name)
-	}
+func (p *BlueGreenCandidatePreparer) validateCandidate(candidate, desired, source *cnpgv1.Cluster) error {
 	if candidate.Spec.Instances != 1 && candidate.Spec.Instances != p.plan.TargetInstances {
 		return fmt.Errorf("%w: green CNPG Cluster %s has unexpected topology", mvutypes.ErrCandidateInvalid, candidate.Name)
 	}

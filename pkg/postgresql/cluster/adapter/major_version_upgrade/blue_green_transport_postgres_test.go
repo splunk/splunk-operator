@@ -137,6 +137,7 @@ type transportScenario struct {
 func newTransportScenario(t *testing.T, ctx context.Context, blue, green transportPostgres) *transportScenario {
 	t.Helper()
 	database := fmt.Sprintf("bg_transport_%d", time.Now().UnixNano())
+	const attempt = "s2-transport-test"
 	connect := func(server transportPostgres) *pgx.Conn {
 		admin, err := server.connect(ctx, "postgres")
 		require.NoError(t, err)
@@ -159,7 +160,7 @@ func newTransportScenario(t *testing.T, ctx context.Context, blue, green transpo
 	_, err := f.blue.Exec(ctx, "CREATE PUBLICATION "+pginfra.QuoteIdentifier(pub)+" FOR TABLE public.orders")
 	require.NoError(t, err)
 	connection := "host=blue user=postgres dbname=" + database + " application_name=" + f.sub
-	_, err = f.green.Exec(ctx, "CREATE SUBSCRIPTION "+pginfra.QuoteIdentifier(f.sub)+" CONNECTION "+quoteSQLStringLiteral(connection)+" PUBLICATION "+pginfra.QuoteIdentifier(pub)+" WITH (failover=true, slot_name="+quoteSQLStringLiteral(replicationSlotName("orders", database))+")")
+	_, err = f.green.Exec(ctx, "CREATE SUBSCRIPTION "+pginfra.QuoteIdentifier(f.sub)+" CONNECTION "+quoteSQLStringLiteral(connection)+" PUBLICATION "+pginfra.QuoteIdentifier(pub)+" WITH (failover=true, slot_name="+quoteSQLStringLiteral(attemptReplicationSlotName("orders", database, attempt))+")")
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -168,7 +169,7 @@ func newTransportScenario(t *testing.T, ctx context.Context, blue, green transpo
 		assert.NoError(t, err)
 	})
 	require.NoError(t, installCandidateDMLGuards(ctx, livePreflightSQLConn{Conn: f.green}))
-	f.verify = transportReplicationVerifier(t, blue, green, database)
+	f.verify = transportReplicationVerifier(t, blue, green, database, attempt)
 	f.write(1)
 	f.awaitContents("1=ack-1")
 	transportPoll(t, ctx, func(poll context.Context) bool {
@@ -246,7 +247,7 @@ func (f *transportScenario) finish(wantGreen string, rebuild bool) {
 		})
 		_, err := f.verify(f.ctx)
 		require.ErrorIs(f.t, err, mvutypes.ErrCandidateInvalid)
-		require.ErrorContains(f.t, err, "apply-worker errors (transport or conflict)", "slot/inventory failures cannot substitute for apply-error evidence")
+		require.ErrorContains(f.t, err, "apply errors without enough detail to prove replication continuity", "slot/inventory failures cannot substitute for apply-error evidence")
 		report := mvutypes.ReportFromError(err)
 		assert.Equal(f.t, mvutypes.ReasonCandidateRebuildRequired, report.Reason)
 		assert.False(f.t, report.Retry)
@@ -266,7 +267,7 @@ func (f *transportScenario) finish(wantGreen string, rebuild bool) {
 	assert.Equal(f.t, transportAcknowledged, f.contents(f.ctx, f.blue))
 }
 
-func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, database string) func(context.Context) (bool, error) {
+func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, database, attempt string) func(context.Context) (bool, error) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -284,7 +285,7 @@ func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, d
 		conn, err := server.connect(ctx, db)
 		return livePreflightSQLConn{Conn: conn}, err
 	}
-	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{DatabaseName: database}}}
+	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: attempt, DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{DatabaseName: database}}}
 	return func(ctx context.Context) (bool, error) {
 		return v.VerifyReplication(ctx, source, target, []declaredDatabase{{name: database}}, status)
 	}

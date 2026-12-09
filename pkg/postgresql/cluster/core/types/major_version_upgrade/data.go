@@ -76,6 +76,10 @@ type Intent struct {
 	Policy           UpgradePolicy
 	State            []platformv1alpha1.PostgresMajorUpgradeStatus
 	RetryRequestedAt *metav1.Time
+
+	// PublisherCheckRetryAt is the retry annotation seen before diagnosing
+	// the restored publisher. It can retire a request but cannot authorize one.
+	PublisherCheckRetryAt *metav1.Time
 }
 
 type BackupInfo struct {

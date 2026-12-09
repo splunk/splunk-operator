@@ -34,7 +34,7 @@ func (r *majorUpgradeInfoStoreAdapter) SaveBlueGreenRearm(ctx context.Context, i
 	if !intent.RequiresBlueGreenRearm {
 		return fmt.Errorf("blue/green re-arm write requires a re-arm intent")
 	}
-	return r.store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
+	return r.store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus, _ map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
 		if len(entries) == 0 || !mvutypes.MatchesIntent(entries[len(entries)-1], intent) {
 			return nil, fmt.Errorf("blue/green re-arm attempt %q is no longer current", intent.AttemptID)
 		}

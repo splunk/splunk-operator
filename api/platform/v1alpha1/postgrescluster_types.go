@@ -719,6 +719,12 @@ type PostgresBlueGreenUpgradeStatus struct {
 	// +optional
 	SubscriptionCreationAuthorized *bool `json:"subscriptionCreationAuthorized,omitempty"`
 
+	// SubscriptionPublisher identifies the blue primary and timeline authorized
+	// to seed this attempt's logical subscriptions. It is recorded together with
+	// SubscriptionCreationAuthorized and is immutable for the attempt.
+	// +optional
+	SubscriptionPublisher *BlueGreenPublisherStatus `json:"subscriptionPublisher,omitempty"`
+
 	// RearmedAt records that the controller observed allow=false after this
 	// cleaned attempt. A later allow=true may start a new attempt for the same
 	// source, target, and strategy only after this observation.
@@ -868,6 +874,16 @@ type BlueGreenCandidateEndpointsStatus struct {
 	// PoolerService identifies the optional candidate Pooler Service.
 	// +optional
 	PoolerService *corev1.ObjectReference `json:"poolerService,omitempty"`
+}
+
+// BlueGreenPublisherStatus identifies the PostgreSQL publisher used by the attempt.
+type BlueGreenPublisherStatus struct {
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Primary string `json:"primary"`
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	Timeline int `json:"timeline"`
 }
 
 // BlueGreenDatabaseReplicationStatus records the durable replication state of

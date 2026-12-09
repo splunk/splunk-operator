@@ -37,7 +37,7 @@ type MajorUpgradeStateStore interface {
 	GetGeneration(context.Context) (int64, error)
 	GetReadyToStart(context.Context) (bool, error)
 	GetMajorUpgradeStatus(context.Context) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)
-	UpdateMajorUpgradeStatus(context.Context, func([]platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error
+	UpdateMajorUpgradeStatus(context.Context, func([]platformv1alpha1.PostgresMajorUpgradeStatus, map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error
 	GetSourcePgVersion(context.Context) (string, error)
 }
 
@@ -78,12 +78,16 @@ func (r *majorUpgradeInfoStoreAdapter) ReadMajorUpgradeIntent(ctx context.Contex
 		entry := *mvutypes.LatestAttempt(entries)
 		stage := mvutypes.CutoverStageOf(entry)
 		cleanupPending := mvutypes.BlueGreenCleanupPending(spec, entry)
-		if stage.OwnsRecovery() || mvutypes.BlueGreenCancellationPending(spec, entry) || cleanupPending {
+		publisherPending := mvutypes.RestoredPublisherDiagnosisPending(entry.BlueGreen)
+		if stage.OwnsRecovery() || mvutypes.BlueGreenCancellationPending(spec, entry) || cleanupPending || publisherPending {
 			intent, err := intentFromDurableAttempt(entry, entries)
 			if err != nil {
 				return mvutypes.Intent{}, false, err
 			}
 			intent.RequiresBlueGreenCleanup = cleanupPending
+			if publisherPending {
+				intent.PublisherCheckRetryAt, _ = retryRequestedAt(annotations)
+			}
 			return r.withCurrentCutoverPolicy(ctx, intent, spec)
 		}
 		if stage == mvutypes.CutoverRestored && entry.SourcePgVersion != nil {
@@ -101,6 +105,29 @@ func (r *majorUpgradeInfoStoreAdapter) ReadMajorUpgradeIntent(ctx context.Contex
 		return intent, exists, err
 	}
 	return r.withCurrentCutoverPolicy(ctx, intent, spec)
+}
+
+// ReadRestoredPublisherIntent is a read-only diagnostic intent. It uses
+// the durable attempt even when class, allow, or retry inputs have changed.
+func (r *majorUpgradeInfoStoreAdapter) ReadRestoredPublisherIntent(ctx context.Context) (mvutypes.Intent, bool, error) {
+	spec, annotations, err := r.store.GetSpecificationWithAnnotations(ctx)
+	if err != nil {
+		return mvutypes.Intent{}, false, err
+	}
+	entries, err := r.store.GetMajorUpgradeStatus(ctx)
+	if err != nil {
+		return mvutypes.Intent{}, false, err
+	}
+	entry := mvutypes.LatestAttempt(entries)
+	if !mvutypes.MonitorRestoredSource(entry) || mvutypes.BlueGreenCancellationPending(spec, *entry) {
+		return mvutypes.Intent{}, false, nil
+	}
+	intent, err := intentFromDurableAttempt(*entry, entries)
+	if err != nil {
+		return mvutypes.Intent{}, false, err
+	}
+	intent.PublisherCheckRetryAt, _ = retryRequestedAt(annotations)
+	return intent, true, nil
 }
 
 // intentFromDurableAttempt resumes mandatory recovery without synthesizing a
@@ -131,7 +158,9 @@ func (r *majorUpgradeInfoStoreAdapter) withCurrentCutoverPolicy(ctx context.Cont
 
 func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Context, intent mvutypes.Intent, proposed mvutypes.Progress) (mvutypes.Progress, error) {
 	var saved mvutypes.Progress
-	err := r.store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
+	var retryChanged bool
+	newestObservedRetry := intent.PublisherCheckRetryAt
+	err := r.store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus, annotations map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
 		latest := intent
 		latest.State = entries
 		progress := proposed
@@ -144,16 +173,41 @@ func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Cont
 			progress = mvutypes.NormalizeCutoverProgress(progress)
 			progress.Report = prerequisiteRecoveryReport(progress.Report, progress.BlueGreen)
 		}
-		if err := mvutypes.ValidateBlueGreenProgress(latest, progress); err != nil {
+		validationIntent := latest
+		if entry := mvutypes.LatestAttempt(entries); entry != nil && mvutypes.MatchesIntent(*entry, latest) && mvutypes.CutoverStageOf(*entry) == mvutypes.CutoverRestored {
+			// Malformed input cannot authorize a retry and must not delay the
+			// read-only publisher check.
+			observedRetry, _ := retryRequestedAt(annotations)
+			// A conflict retry can see an annotation disappear before the
+			// retry gate reopens. Keep every observed value ineligible.
+			newestObservedRetry = newerRetry(newestObservedRetry, observedRetry)
+			validationIntent.RetryRequestedAt = observedRetry
+			if progress.Report.Phase == string(mvutypes.Upgrading) || startsAnotherWindow(entry.BlueGreen, progress.BlueGreen) {
+				// Remember a replacement even if the original timestamp reappears
+				// before the next optimistic write attempt.
+				retryChanged = retryChanged || !observedRetry.Equal(intent.RetryRequestedAt)
+				if retryChanged {
+					progress.BlueGreen = entry.BlueGreen.DeepCopy()
+					progress.Report = mvutypes.RetryRequestChangedReport()
+				} else if !mvutypes.RestoredRetryAuthorized(observedRetry, *entry) {
+					return nil, fmt.Errorf("blue/green retry request is no longer authorized for attempt %q", intent.AttemptID)
+				}
+			}
+		}
+		if err := mvutypes.ValidateBlueGreenProgress(validationIntent, progress); err != nil {
 			return nil, err
 		}
 		if err := r.validateCleanupPermission(ctx, latest, progress); err != nil {
 			return nil, err
 		}
 		saved = progress
-		return stateWithProgress(latest, progress), nil
+		return stateWithProgress(latest, progress, newestObservedRetry), nil
 	})
 	return saved, err
+}
+
+func startsAnotherWindow(current, proposed *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bool {
+	return proposed != nil && proposed.Switchover != nil && proposed.Switchover.Sequence != current.Switchover.Sequence
 }
 
 // Choose remediation from the attempt re-read inside the optimistic status write.
@@ -225,6 +279,27 @@ func preserveEndpointProgress(original, latest mvutypes.Intent, progress mvutype
 		}
 		return progress, nil
 	}
+	// A stale progress payload must not replace a newer publisher
+	// observation from the same attempt during the status CAS retry.
+	previous := mvutypes.LatestAttempt(original.State)
+	if previous != nil && mvutypes.MatchesIntent(*previous, original) && mvutypes.CutoverStageOf(*previous) == mvutypes.CutoverRestored {
+		oldObservation := meta.FindStatusCondition(previous.BlueGreen.Conditions, mvutypes.ConditionRestoredPublisherVerified)
+		currentObservation := meta.FindStatusCondition(current.Conditions, mvutypes.ConditionRestoredPublisherVerified)
+		if !reflect.DeepEqual(oldObservation, currentObservation) {
+			return progress, fmt.Errorf("blue/green publisher observation changed while saving progress for attempt %q", original.AttemptID)
+		}
+		oldPooler := meta.FindStatusCondition(previous.BlueGreen.Conditions, mvutypes.ConditionRestoredWritePoolerReady)
+		currentPooler := meta.FindStatusCondition(current.Conditions, mvutypes.ConditionRestoredWritePoolerReady)
+		if !reflect.DeepEqual(oldPooler, currentPooler) {
+			return progress, fmt.Errorf("blue/green write pooler observation changed while saving progress for attempt %q", original.AttemptID)
+		}
+		currentEntry := mvutypes.LatestAttempt(latest.State)
+		previousRetry := meta.FindStatusCondition(previous.Conditions, mvutypes.ConditionMajorUpgradeRetryConsumed)
+		currentRetry := meta.FindStatusCondition(currentEntry.Conditions, mvutypes.ConditionMajorUpgradeRetryConsumed)
+		if !reflect.DeepEqual(previousRetry, currentRetry) {
+			return progress, fmt.Errorf("blue/green retry receipt changed while saving progress for attempt %q", original.AttemptID)
+		}
+	}
 	if progress.BlueGreen == nil {
 		progress.BlueGreen = current.DeepCopy()
 	} else {
@@ -263,7 +338,12 @@ func MajorUpgradeInputFromParts(spec *platformv1alpha1.PostgresClusterSpec, entr
 
 	retryRequestedAt, err := retryRequestedAt(annotations)
 	if err != nil {
-		return mvutypes.Intent{}, false, err
+		entry := mvutypes.LatestAttempt(entries)
+		if !activeBlueGreen || entry == nil || mvutypes.CutoverStageOf(*entry) != mvutypes.CutoverRestored {
+			return mvutypes.Intent{}, false, err
+		}
+		// Treat malformed retries on restored blue as withdrawn so they don't
+		// interrupt ordinary reconciliation or prevent catch-up from stopping.
 	}
 
 	source := sourcePgVersion(entries, fallbackPgVersion)
@@ -368,11 +448,12 @@ func retryRequestedAt(annotations map[string]string) (*metav1.Time, error) {
 }
 
 func stateWithReport(intent mvutypes.Intent, report reconciliationtypes.Report, baseline *mvutypes.BackupInfo) []platformv1alpha1.PostgresMajorUpgradeStatus {
-	return stateWithProgress(intent, mvutypes.Progress{Report: report, Baseline: baseline})
+	return stateWithProgress(intent, mvutypes.Progress{Report: report, Baseline: baseline}, nil)
 }
 
-func stateWithProgress(intent mvutypes.Intent, progress mvutypes.Progress) []platformv1alpha1.PostgresMajorUpgradeStatus {
+func stateWithProgress(intent mvutypes.Intent, progress mvutypes.Progress, observedRetry *metav1.Time) []platformv1alpha1.PostgresMajorUpgradeStatus {
 	current := currentOrNewEntry(intent.State, intent)
+	previous := current
 	current.SourcePgVersion = &intent.SourcePgVersion
 	current.TargetPgVersion = &intent.TargetPgVersion
 	current.Strategy = &intent.Strategy
@@ -382,13 +463,26 @@ func stateWithProgress(intent mvutypes.Intent, progress mvutypes.Progress) []pla
 	}
 	applyBaseline(&current, progress.Report, progress.Baseline)
 	applyBlueGreenProgress(&current, intent, progress)
+	if current.BlueGreen != nil && !mvutypes.MonitorRestoredSource(&current) {
+		meta.RemoveStatusCondition(&current.BlueGreen.Conditions, mvutypes.ConditionRestoredWritePoolerReady)
+	}
 	if bg := current.BlueGreen; bg != nil && bg.Recoverability != nil && bg.Recoverability.BackupVerifiedAt != nil && bg.Recoverability.TargetBackupName != nil {
 		if current.BackupNames == nil {
 			current.BackupNames = &platformv1alpha1.UpgradeBackupNames{}
 		}
 		current.BackupNames.PostUpgrade = new(*bg.Recoverability.TargetBackupName)
 	}
-	applyConditions(&current, intent, progress.Report)
+	if !mvutypes.BlueGreenCancellationRequested(current.BlueGreen) {
+		if mvutypes.CutoverStageOf(previous) == mvutypes.CutoverRestored {
+			recordRestoredRetry(&current, previous, intent.RetryRequestedAt, observedRetry)
+		} else if mvutypes.RetryRequestedAfterTerminalFailure(intent.RetryRequestedAt, previous) {
+			recordRetryReceipt(&current, intent.RetryRequestedAt, "RetryConsumed")
+			current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
+		}
+	}
+	if progress.Report.Phase != "" {
+		applyConditions(&current, progress.Report)
+	}
 	applyBlueGreenGateConditions(&current)
 	return stateWithCurrentEntry(intent.State, intent, current)
 }
@@ -430,16 +524,7 @@ func applyBaseline(current *platformv1alpha1.PostgresMajorUpgradeStatus, report 
 	}
 }
 
-func applyConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus, intent mvutypes.Intent, report reconciliationtypes.Report) {
-	// Save the accepted value with this report, even if the retry immediately
-	// fails. Failure transition times alone cannot consume a future timestamp.
-	if mvutypes.RetryRequestedAfterTerminalFailure(intent.RetryRequestedAt, *current) {
-		meta.SetStatusCondition(&current.Conditions, metav1.Condition{
-			Type: mvutypes.ConditionMajorUpgradeRetryConsumed, Status: metav1.ConditionTrue,
-			Reason: "RetryConsumed", Message: intent.RetryRequestedAt.UTC().Format(time.RFC3339Nano), LastTransitionTime: metav1.Now(),
-		})
-		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
-	}
+func applyConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus, report reconciliationtypes.Report) {
 	// Cancellation clears the old failure once it makes recovery progress.
 	if mvutypes.BlueGreenCancellationRequested(current.BlueGreen) && report.Phase != string(mvutypes.Failed) {
 		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
@@ -456,8 +541,54 @@ func applyConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus, inten
 	meta.SetStatusCondition(&current.Conditions, condition)
 }
 
-// applyBlueGreenGateConditions projects gate availability from the entry's
-// final durable state. SetStatusCondition keeps unchanged transition times.
+// recordRestoredRetry keeps a monotonic receipt for retired requests and
+// grants permission to resume catch-up only for the exact accepted timestamp.
+func recordRestoredRetry(current *platformv1alpha1.PostgresMajorUpgradeStatus, previous platformv1alpha1.PostgresMajorUpgradeStatus, requested, observed *metav1.Time) {
+	authorized := mvutypes.RestoredRetryAuthorized(requested, previous)
+	if authorized {
+		reason := "RetryConsumed"
+		if current.Phase != nil && *current.Phase == string(mvutypes.Upgrading) {
+			reason = mvutypes.ReasonRetryAcceptedForCatchUp
+		}
+		recordRetryReceipt(current, requested, reason)
+		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
+	}
+	if current.Phase == nil || *current.Phase != string(mvutypes.Failed) {
+		return
+	}
+
+	// Once catch-up stops, the prior receipt must never authorize resumption.
+	if receipt := meta.FindStatusCondition(current.Conditions, mvutypes.ConditionMajorUpgradeRetryConsumed); receipt != nil && receipt.Reason == mvutypes.ReasonRetryAcceptedForCatchUp {
+		receipt.Reason = "RetryConsumed"
+	}
+
+	// Save the cutoff while publisher verification is pending so removing
+	// the annotation between checks cannot make that request eligible.
+	publisherCheckPending := mvutypes.RestoredPublisherDiagnosisPending(previous.BlueGreen) ||
+		mvutypes.RestoredPublisherDiagnosisPending(current.BlueGreen)
+	catchUpStopped := authorized || previous.Phase != nil && *previous.Phase == string(mvutypes.Upgrading)
+	if catchUpStopped {
+		observed = newerRetry(observed, requested)
+	}
+	if (publisherCheckPending || catchUpStopped) && mvutypes.RetryRequestUnconsumed(observed, *current) {
+		recordRetryReceipt(current, observed, "RetryConsumed")
+	}
+}
+
+func newerRetry(first, second *metav1.Time) *metav1.Time {
+	if first == nil || second != nil && second.After(first.Time) {
+		return second
+	}
+	return first
+}
+
+func recordRetryReceipt(current *platformv1alpha1.PostgresMajorUpgradeStatus, request *metav1.Time, reason string) {
+	meta.SetStatusCondition(&current.Conditions, metav1.Condition{
+		Type: mvutypes.ConditionMajorUpgradeRetryConsumed, Status: metav1.ConditionTrue,
+		Reason: reason, Message: request.UTC().Format(time.RFC3339Nano), LastTransitionTime: metav1.Now(),
+	})
+}
+
 func applyBlueGreenGateConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus) {
 	if current.BlueGreen == nil {
 		return
