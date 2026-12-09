@@ -154,7 +154,7 @@ func TestBlueGreenPreparerReconcilesSourceArtifactsIdempotently(t *testing.T) {
 	entry, err := bluegreen.New(mvutypes.PreUpgradeBackup, preparer, nil, nil).Advance(t.Context(), intent)
 	require.NoError(t, err)
 	assert.Equal(t, string(mvutypes.Preflight), entry.Report.Phase)
-	intent.State = stateWithProgress(intent, mvutypes.Progress{Report: entry.Report})
+	intent.State = stateWithProgress(intent, mvutypes.Progress{Report: entry.Report}, nil)
 	require.NotNil(t, intent.State[0].BlueGreen)
 	assert.Nil(t, intent.State[0].BlueGreen.Blue)
 

@@ -168,7 +168,9 @@ func (r *PostgresClusterReconciler) newMajorUpgradeUseCase(key types.NamespacedN
 		targetImage, err := clustercore.EffectivePostgresImage(mergedConfig)
 		recovery := activeCutoverStage(cluster).OwnsRecovery()
 		if cluster != nil && len(cluster.Status.PostgresMajorUpgradeStatus) > 0 {
-			recovery = recovery || majorversionupgradetypes.BlueGreenCancellationPending(&cluster.Spec, cluster.Status.PostgresMajorUpgradeStatus[len(cluster.Status.PostgresMajorUpgradeStatus)-1])
+			latest := majorversionupgradetypes.LatestAttempt(cluster.Status.PostgresMajorUpgradeStatus)
+			recovery = recovery || majorversionupgradetypes.BlueGreenCancellationPending(&cluster.Spec, *latest) ||
+				majorversionupgradetypes.MonitorRestoredSource(latest)
 		}
 		if err != nil && !recovery {
 			return nil, fmt.Errorf("resolve major-upgrade target image: %w", err)
@@ -457,7 +459,7 @@ func retryAnnotationChanged(oldAnnotations, newAnnotations map[string]string) bo
 }
 
 // cnpgClusterPredicator triggers on spec changes, phase changes, scale progress,
-// primary changes, storage resize progress, managed-roles status changes, or
+// publisher changes, storage resize progress, managed-roles status changes, or
 // metrics ConfigMap revision changes. Generation catches spec drift before
 // CNPG reflects it in status. Instance counts and CurrentPrimary are watched
 // explicitly because CNPG keeps Phase=Healthy during scale-down; the only
@@ -490,6 +492,7 @@ func cnpgClusterPredicator() predicate.Predicate {
 					oldObj.Status.Instances != newObj.Status.Instances ||
 					oldObj.Status.ReadyInstances != newObj.Status.ReadyInstances ||
 					oldObj.Status.CurrentPrimary != newObj.Status.CurrentPrimary ||
+					majorupgradeadapter.SourcePublisherObservationChanged(oldObj, newObj) ||
 					len(oldObj.Status.ResizingPVC) != len(newObj.Status.ResizingPVC) ||
 					!equality.Semantic.DeepEqual(oldObj.Status.ManagedRolesStatus, newObj.Status.ManagedRolesStatus) ||
 					!equality.Semantic.DeepEqual(

@@ -857,7 +857,7 @@ func TestStateWithProgressReplacesBlueGreenStatusAtomically(t *testing.T) {
 	}
 	report := reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: phase}
 
-	next := stateWithProgress(intent, mvutypes.Progress{Report: report, BlueGreen: updatedStatus})
+	next := stateWithProgress(intent, mvutypes.Progress{Report: report, BlueGreen: updatedStatus}, nil)
 
 	require.Len(t, next, 1)
 	require.NotNil(t, next[0].BlueGreen)
@@ -919,6 +919,31 @@ func TestSaveMajorUpgradeProgressPreservesIndependentCoordinatorCommit(t *testin
 	assert.Nil(t, proposed.CommitReceipt, "merging durable state must not mutate the adapter outcome")
 }
 
+func TestSaveMajorUpgradeProgressRejectsStaleRestoredPublisherObservation(t *testing.T) {
+	restored := metav1.NewTime(time.Now().Add(-time.Minute))
+	request := metav1.Now()
+	intent := mvutypes.Intent{Strategy: mvutypes.MajorUpgradeFlowBlueGreen, AttemptID: "attempt", SourcePgVersion: "17", TargetPgVersion: "18", RetryRequestedAt: &request}
+	entry := &platformv1alpha1.PostgresMajorUpgradeStatus{
+		SourcePgVersion: &intent.SourcePgVersion, TargetPgVersion: &intent.TargetPgVersion, Strategy: &intent.Strategy, Phase: new(string(mvutypes.Failed)),
+		BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: intent.AttemptID,
+			Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1, SourceFenceRestoredAt: &restored},
+			Conditions: []metav1.Condition{{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: restored}},
+		},
+		Conditions: []metav1.Condition{{Type: mvutypes.ConditionMajorUpgradeTerminalFailure, Status: metav1.ConditionTrue, LastTransitionTime: restored}},
+	}
+	intent.State = []platformv1alpha1.PostgresMajorUpgradeStatus{*entry}
+	current := entry.DeepCopy()
+	current.BlueGreen.Conditions[0].Status = metav1.ConditionUnknown
+	store := &recordingStateStore{fakeStateStore: fakeStateStore{entries: []platformv1alpha1.PostgresMajorUpgradeStatus{*current}}}
+
+	require.ErrorContains(t, progressError(NewMajorUpgradeStateStore(store).SaveMajorUpgradeProgress(t.Context(), intent, mvutypes.Progress{
+		BlueGreen: entry.BlueGreen.DeepCopy(),
+		Report:    reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Upgrading), Retry: true},
+	})), "publisher observation changed")
+	assert.Empty(t, store.saved, "stale catch-up progress must not reauthorize or consume a retry")
+	assert.True(t, mvutypes.RestoredPublisherDiagnosisPending(current.BlueGreen))
+}
+
 func TestSaveMajorUpgradeProgressDoesNotRecreateCancelledPreparation(t *testing.T) {
 	strategy := mvutypes.MajorUpgradeFlowBlueGreen
 	entry := platformv1alpha1.PostgresMajorUpgradeStatus{
@@ -957,7 +982,7 @@ func TestStateWithProgressPreservesExistingBlueGreenStatusWhenUnspecified(t *tes
 
 	next := stateWithProgress(intent, mvutypes.Progress{
 		Report: reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Preflight)},
-	})
+	}, nil)
 
 	require.Len(t, next, 1)
 	require.NotNil(t, next[0].BlueGreen)
@@ -981,7 +1006,7 @@ func TestStateWithProgressLeavesPgUpgradeStatusWithoutBlueGreen(t *testing.T) {
 
 	next := stateWithProgress(intent, mvutypes.Progress{
 		Report: reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Preflight)},
-	})
+	}, nil)
 
 	require.Len(t, next, 1)
 	assert.Nil(t, next[0].BlueGreen)
@@ -1121,7 +1146,7 @@ func TestStateWithProgressAppendsNewBlueGreenAttemptHistory(t *testing.T) {
 		BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{
 			AttemptID: "attempt-2",
 		},
-	})
+	}, nil)
 
 	require.Len(t, next, 2)
 	assert.Equal(t, "attempt-1", next[0].BlueGreen.AttemptID)
@@ -1152,7 +1177,7 @@ func TestStateWithProgressDeepCopiesPreservedBlueGreenStatus(t *testing.T) {
 
 	next := stateWithProgress(intent, mvutypes.Progress{
 		Report: reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Preflight)},
-	})
+	}, nil)
 	next[0].BlueGreen.Blue.Ref.Name = "mutated"
 	assert.Equal(t, "blue", intent.State[0].BlueGreen.Blue.Ref.Name)
 }
@@ -1302,8 +1327,8 @@ type recordingStateStore struct {
 	saved []platformv1alpha1.PostgresMajorUpgradeStatus
 }
 
-func (s *recordingStateStore) UpdateMajorUpgradeStatus(_ context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
-	entries, err := update(s.entries)
+func (s *recordingStateStore) UpdateMajorUpgradeStatus(_ context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus, map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
+	entries, err := update(s.entries, s.annotations)
 	if err != nil {
 		return err
 	}
@@ -1329,11 +1354,11 @@ func (f fakeStateStore) GetMajorUpgradeStatus(context.Context) ([]platformv1alph
 	return f.entries, f.statusErr
 }
 
-func (f fakeStateStore) UpdateMajorUpgradeStatus(_ context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
+func (f fakeStateStore) UpdateMajorUpgradeStatus(_ context.Context, update func([]platformv1alpha1.PostgresMajorUpgradeStatus, map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error {
 	if f.statusErr != nil {
 		return f.statusErr
 	}
-	_, err := update(f.entries)
+	_, err := update(f.entries, f.annotations)
 	return err
 }
 
@@ -1357,10 +1382,19 @@ func TestConsumedCutoverIntentSurvivesMissingSourceAndMutableInputs(t *testing.T
 	assert.Equal(t, strategy, intent.Strategy)
 	assert.Equal(t, "attempt", intent.AttemptID)
 	store.entries[0].BlueGreen.Switchover.SourceFenceRestoredAt = &now
+	store.entries[0].Phase = new(string(mvutypes.Failed))
 	store.spec.PostgresMajorUpgradeConfig = &platformv1alpha1.PostgresMajorUpgradeConfig{Allow: new(true), Strategy: &strategy}
-	_, _, err = NewMajorUpgradeStateStore(store).ReadMajorUpgradeIntent(t.Context())
-	// Restored attempts use ordinary explicit-retry validation again.
-	assert.ErrorContains(t, err, "invalid")
+	intent, enabled, err = NewMajorUpgradeStateStore(store).ReadMajorUpgradeIntent(t.Context())
+	require.NoError(t, err)
+	require.True(t, enabled)
+	assert.True(t, mvutypes.RestoredPublisherDiagnosisPending(mvutypes.LatestAttempt(intent.State).BlueGreen))
+	assert.Nil(t, intent.RetryRequestedAt)
+	store.entries[0].BlueGreen.Conditions = []metav1.Condition{{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: now}}
+	store.spec.PostgresVersion = new("18")
+	intent, enabled, err = NewMajorUpgradeStateStore(store).ReadMajorUpgradeIntent(t.Context())
+	require.NoError(t, err, "a malformed retry must leave blue available for ordinary reconciliation")
+	require.True(t, enabled)
+	assert.Nil(t, intent.RetryRequestedAt)
 }
 
 func newTestClusterStateStore(t *testing.T, writer client.Client, key client.ObjectKey) *clusterk8s.ClusterStateStore {
@@ -1481,7 +1515,7 @@ func TestRetriedFailureNeedsANewerRetryTimestamp(t *testing.T) {
 	require.True(t, mvutypes.RetryRequestedAfterTerminalFailure(&retryAt, entry))
 
 	report := mvutypes.ReportFromError(mvutypes.ErrUpgradeFlowFailed)
-	next := stateWithProgress(intent, mvutypes.Progress{Report: report})
+	next := stateWithProgress(intent, mvutypes.Progress{Report: report}, nil)
 	require.Len(t, next, 1)
 	assert.Equal(t, string(mvutypes.Failed), *next[0].Phase)
 	assert.False(t, mvutypes.RetryRequestedAfterTerminalFailure(&retryAt, next[0]), "one timestamp authorizes at most one retry")

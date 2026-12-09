@@ -64,6 +64,7 @@ type accessSQL interface {
 	VerifyControl(context.Context, *cnpgv1.Cluster, cutoverIdentity) error
 	VerifyFence(context.Context, *cnpgv1.Cluster, cutoverIdentity, []string) (bool, error)
 	VerifyRetainedSourceFence(context.Context, *cnpgv1.Cluster, cutoverIdentity, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error)
+	VerifyRestoredBlue(context.Context, *cnpgv1.Cluster, cutoverIdentity, []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error)
 	VerifyOpen(context.Context, *cnpgv1.Cluster, cutoverIdentity, []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error)
 }
 
@@ -196,7 +197,15 @@ func (a *blueGreenAccess) ApplyFence(ctx context.Context, blue, green *cnpgv1.Cl
 	if status.Switchover.ControlIdentity.PreparedAt == nil {
 		return accessError("operator control access was not verified before fencing")
 	}
-	if err := a.updateAccess(ctx, blue, status, sideBlue, fenceApplied); err != nil {
+	live, err := a.liveEnvironment(ctx, blue, status, sideBlue)
+	if err != nil {
+		return err
+	}
+	// Check the very same CNPG status and resource version used by Update.
+	if err := verifySourcePublisher(live, status); err != nil {
+		return err
+	}
+	if err := a.writeAccess(ctx, live, status, sideBlue, fenceApplied); err != nil {
 		return err
 	}
 	return a.updateAccess(ctx, green, status, sideGreen, fenceApplied)
@@ -286,7 +295,21 @@ func (a *blueGreenAccess) open(ctx context.Context, cluster *cnpgv1.Cluster, sta
 	if !accessMatches(live, status, side, fenceOpen) {
 		return false, accessError("CNPG access restoration differs from its snapshot")
 	}
-	return a.sql.VerifyOpen(ctx, live, identity, accessOriginalRoles(status, side))
+	roles := accessOriginalRoles(status, side)
+	if side != sideBlue {
+		return a.sql.VerifyOpen(ctx, live, identity, roles)
+	}
+	restored, err := a.sql.VerifyRestoredBlue(ctx, live, identity, roles)
+	if err != nil || !restored {
+		return false, err
+	}
+	latest, err := a.liveEnvironment(ctx, live, status, side)
+	if err != nil {
+		return false, err
+	}
+	return latest.Status.CurrentPrimary == live.Status.CurrentPrimary && latest.Status.TimelineID == live.Status.TimelineID &&
+		latest.Status.WriteService == live.Status.WriteService &&
+		accessMatches(latest, status, side, fenceOpen), nil
 }
 
 // NormalizeFence removes only the exact recorded overlay from a copy. The
@@ -308,6 +331,10 @@ func (a *blueGreenAccess) updateAccess(ctx context.Context, cluster *cnpgv1.Clus
 	if err != nil {
 		return err
 	}
+	return a.writeAccess(ctx, live, status, side, fence)
+}
+
+func (a *blueGreenAccess) writeAccess(ctx context.Context, live *cnpgv1.Cluster, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, side environmentSide, fence fenceState) error {
 	if accessOriginalHBA(status, side) == nil {
 		return accessError("access mutation has no durable recovery snapshot")
 	}

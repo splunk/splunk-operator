@@ -815,6 +815,10 @@ func fakeInfoStore(intent mvutypes.Intent) majorUpgradeInfoStoreFunc {
 	}
 }
 
+func (majorUpgradeInfoStoreFunc) ReadRestoredPublisherIntent(context.Context) (mvutypes.Intent, bool, error) {
+	return mvutypes.Intent{}, false, nil
+}
+
 func (f majorUpgradeInfoStoreFunc) ReadMajorUpgradeIntent(ctx context.Context) (mvutypes.Intent, bool, error) {
 	return f(ctx)
 }
@@ -901,6 +905,7 @@ func TestRestoredSwitchoverRetryRequiresFreshSourceReadiness(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: mvutypes.ConditionMajorUpgradeTerminalFailure, LastTransitionTime: restored}},
 			BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt",
 				Gates:      &platformv1alpha1.BlueGreenGateStatus{Switchover: &platformv1alpha1.BlueGreenGateConsumptionStatus{Generation: 3, ConsumedAt: &restored}},
+				Conditions: []metav1.Condition{{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: restored}},
 				Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{StartedAt: &restored, SourceFenceRestoredAt: &restored}},
 		}},
 	}
@@ -964,12 +969,20 @@ func TestBlueGreenKeepsOrdinaryServerTLSBlockedThroughCutoverAndHandoff(t *testi
 
 type switchoverFunc func(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error)
 
+func (switchoverFunc) DiagnoseRestoredPublisher(context.Context, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
+	return bluegreen.Outcome{}, nil
+}
+
 func (f switchoverFunc) AdvanceSwitchover(ctx context.Context, intent mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
 	return f(ctx, intent, status)
 }
 
 func (switchoverFunc) RevalidateCandidate(context.Context, mvutypes.Intent, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
 	return true, nil
+}
+
+func (*blueGreenProgressStore) ReadRestoredPublisherIntent(context.Context) (mvutypes.Intent, bool, error) {
+	return mvutypes.Intent{}, false, nil
 }
 
 func (s *blueGreenProgressStore) ReadMajorUpgradeIntent(context.Context) (mvutypes.Intent, bool, error) {
@@ -1007,6 +1020,10 @@ func (p *fakeBlueGreenCandidatePreparer) PrepareCandidate(context.Context, mvuty
 func (p *fakeBlueGreenPreparer) Prepare(context.Context, mvutypes.Intent) (*platformv1alpha1.PostgresBlueGreenUpgradeStatus, error) {
 	p.calls++
 	return p.status, p.err
+}
+
+func (*blueGreenRearmStore) ReadRestoredPublisherIntent(context.Context) (mvutypes.Intent, bool, error) {
+	return mvutypes.Intent{}, false, nil
 }
 
 func (s *blueGreenRearmStore) ReadMajorUpgradeIntent(context.Context) (mvutypes.Intent, bool, error) {

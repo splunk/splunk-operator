@@ -40,6 +40,7 @@ var (
 	ErrPreUpgradeBackupNotReady    = errors.New("major upgrade pre-upgrade backup is not ready")
 	ErrPostUpgradeBackupNotReady   = errors.New("major upgrade post-upgrade backup is not ready")
 	ErrCandidatePluginPending      = fmt.Errorf("%w: green CNPG plugin startup is pending", ErrUpgradeFlowPending)
+	ErrSourcePublisherPending      = fmt.Errorf("%w: waiting for CNPG to report a single blue primary and its current WAL timeline", ErrUpgradeFlowPending)
 
 	// Terminal errors mean the operator should move the workflow to Failed and
 	// surface that external intervention is required.
@@ -63,8 +64,9 @@ var (
 	//     schema and access fingerprints, and the database, role, object,
 	//     publication, subscription, slot, and sequence inventories;
 	//   - unprovable logical history: an invalidated slot, an unclassified
-	//     apply-worker error (including transport failures), or a changed
-	//     publication, subscription, or replication credential owned by the attempt;
+	//     apply-worker error (including transport failures), a changed source
+	//     publisher, or a changed publication, subscription, or replication
+	//     credential owned by the attempt;
 	//   - green content or identity that no longer matches the attempt: a
 	//     mismatched schema import, tampered write guards, or a changed or
 	//     replaced environment.
@@ -155,6 +157,11 @@ func ReportFromError(err error) reconciliationtypes.Report {
 		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Upgrading),
 			Reason: ReasonCandidatePluginPending, Message: "Waiting for green CNPG plugin startup to recover. The operator will retry automatically; blue remains authoritative.",
+			Retry: true, Sleep: new(reportSleepQuickRetrySeconds)}
+	case errors.Is(err, ErrSourcePublisherPending):
+		return reconciliationtypes.Report{
+			Name: UseCaseName, Phase: string(Upgrading),
+			Reason: ReasonSourcePublisherPending, Message: MessageSourcePublisherPending,
 			Retry: true, Sleep: new(reportSleepQuickRetrySeconds)}
 	case errors.Is(err, ErrUpgradeFlowPending):
 		return reconciliationtypes.Report{

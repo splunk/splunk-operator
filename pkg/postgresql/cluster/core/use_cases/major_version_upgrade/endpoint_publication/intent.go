@@ -202,15 +202,23 @@ func (c *Coordinator) requireBlueBeforeCancellation(ctx context.Context, parent 
 	if c.proof == nil {
 		return fmt.Errorf("blue endpoint proof resolver is required")
 	}
-	blue, err := c.proof.ResolveBlue(ctx, parent, bg)
+	blue, err := c.proof.ResolveBlueRecovery(ctx, parent, bg)
 	if err != nil {
 		return err
 	}
-	if !pgendpointprotocol.CompleteRouting(blue) {
+	if !pgendpointprotocol.CompleteRouting(blue.Current) {
 		return fmt.Errorf("blue endpoint proof is incomplete")
 	}
-	if err := c.requireCanonicalBlue(ctx, parent, bg, blue); err != nil {
+	key, err := canonicalConfigMapKey(parent)
+	if err != nil {
 		return err
+	}
+	cm, err := c.store.ReadConfigMap(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !c.canonicalOwnedByParent(parent, cm) || !canonicalBlueEnvironment(cm, bg) || !blue.matches(cm.Data) {
+		return ErrCanonicalMismatch
 	}
 	return nil
 }

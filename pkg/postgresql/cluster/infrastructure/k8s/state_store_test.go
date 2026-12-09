@@ -193,7 +193,7 @@ func TestUpdateMajorUpgradeStatusRechecksCommitAfterConcurrentWrite(t *testing.T
 		},
 	})
 	merges := 0
-	err := newTestClusterStateStore(t, c, key).UpdateMajorUpgradeStatus(t.Context(), func(entries []platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
+	err := newTestClusterStateStore(t, c, key).UpdateMajorUpgradeStatus(t.Context(), func(entries []platformv1alpha1.PostgresMajorUpgradeStatus, _ map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
 		merges++
 		entries[0].Phase = new("SwitchingOver")
 		return entries, nil

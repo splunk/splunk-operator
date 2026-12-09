@@ -133,6 +133,7 @@ func TestSwitchoverWindowCanAdvanceOnlyAfterRestorationAndNewRetry(t *testing.T)
 		OriginalHBA:              new([]string{"host all all 10.0.0.0/8 scram-sha-256"}),
 		ControlIdentity:          &platformv1alpha1.BlueGreenControlIdentityStatus{RoleName: "control", SecretRef: corev1.ObjectReference{Name: "control-secret", UID: "control-uid"}},
 	}}
+	current.Conditions = []metav1.Condition{{Type: ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: restored}}
 	valid := current.DeepCopy()
 	valid.Switchover = &platformv1alpha1.BlueGreenSwitchoverStatus{
 		Sequence: 2, RetryRequestedAt: &retryAt,
@@ -140,6 +141,10 @@ func TestSwitchoverWindowCanAdvanceOnlyAfterRestorationAndNewRetry(t *testing.T)
 		CandidateGuardsRemovedAt: current.Switchover.CandidateGuardsRemovedAt,
 	}
 	require.NoError(t, validateExistingBlueGreenProgress("attempt", current, valid))
+	pending := current.DeepCopy()
+	pending.Conditions[0].Status = metav1.ConditionUnknown
+	require.Error(t, validateExistingBlueGreenProgress("attempt", pending, valid), "a newer pending observation must reject a stale proposed window")
+
 	for _, test := range []struct {
 		name   string
 		change func(*platformv1alpha1.PostgresBlueGreenUpgradeStatus)
@@ -280,4 +285,32 @@ func TestValidateBlueGreenProgressKeepsSourcePreparationReceiptWithBaseline(t *t
 
 	status.SourceConfigurationFingerprint = nil
 	assert.Error(t, ValidateBlueGreenProgress(Intent{Strategy: strategy, AttemptID: intent.AttemptID}, Progress{BlueGreen: status}), "a new receipt requires its baseline")
+}
+
+func TestValidateBlueGreenProgressKeepsSubscriptionCreationAuthorization(t *testing.T) {
+	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt", SubscriptionCreationAuthorized: new(false)}
+	intent := Intent{Strategy: MajorUpgradeFlowBlueGreen, SourcePgVersion: "17", TargetPgVersion: "18", AttemptID: status.AttemptID,
+		State: []platformv1alpha1.PostgresMajorUpgradeStatus{{
+			Strategy: new(MajorUpgradeFlowBlueGreen), SourcePgVersion: new("17"), TargetPgVersion: new("18"), BlueGreen: status.DeepCopy(),
+		}},
+	}
+	authorized := status.DeepCopy()
+	authorized.SubscriptionCreationAuthorized = new(true)
+	require.ErrorContains(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: authorized}), "together with a valid publisher")
+	authorized.SubscriptionPublisher = &platformv1alpha1.BlueGreenPublisherStatus{Primary: "blue-1", Timeline: 1}
+	require.NoError(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: authorized}))
+
+	intent.State[0].BlueGreen = authorized
+	require.NoError(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: authorized}))
+	require.NoError(t, ValidateBlueGreenProgress(intent, Progress{}))
+	require.ErrorContains(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: status}), "cannot revoke subscription creation authorization")
+	lost := authorized.DeepCopy()
+	lost.SubscriptionPublisher = nil
+	require.ErrorContains(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: lost}), "cannot change the subscription publisher")
+	changed := authorized.DeepCopy()
+	changed.SubscriptionPublisher.Timeline++
+	require.ErrorContains(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: changed}), "cannot change the subscription publisher")
+
+	status.SubscriptionCreationAuthorized = nil
+	require.ErrorContains(t, ValidateBlueGreenProgress(intent, Progress{BlueGreen: status}), "cannot revoke subscription creation authorization")
 }

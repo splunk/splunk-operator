@@ -112,6 +112,8 @@ func (g gateState) retry() metav1.Condition {
 		return condition(ConditionRetryAvailable, false, ReasonCancellationRequested, messageCancellationRequested)
 	case BlueGreenRebuildRequired(g.entry.BlueGreen):
 		return condition(ConditionRetryAvailable, false, ReasonCandidateRebuildRequired, reportMessageCandidateRebuildRequired)
+	case RestoredPublisherDiagnosisPending(g.entry.BlueGreen):
+		return condition(ConditionRetryAvailable, false, ReasonSourcePublisherPending, MessageSourcePublisherPending)
 	case !g.phaseIs(Failed):
 		return condition(ConditionRetryAvailable, false, ReasonNoTerminalFailure, messageNoTerminalFailure)
 	}

@@ -26,11 +26,13 @@ import (
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	"github.com/splunk/splunk-operator/pkg/logging"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 	bluegreen "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/major_version_upgrade/use_case/blue_green"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -77,6 +79,7 @@ type cutoverSQL interface {
 	SynchronizeSequences(context.Context, *cnpgv1.Cluster, *cnpgv1.Cluster, []declaredDatabase, cutoverIdentity) error
 	RemoveGuards(context.Context, *cnpgv1.Cluster, []declaredDatabase, cutoverIdentity) error
 	VerifyTargetDurability(context.Context, *cnpgv1.Cluster, cutoverIdentity) (bool, error)
+	VerifyRestoredWritePooler(context.Context, *cnpgv1.Cluster, string) (bool, error)
 }
 
 // committedBackupHandoff transfers backup and WAL ownership.
@@ -163,6 +166,9 @@ func (s *BlueGreenSwitchover) AdvanceSwitchover(ctx context.Context, intent mvut
 	if committed {
 		return s.afterCommit(ctx, intent, status)
 	}
+	if mvutypes.CutoverStageOfStatus(status) == mvutypes.CutoverRestored {
+		return bluegreen.Outcome{BlueGreen: status, Report: restoredWindowReport(status)}, nil
+	}
 	if status.Switchover.DeadlineAt != nil && !s.now().Before(status.Switchover.DeadlineAt.Time) && status.Switchover.TimedOutAt == nil {
 		now := metav1.NewTime(s.now())
 		status.Switchover.TimedOutAt = &now
@@ -183,6 +189,12 @@ func (s *BlueGreenSwitchover) AdvanceSwitchover(ctx context.Context, intent mvut
 		defer cancel()
 	}
 	outcome, err := s.beforeCommit(bounded, intent, status, blue, green, databases)
+	err = classifyReplicationIntegrityFailure(bounded, status, err, s.publisherSourceReader(status))
+	if errors.Is(err, mvutypes.ErrSourcePublisherPending) {
+		wait := s.pending(status, mvutypes.MessageSourcePublisherPending)
+		wait.Report.Reason = mvutypes.ReasonSourcePublisherPending
+		return wait, nil
+	}
 	if err != nil {
 		return s.precommitError(ctx, intent, outcome.BlueGreen, err)
 	}
@@ -190,6 +202,12 @@ func (s *BlueGreenSwitchover) AdvanceSwitchover(ctx context.Context, intent mvut
 }
 
 func (s *BlueGreenSwitchover) beforeCommit(ctx context.Context, intent mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, blue, green *cnpgv1.Cluster, databases []declaredDatabase) (bluegreen.Outcome, error) {
+	if err := verifySourcePublisher(blue, status); err != nil {
+		return bluegreen.Outcome{BlueGreen: status}, err
+	}
+	if err := recordedReplicationFailure(status); err != nil {
+		return bluegreen.Outcome{BlueGreen: status}, err
+	}
 	w := status.Switchover
 	now := metav1.NewTime(s.now())
 	if w.ControlIdentity == nil || len(w.GreenCredentialFingerprints) == 0 {
@@ -229,6 +247,9 @@ func (s *BlueGreenSwitchover) beforeCommit(ctx context.Context, intent mvutypes.
 	}
 	if w.FenceAppliedAt == nil {
 		if err := s.access.ApplyFence(ctx, blue, green, status); err != nil {
+			if apierrors.IsConflict(err) {
+				return s.pending(status, "CNPG access changed concurrently. Rechecking the publisher before fencing."), nil
+			}
 			return s.pending(status, "Applying the declarative access fence."), err
 		}
 		w.FenceAppliedAt = &now
@@ -494,6 +515,8 @@ func (s *BlueGreenSwitchover) precommitError(ctx context.Context, intent mvutype
 }
 
 func (s *BlueGreenSwitchover) restoreSource(ctx context.Context, intent mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
+	ctx, cancel := context.WithTimeout(ctx, cutoverRecoveryTimeout)
+	defer cancel()
 	restored, message, err := s.restoreBlue(ctx, intent.AttemptID, status)
 	// Preparation was cleared in the store; this in-memory status is stale.
 	if err == nil && !restored && status.EndpointPreparation != nil {
@@ -502,7 +525,62 @@ func (s *BlueGreenSwitchover) restoreSource(ctx context.Context, intent mvutypes
 	if err != nil || !restored {
 		return s.pending(status, message), err
 	}
+	// Release production ownership first. Diagnose publisher continuity on a
+	// separate reconcile without keeping blue in the interruption path.
+	meta.RemoveStatusCondition(&status.Conditions, mvutypes.ConditionRestoredPublisherVerified)
 	return bluegreen.Outcome{BlueGreen: status, Report: restoredWindowReport(status)}, nil
+}
+
+// DiagnoseRestoredPublisher observes publisher continuity and the published
+// write pooler after saving direct restoration. Pooler readiness does not gate
+// publisher verification or extend the blue interruption.
+func (s *BlueGreenSwitchover) DiagnoseRestoredPublisher(ctx context.Context, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bluegreen.Outcome, error) {
+	if mvutypes.CutoverStageOfStatus(status) != mvutypes.CutoverRestored {
+		return bluegreen.Outcome{BlueGreen: status}, fmt.Errorf("%w: source diagnosis requires a restored blue window", mvutypes.ErrInvalidUpgradeIntent)
+	}
+	outcome := s.diagnosePublisherContinuity(ctx, status)
+	changed, pending := s.observeRestoredWritePooler(ctx, status)
+	if changed {
+		outcome.BlueGreen = status
+	}
+	if pending && !outcome.Report.Retry {
+		outcome.Report.Retry = true
+		outcome.Report.Sleep = new(5)
+	}
+	return outcome, nil
+}
+
+func (s *BlueGreenSwitchover) diagnosePublisherContinuity(ctx context.Context, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) bluegreen.Outcome {
+	if mvutypes.BlueGreenRebuildRequired(status) {
+		return bluegreen.Outcome{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, cutoverRecoveryTimeout)
+	defer cancel()
+
+	wasPending := mvutypes.RestoredPublisherDiagnosisPending(status)
+	err := verifyBoundPublisher(ctx, s.reader, s.owner, status)
+	if err == nil {
+		err = recordedReplicationFailure(status)
+	}
+	switch {
+	case err == nil && !wasPending:
+		// A matching watch event should not churn status or reset retry time.
+		return bluegreen.Outcome{}
+	case err == nil:
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue,
+			Reason: "PublisherMatches", Message: "The restored blue publisher matches the candidate's recorded publisher.",
+			LastTransitionTime: metav1.NewTime(s.now()),
+		})
+	case mvutypes.MarkBlueGreenRebuildRequired(status, err):
+		// The permanent reason is already recorded.
+	default:
+		mvutypes.MarkRestoredPublisherPending(status, metav1.NewTime(s.now()))
+		if !errors.Is(err, mvutypes.ErrSourcePublisherPending) {
+			logging.FromContext(ctx).WarnContext(ctx, "Could not check restored blue publisher", "error", err)
+		}
+	}
+	return bluegreen.Outcome{BlueGreen: status, Report: restoredWindowReport(status)}
 }
 
 // restoredWindowReport tells the user how the attempt can continue once blue
@@ -511,12 +589,15 @@ func restoredWindowReport(status *platformv1alpha1.PostgresBlueGreenUpgradeStatu
 	if mvutypes.BlueGreenRebuildRequired(status) {
 		return mvutypes.ReportFromError(mvutypes.ErrCandidateInvalid)
 	}
+	if mvutypes.RestoredPublisherDiagnosisPending(status) {
+		return mvutypes.RestoredPublisherPendingReport()
+	}
 	reason := "SwitchoverFailed"
 	if status.Switchover.TimedOutAt != nil {
 		reason = "SwitchoverTimedOut"
 	}
 	return reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed), Reason: reason,
-		Message: "Blue remains authoritative and its access is restored. A newer retry timestamp is required for another interruption."}
+		Message: "Blue remains authoritative and direct write access is restored. A newer retry timestamp is required for another interruption."}
 }
 
 // restoreBlue performs one pass of pre-commit restoration: the canonical
@@ -567,6 +648,13 @@ func (s *BlueGreenSwitchover) CommitObserved(ctx context.Context, attemptID stri
 	return s.endpoints.ObserveCommit(ctx, s.key, attemptID)
 }
 
+func (s *BlueGreenSwitchover) publisherSourceReader(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) func(context.Context) (*cnpgv1.Cluster, error) {
+	return func(ctx context.Context) (*cnpgv1.Cluster, error) {
+		source, err := s.environment(ctx, status.Blue)
+		return source, classifyReplacedEnvironment(err)
+	}
+}
+
 // RevalidateCandidate resumes partial control bootstrap, isolates only green,
 // and re-proves Candidate Ready without interrupting restored blue access.
 func (s *BlueGreenSwitchover) RevalidateCandidate(ctx context.Context, _ mvutypes.Intent, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
@@ -579,6 +667,12 @@ func (s *BlueGreenSwitchover) RevalidateCandidate(ctx context.Context, _ mvutype
 	}
 	blue, green, databases, err := s.inputs(ctx, status)
 	if err != nil {
+		return false, err
+	}
+	if err := verifySourcePublisher(blue, status); err != nil {
+		return false, err
+	}
+	if err := recordedReplicationFailure(status); err != nil {
 		return false, err
 	}
 	if len(w.GreenCredentialFingerprints) == 0 && w.ControlIdentity.PreparedAt == nil {
@@ -608,6 +702,9 @@ func (s *BlueGreenSwitchover) RevalidateCandidate(ctx context.Context, _ mvutype
 	}
 	ready, err := s.sql.VerifyCandidateCatchUp(ctx, blue, green, databases, status, id)
 	if err != nil || !ready {
+		return false, classifyReplicationIntegrityFailure(ctx, status, err, s.publisherSourceReader(status))
+	}
+	if err := refreshSourcePublisher(ctx, status, s.publisherSourceReader(status)); err != nil {
 		return false, err
 	}
 	parent, _, err := s.readAttempt(ctx, status.AttemptID)
@@ -706,14 +803,18 @@ func (s *BlueGreenSwitchover) readAttempt(ctx context.Context, attemptID string)
 }
 
 func (s *BlueGreenSwitchover) environment(ctx context.Context, environment *platformv1alpha1.BlueGreenEnvironmentStatus) (*cnpgv1.Cluster, error) {
+	return readCutoverEnvironment(ctx, s.reader, s.owner, environment)
+}
+
+func readCutoverEnvironment(ctx context.Context, reader client.Reader, parent *platformv1alpha1.PostgresCluster, environment *platformv1alpha1.BlueGreenEnvironmentStatus) (*cnpgv1.Cluster, error) {
 	if environment == nil || environment.Ref.Name == "" || environment.Ref.UID == "" {
 		return nil, errors.New("switchover environment identity is missing")
 	}
 	cluster := &cnpgv1.Cluster{}
-	if err := s.reader.Get(ctx, types.NamespacedName{Namespace: s.key.Namespace, Name: environment.Ref.Name}, cluster); err != nil {
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: parent.Namespace, Name: environment.Ref.Name}, cluster); err != nil {
 		return nil, err
 	}
-	if cluster.UID != environment.Ref.UID || cluster.DeletionTimestamp != nil || !finalizationOwns(s.owner, cluster) {
+	if cluster.UID != environment.Ref.UID || cluster.DeletionTimestamp != nil || !finalizationOwns(parent, cluster) {
 		return nil, errEnvironmentReplaced
 	}
 	return cluster, nil
@@ -730,12 +831,26 @@ func (s *BlueGreenSwitchover) inputs(ctx context.Context, status *platformv1alph
 	if err != nil {
 		return nil, nil, nil, classifyReplacedEnvironment(err)
 	}
-	green, err := s.environment(ctx, status.Green)
+	green, err := readCutoverCandidate(ctx, s.reader, s.owner, status.Green, status.AttemptID)
 	if err != nil {
-		return nil, nil, nil, classifyReplacedEnvironment(err)
+		return nil, nil, nil, err
 	}
 	databases, err := listManagedDatabases(ctx, liveReadClient{Client: s.client, reader: s.reader}, s.key)
 	return blue, green, databases, err
+}
+
+func readCutoverCandidate(ctx context.Context, reader client.Reader, parent *platformv1alpha1.PostgresCluster, environment *platformv1alpha1.BlueGreenEnvironmentStatus, attemptID string) (*cnpgv1.Cluster, error) {
+	candidate, err := readCutoverEnvironment(ctx, reader, parent, environment)
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("%w: recorded green CNPG Cluster is missing: %w", mvutypes.ErrCandidateInvalid, err)
+	}
+	if err != nil {
+		return nil, classifyReplacedEnvironment(err)
+	}
+	if candidate.Labels[blueGreenAttemptLabel] != attemptID {
+		return nil, fmt.Errorf("%w: green CNPG Cluster belongs to another attempt", mvutypes.ErrCandidateInvalid)
+	}
+	return candidate, nil
 }
 
 func classifyReplacedEnvironment(err error) error {

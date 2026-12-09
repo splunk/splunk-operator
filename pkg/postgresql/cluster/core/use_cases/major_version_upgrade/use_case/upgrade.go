@@ -207,6 +207,25 @@ func (h *MajorUpgradeUseCase) BlocksComponents() []string {
 	return blocked
 }
 
+// DiagnoseRestoredPublisher observes restored blue without starting an upgrade
+// retry or teardown. A verified direct route can coexist with an unavailable pooler.
+func (h *MajorUpgradeUseCase) DiagnoseRestoredPublisher(ctx context.Context) (reconciliationtypes.Report, error) {
+	intent, enabled, err := h.store.ReadRestoredPublisherIntent(ctx)
+	if err != nil || !enabled {
+		return reconciliationtypes.Report{}, err
+	}
+	h.intent = intent
+	if h.blueGreenSwitchover == nil {
+		return reconciliationtypes.Report{}, fmt.Errorf("%w: blue/green publisher diagnosis is not configured", mvutypes.ErrUpgradeFlowFailed)
+	}
+	status := mvutypes.LatestAttempt(intent.State).BlueGreen.DeepCopy()
+	outcome, err := h.blueGreenSwitchover.DiagnoseRestoredPublisher(ctx, status)
+	if outcome.BlueGreen == nil && outcome.Report.Name == "" {
+		return outcome.Report, err
+	}
+	return h.finishProgress(ctx, mvutypes.Progress{Report: outcome.Report, BlueGreen: outcome.BlueGreen}, err)
+}
+
 func (h *MajorUpgradeUseCase) Act(ctx context.Context) (reconciliationtypes.Report, error) {
 
 	intent, enabled, err := h.readIntent(ctx)

@@ -91,6 +91,64 @@ candidate readiness conditions to pass. The green identity and candidate
 endpoints are recorded under that entry's `blueGreen` status. They are not the
 application endpoint publication.
 
+### Recover after a source-primary change
+
+When authorizing subscription creation, the operator records blue's primary and
+WAL timeline in the same status update. A promotion that finishes before this
+update is saved can be followed by normal candidate preparation. After this point, the
+operator waits while CNPG reports a promotion in progress or cannot identify
+the primary. The candidate must pass its normal replication checks again
+before it can become ready.
+
+If the operator observes a confirmed change of primary or WAL timeline before
+the endpoint commit, it marks the candidate ineligible for switchover.
+An invalidated slot or a recorded apply error also requires a rebuild. PostgreSQL's apply-error count
+does not identify the underlying error, so the operator cannot use it to
+distinguish a disconnect from a data conflict.
+
+Before an interruption window, blue stays authoritative and client routing
+stays on blue. If a window has opened, the operator can restore write access to
+a promoted blue primary while its standbys recover. Before recording restoration,
+it verifies a write through blue's published direct write Service.
+While the attempt reports `Failed`, check `RestoredWritePoolerReady` in
+`blueGreen.conditions` if blue publishes a read-write PgBouncer endpoint.
+The condition becomes `True` when the pooler rollout is ready and the
+operator verifies a writable blue backend through that endpoint. The
+verification uses TLS and the blue superuser credentials. A verification
+error reports `Unknown`. The direct write Service can recover first.
+
+`RetryAvailable` remains
+false until the operator can confirm the publisher identity. Once it matches
+and `RetryAvailable=True`, submit a new retry timestamp. Use a timestamp newer
+than the verification and the timestamp in the `MajorUpgradeRetryConsumed`
+condition message, if present. When the operator saves a pending publisher
+check, it records any higher retry timestamp it saw during that check.
+Removing the annotation leaves the recorded timestamp in place.
+If the publisher becomes uncertain during catch-up, wait for verification
+and submit a newer timestamp before retrying.
+A later promotion can make the candidate ineligible while you are waiting to retry.
+After Endpoint Committed, recovery continues on green.
+
+For `CandidateRebuildRequired`, inspect the cause in `blueGreen.rebuildRequired`.
+Set `blueGreen.cancel: true` and wait for `Cancelled`, then set
+`blueGreen.cleanup: true` and wait for cleanup to finish. Clear the used
+gates and let the operator observe `allow: false` before you set `allow: true`
+for a fresh attempt. A retry timestamp cannot reuse this candidate.
+
+[Cancellation](#cancel-an-attempt) checks every owned source instance after
+a promotion, including the demoted primary. Check the cancellation condition
+if this step stays blocked. Wait for `Cancelled` before requesting cleanup.
+
+### Update the operator during a blue/green upgrade
+
+Before updating to an operator version that records
+`blueGreen.subscriptionPublisher`, finish or cancel any active attempt that
+has yet to commit its endpoints. An earlier operator may have authorized
+subscription creation without recording the publisher in the attempt status.
+The new operator requires a fresh candidate for such attempts even if the
+primary stayed the same. Attempts that have committed their endpoints continue
+recovery on green.
+
 ### Replication timers and transport recovery
 
 Set timers through `PostgresCluster.spec.postgresqlConfig` and verify effective
@@ -209,6 +267,12 @@ commit boundary. The operator never switches application projections back to
 blue after this write. Target Available is later: it proves the child
 publication barrier and effective green access. A deterministic
 `PostgresEndpointsPublished` Event is created once per attempt after that proof.
+
+The commit requires that the last primary and WAL timeline read from CNPG
+match the recorded publisher. CNPG updates its status separately from the
+ConfigMap write, so a promotion reported after that read can race the write.
+If the write succeeds, recovery continues on green. An atomic guarantee
+across these operations would require coordination with CNPG.
 
 At commit, backup and WAL production start transferring to green. The operator
 removes owned blue backup schedules, drains active backups, and restarts
@@ -456,7 +520,21 @@ old window's fencing or parity evidence.
 
 After a failed or expired interruption window, the operator reuses green only
 after it catches up with blue and passes every Candidate Ready check again.
-Until then the attempt reports `Upgrading`, and no new interruption starts.
+During catch-up the attempt reports `Upgrading`. Keep the accepted retry
+annotation in place until the attempt reports `SwitchingOver` for the new
+window. Changing or removing the annotation during catch-up requests a stop.
+To stop catch-up, remove the retry annotation and leave it absent until the
+attempt reports `Failed` with reason `RetryRequestChanged`. This status
+confirms that the operator saved the stop and scheduled another publisher
+check. If the attempt reports a different
+failure reason, follow the recovery guidance in that condition. If you
+restore the original annotation before the operator saves the stop,
+catch-up can resume and open another window. To retry after the stop, wait
+for `RetryAvailable=True` and submit a newer timestamp.
+
+Once the attempt reports `SwitchingOver`, the window continues even if you
+remove the retry annotation. To stop the attempt before endpoint commit,
+follow [Cancel an attempt](#cancel-an-attempt).
 
 Some failures mean the operator can no longer prove that green, or the
 attempt's frozen baseline, is valid:
@@ -507,8 +585,8 @@ reconciliation resumes, and the frozen configuration and database definitions
 are released. Green is retained, fenced, for explicit cleanup; it is never
 reopened. Blue keeps the publisher settings described in
 [Prepare a candidate](#prepare-a-candidate) until that cleanup. A blocked step keeps the attempt in `Cancelling` and retries; the
-condition message names the step. For source-slot blockers it also identifies
-the source instance, slot, and database.
+condition message names the step. It includes the source instance, slot, and
+database when the operator can identify them.
 
 Cancellation checks every owned source instance, including a demoted primary.
 After publisher NOLOGIN and session shutdown, it retires inactive, persistent,

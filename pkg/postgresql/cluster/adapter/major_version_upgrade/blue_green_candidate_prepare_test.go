@@ -17,6 +17,7 @@ limitations under the License.
 package majorupgradeadapter
 
 import (
+	"context"
 	"crypto/x509"
 	"strings"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	cnpgutils "github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
+	bluegreen "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/major_version_upgrade/use_case/blue_green"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -56,6 +58,7 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 		},
 		Status: cnpgv1.ClusterStatus{Certificates: cnpgv1.CertificatesStatus{CertificatesConfiguration: cnpgv1.CertificatesConfiguration{ServerCASecret: "orders-ca", ClientCASecret: "orders-client-ca"}}},
 	}
+	reportTestPublisher(source, "orders-1", 1)
 	setLogicalSlotSynchronization(&source.Spec)
 	database := &platformv1alpha1.PostgresDatabase{
 		ObjectMeta: metav1.ObjectMeta{Name: "orders-db", Namespace: "default", UID: types.UID("database-uid")},
@@ -92,7 +95,7 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 		BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: attemptID,
 			Blue:                           &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: source.Name, Namespace: source.Namespace, UID: source.UID}},
 			SourcePreparation:              &platformv1alpha1.BlueGreenSourcePreparationStatus{CompletedAt: &completedAt},
-			SourceConfigurationFingerprint: &fingerprint, CredentialFingerprints: credentials},
+			SourceConfigurationFingerprint: &fingerprint, CredentialFingerprints: credentials, SubscriptionCreationAuthorized: new(false)},
 	}}}
 	preparer := NewBlueGreenCandidatePreparer(client, key, parent, BlueGreenCandidatePlan{TargetImage: "postgres:18", TargetStorage: &targetStorage, TargetInstances: 3})
 	preparer.plan.TargetConfiguration = targetConfig
@@ -181,13 +184,75 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 	green.Status.ReadyInstances = 1
 	require.NoError(t, client.Update(t.Context(), green))
 	intent.State[0].BlueGreen.SubscriptionCreationAuthorized = new(false)
+	preparer.verifier = candidateGuardHook{onVerified: func() {
+		// CNPG finishes a promotion during verification, before any binding.
+		require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: source.Name, Namespace: source.Namespace}, source))
+		reportTestPublisher(source, "orders-2", 2)
+		require.NoError(t, client.Update(t.Context(), source))
+	}}
 	status, err = preparer.PrepareCandidate(t.Context(), intent)
+	preparer.verifier = candidateSourceVerifiedStub{}
 	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
 	assert.Equal(t, new(true), status.SubscriptionCreationAuthorized)
 	assert.Equal(t, new(false), intent.State[0].BlueGreen.SubscriptionCreationAuthorized, "a failed status save must not authorize creation")
 	var subscriptions cnpgv1.SubscriptionList
 	require.NoError(t, client.List(t.Context(), &subscriptions))
 	assert.Empty(t, subscriptions.Items, "creation waits for the next persisted pass")
+	assert.Equal(t, &platformv1alpha1.BlueGreenPublisherStatus{Primary: "orders-2", Timeline: 2}, status.SubscriptionPublisher)
+	assert.Nil(t, intent.State[0].BlueGreen.SubscriptionPublisher, "an unsaved authorization must leave no binding")
+	resumed, err := preparer.PrepareCandidate(t.Context(), intent)
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+	assert.Equal(t, new(true), resumed.SubscriptionCreationAuthorized)
+	assert.Equal(t, status.SubscriptionPublisher, resumed.SubscriptionPublisher)
+
+	// A request in progress is pending even on a pass that can create subscriptions.
+	promoting := source.DeepCopy()
+	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: source.Name, Namespace: source.Namespace}, promoting))
+	promoting.Status.TargetPrimary = "orders-3"
+	require.NoError(t, client.Update(t.Context(), promoting))
+	authorized := intent
+	authorized.State = []platformv1alpha1.PostgresMajorUpgradeStatus{*intent.State[0].DeepCopy()}
+	authorized.State[0].BlueGreen = resumed
+	_, err = preparer.PrepareCandidate(t.Context(), authorized)
+	require.ErrorIs(t, err, mvutypes.ErrSourcePublisherPending)
+
+	// A promotion after a lost status write can bind the new publisher.
+	// The same promotion invalidates any authorization that did commit.
+	reportTestPublisher(promoting, "orders-3", 3)
+	require.NoError(t, client.Update(t.Context(), promoting))
+	rebound, err := preparer.PrepareCandidate(t.Context(), intent)
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+	assert.Equal(t, &platformv1alpha1.BlueGreenPublisherStatus{Primary: "orders-3", Timeline: 3}, rebound.SubscriptionPublisher)
+	_, err = preparer.PrepareCandidate(t.Context(), authorized)
+	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+	require.ErrorContains(t, err, "orders-2 (timeline 2) to orders-3 (timeline 3)")
+	require.NoError(t, client.List(t.Context(), &subscriptions))
+	assert.Empty(t, subscriptions.Items)
+
+	legacyIntent := authorized
+	legacyIntent.State = []platformv1alpha1.PostgresMajorUpgradeStatus{*authorized.State[0].DeepCopy()}
+	legacyIntent.State[0].BlueGreen.SubscriptionPublisher = nil
+	_, err = preparer.PrepareCandidate(t.Context(), legacyIntent)
+	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+	require.ErrorContains(t, err, "missing an authorized blue publisher binding")
+
+	// An existing candidate with a subscription receives the same result with
+	// the switchover gate closed. The flow must persist the cause without
+	// starting an interruption or replacing the existing subscription.
+	subscription := preparer.buildCandidateSubscription(green.Name, "orders", subscriptionName(parent.Name, "orders"), attemptID)
+	require.NoError(t, client.Create(t.Context(), subscription))
+	authorized.State[0].Phase = new(string(mvutypes.ReadyForSwitchover))
+	outcome, err := bluegreen.New(mvutypes.ReadyForSwitchover, nil, preparer, nil).Advance(t.Context(), authorized)
+	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+	require.NotNil(t, outcome.BlueGreen.RebuildRequired)
+	assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, outcome.Report.Reason)
+	assert.Nil(t, outcome.BlueGreen.Switchover)
+	assert.Nil(t, outcome.BlueGreen.CommitReceipt)
+	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: subscription.Name, Namespace: subscription.Namespace}, new(cnpgv1.Subscription)))
+
+	reportTestPublisher(promoting, "orders-2", 2)
+	require.NoError(t, client.Update(t.Context(), promoting))
+
 	// A bootstrap Job that already ran the old contract may have partial data.
 	// Changing the Cluster spec cannot safely replay its initdb/import command.
 	legacy := green.DeepCopy()
@@ -216,11 +281,19 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 	driftIntent.State[0].BlueGreen = status.DeepCopy()
 	driftIntent.State[0].BlueGreen.AttemptID = driftIntent.AttemptID
 	driftIntent.State[0].BlueGreen.Green = nil
+	driftIntent.State[0].BlueGreen.SubscriptionCreationAuthorized = new(false)
 	_, err = preparer.PrepareCandidate(t.Context(), driftIntent)
 	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
 	assert.ErrorContains(t, err, "frozen blue/green configuration changed")
 	err = client.Get(t.Context(), types.NamespacedName{Name: candidateClusterName(parent.Name, driftIntent.AttemptID), Namespace: parent.Namespace}, &cnpgv1.Cluster{})
 	require.True(t, apierrors.IsNotFound(err), "source drift must be rejected before a second green is created")
+
+	require.NoError(t, client.Delete(t.Context(), unchangedLegacy))
+	_, err = preparer.PrepareCandidate(t.Context(), authorized)
+	require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+	require.ErrorContains(t, err, "is missing")
+	require.True(t, apierrors.IsNotFound(client.Get(t.Context(), types.NamespacedName{Name: green.Name, Namespace: green.Namespace}, new(cnpgv1.Cluster))),
+		"a missing bound green cannot be replaced in place")
 }
 
 func TestCandidatePreparerUsesLiveInstanceReaderAndExplicitWriter(t *testing.T) {
@@ -288,12 +361,12 @@ func TestCandidateValidationRejectsManagedSpecDrift(t *testing.T) {
 	base := desired.DeepCopy()
 	base.Labels = map[string]string{blueGreenAttemptLabel: "attempt-1"}
 	base.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(parent, platformv1alpha1.GroupVersion.WithKind("PostgresCluster"))}
-	require.NoError(t, preparer.validateCandidate(base, desired, source, "attempt-1"))
+	require.NoError(t, preparer.validateCandidate(base, desired, source))
 	scaled := base.DeepCopy()
 	scaled.Spec.Instances = source.Spec.Instances
 	scaled.Spec.MinSyncReplicas = source.Spec.MinSyncReplicas
 	scaled.Spec.MaxSyncReplicas = source.Spec.MaxSyncReplicas
-	require.NoError(t, preparer.validateCandidate(scaled, desired, source, "attempt-1"))
+	require.NoError(t, preparer.validateCandidate(scaled, desired, source))
 	tests := []struct {
 		name   string
 		mutate func(*cnpgv1.Cluster)
@@ -315,7 +388,7 @@ func TestCandidateValidationRejectsManagedSpecDrift(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			candidate := base.DeepCopy()
 			test.mutate(candidate)
-			require.ErrorIs(t, preparer.validateCandidate(candidate, desired, source, "attempt-1"), mvutypes.ErrCandidateInvalid)
+			require.ErrorIs(t, preparer.validateCandidate(candidate, desired, source), mvutypes.ErrCandidateInvalid)
 		})
 	}
 }
@@ -374,4 +447,14 @@ func TestCandidateClusterNameLeavesRoomForPoolerResources(t *testing.T) {
 	name := candidateClusterName(strings.Repeat("a", postgresIdentifierMaxLength), "attempt-1")
 	assert.LessOrEqual(t, len(name), candidateClusterNameMaxLength)
 	assert.LessOrEqual(t, len(candidatePoolerName(name, "rw")), postgresIdentifierMaxLength)
+}
+
+type candidateGuardHook struct {
+	candidateSourceVerifiedStub
+	onVerified func()
+}
+
+func (v candidateGuardHook) VerifyAndGuard(context.Context, *cnpgv1.Cluster, []declaredDatabase, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	v.onVerified()
+	return nil
 }
