@@ -107,7 +107,7 @@ func (testenv *TestCaseEnv) GetAPIReader() client.Reader {
 // referenced through the pod environment instead of being copied into S3/SQS
 // configuration.
 func (testenv *TestCaseEnv) injectAWSCredentials(cr client.Object) {
-	if ClusterProvider != "eks" || os.Getenv("AWS_ACCESS_KEY_ID") == "" || os.Getenv("AWS_SECRET_ACCESS_KEY") == "" {
+	if (ClusterProvider != "eks" && ClusterProvider != "kraken") || os.Getenv("AWS_ACCESS_KEY_ID") == "" || os.Getenv("AWS_SECRET_ACCESS_KEY") == "" {
 		return
 	}
 
@@ -302,7 +302,7 @@ func (testenv *TestCaseEnv) setup() error {
 
 	// Create secret object for index test
 	switch ClusterProvider {
-	case "eks":
+	case "eks", "kraken":
 		if err = testenv.createIndexSecret(); err != nil {
 			return err
 		}

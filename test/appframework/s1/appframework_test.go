@@ -56,7 +56,7 @@ var _ = Describe("s1appfw test", func() {
 	})
 
 	Context("Standalone deployment (S1) with App Framework", func() {
-		It("can deploy a Standalone instance with App Framework enabled, install apps then upgrade them", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:azure", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
+		It("can deploy a Standalone instance with App Framework enabled, install apps then upgrade them", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:azure", "cloud:kraken", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -190,7 +190,7 @@ var _ = Describe("s1appfw test", func() {
 	})
 
 	Context("Standalone deployment (S1) with App Framework", func() {
-		It("can deploy a Standalone instance with App Framework enabled, install apps then downgrade them", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
+		It("can deploy a Standalone instance with App Framework enabled, install apps then downgrade them", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -310,7 +310,7 @@ var _ = Describe("s1appfw test", func() {
 	})
 
 	Context("Standalone deployment (S1) with App Framework", func() {
-		It("can deploy a Standalone instance with App Framework enabled, install apps, scale up, install apps on new pod, scale down", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:azure", "feature:appframework"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
+		It("can deploy a Standalone instance with App Framework enabled, install apps, scale up, install apps on new pod, scale down", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:azure", "cloud:kraken", "feature:appframework"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -803,7 +803,7 @@ var _ = Describe("s1appfw test", func() {
 	})
 
 	Context("Standalone deployment (S1) with App Framework", func() {
-		It("can deploy a standalone instance with App Framework enabled for manual poll", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
+		It("can deploy a standalone instance with App Framework enabled for manual poll", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -1853,7 +1853,7 @@ var _ = Describe("s1appfw test", func() {
 	})
 
 	Context("Standalone deployment (S1) with App Framework", func() {
-		It("can deploy a Standalone instance with App Framework enabled, install apps and check isDeploymentInProgress is set for Standaloen and MC CR's", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
+		It("can deploy a Standalone instance with App Framework enabled, install apps and check isDeploymentInProgress is set for Standaloen and MC CR's", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:appframework"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################

@@ -320,7 +320,7 @@ func SetupLicenseConfigMap(ctx context.Context, testcaseEnvInst *TestCaseEnv) er
 	var err error
 
 	switch ClusterProvider {
-	case "eks":
+	case "eks", "kraken":
 		licenseFilePath, err = DownloadLicenseFromS3Bucket()
 	case "azure":
 		licenseFilePath, err = DownloadLicenseFromAzure(ctx, downloadDir)
