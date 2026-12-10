@@ -104,6 +104,48 @@ kubectl -n splunk-operator logs job/sok-kvs-ready -c wait-kvservice
 
 After correction rerun `helm upgrade`; the old readiness Job is replaced.
 
+## Connect a Splunk Enterprise release to KVService
+
+To configure Enterprise custom resources deployed in one namespace, add the
+following to your `splunk-enterprise` chart values. Set `workloadNamespace` to
+the namespace where those resources run. Use the namespace where the KVService
+backend runs in the address.
+
+```yaml
+kvServiceNamespacePatch:
+  enabled: true
+  workloadNamespace: "customer-workloads"
+  labels:
+    platform.splunk.com/kvservice: "enabled"
+    platform.splunk.com/tenant: "customer1"
+  annotations:
+    platform.splunk.com/kvservice-addr: "splunk-shared-kvservice-service.backend:8066"
+```
+
+Install or upgrade the Enterprise release after the backend is available. The
+chart still uses `namespaceOverride` to place Enterprise resources. If the
+workload namespace differs from the Helm release namespace, create it before
+running Helm. If they are the same, you can use `--create-namespace` on install.
+The Helm installer needs permission to create and delete the hook Job,
+ServiceAccount, ClusterRole and ClusterRoleBinding, and to grant read and
+patch access to the configured workload Namespace. The hook Job runs in the
+release namespace before install and upgrade and merges the configured metadata
+into the workload Namespace.
+
+Set `kvServiceNamespacePatch.enabled` to a boolean (`true` or `false`). When
+enabled, the chart requires an explicit workload namespace, tenant name, and
+backend address. See the
+[namespace metadata contract](KVServiceTenantLabels.md) for tenant and address
+requirements. Use an `https://` address for an HTTPS listener.
+
+The metadata applies to every supported Enterprise resource in the namespace,
+including resources installed by other releases. Use one release to manage the
+metadata. Disabling the option, rolling back, or uninstalling the release leaves
+the Namespace metadata in place. Manage the KVService keys on the Namespace
+directly if you need to remove or restore them. A failed hook can leave its
+ServiceAccount and cluster RBAC resources behind. Retry the enabled install or
+upgrade to replace them, or remove the named hook resources directly.
+
 ## Independent opt-ins and existing PostgreSQL
 
 For PostgreSQL without KVService, enable `sharedPostgres` and the backend

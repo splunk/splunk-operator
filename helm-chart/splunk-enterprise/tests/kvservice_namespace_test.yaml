@@ -1,0 +1,245 @@
+suite: KVService namespace metadata
+templates:
+  - templates/kvservice_namespace_patch.yaml
+  - templates/enterprise_v4_standalone.yaml
+  - templates/enterprise_v4_searchheadcluster.yaml
+release:
+  namespace: workloads
+set:
+  splunk-operator.enabled: false
+tests:
+  - it: leaves namespace metadata unmanaged by default
+    set:
+      standalone.enabled: true
+      standalone.namespaceOverride: other
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.namespace
+          value: other
+        template: templates/enterprise_v4_standalone.yaml
+
+  - it: runs the hook in the release namespace and scopes access to the configured workload namespace
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        image: mirror.example.com/kubectl:test
+        imagePullSecrets:
+          - name: mirror-credentials
+        securityContext:
+          runAsUser: 10001
+        labels:
+          platform.splunk.com/tenant: tenant1
+        annotations:
+          platform.splunk.com/kvservice-addr: https://splunk-backend-kvservice-service.shared:8066/
+      standalone.enabled: true
+      standalone.namespaceOverride: tenant-workloads
+    asserts:
+      - hasDocuments:
+          count: 4
+        template: templates/kvservice_namespace_patch.yaml
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.namespace
+          value: workloads
+        documentIndex: 0
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [namespaces]
+              resourceNames: [tenant-workloads]
+              verbs: [get, patch]
+        documentIndex: 1
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: subjects[0].namespace
+          value: workloads
+        documentIndex: 2
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.namespace
+          value: workloads
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: mirror.example.com/kubectl:test
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: mirror-credentials
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 10001
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - patch
+            - namespace
+            - tenant-workloads
+            - --type=merge
+            - --patch
+            - '{"metadata":{"annotations":{"platform.splunk.com/kvservice-addr":"https://splunk-backend-kvservice-service.shared:8066/"},"labels":{"platform.splunk.com/kvservice":"enabled","platform.splunk.com/tenant":"tenant1"}}}'
+        documentIndex: 3
+        template: templates/kvservice_namespace_patch.yaml
+      - equal:
+          path: metadata.namespace
+          value: tenant-workloads
+        template: templates/enterprise_v4_standalone.yaml
+
+  - it: rejects a string value for the opt-in
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: "false"
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: tenant1
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.enabled must be a boolean
+
+  - it: requires an explicit workload namespace when enabled
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        labels:
+          platform.splunk.com/tenant: tenant1
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.workloadNamespace is required when kvServiceNamespacePatch.enabled is true
+
+  - it: rejects an invalid workload namespace
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch.enabled: true
+      kvServiceNamespacePatch.workloadNamespace: Tenant_Workloads
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.workloadNamespace must be a valid Kubernetes namespace name
+
+  - it: requires a tenant label when enabled
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.enabled requires the platform.splunk.com/tenant label
+
+  - it: rejects an empty tenant label when enabled
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: ""
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.enabled requires the platform.splunk.com/tenant label
+
+  - it: requires the backend address when enabled
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: tenant1
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.enabled requires the platform.splunk.com/kvservice-addr annotation
+
+  - it: rejects an unsupported address without echoing the value
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: tenant1
+        annotations:
+          platform.splunk.com/kvservice-addr: https://splunk-backend-kvservice-service.shared.svc:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.annotations platform.splunk.com/kvservice-addr must use short Service DNS
+
+  - it: rejects labels outside the KVService metadata contract
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          unrelated: label
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.labels accepts only platform.splunk.com/kvservice and platform.splunk.com/tenant
+
+  - it: rejects a tenant name reserved by KVService
+    template: templates/kvservice_namespace_patch.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: kvservicesystem
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+    asserts:
+      - failedTemplate:
+          errorPattern: kvServiceNamespacePatch.labels platform.splunk.com/tenant must be a valid KVService tenant name
+
+  - it: allows a topology preset to deploy a consumer in a different namespace
+    template: templates/enterprise_v4_searchheadcluster.yaml
+    set:
+      kvServiceNamespacePatch:
+        enabled: true
+        workloadNamespace: tenant-workloads
+        labels:
+          platform.splunk.com/tenant: tenant1
+        annotations:
+          platform.splunk.com/kvservice-addr: splunk-backend-kvservice-service.shared:8066
+      sva.c3:
+        enabled: true
+        searchHeadClusters:
+          - name: shc
+      searchHeadCluster.namespaceOverride: other
+    asserts:
+      - equal:
+          path: items[0].metadata.namespace
+          value: other

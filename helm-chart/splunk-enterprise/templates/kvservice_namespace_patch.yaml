@@ -1,0 +1,145 @@
+{{- $namespacePatch := default dict .Values.kvServiceNamespacePatch -}}
+{{- if not (kindIs "bool" $namespacePatch.enabled) -}}
+{{- fail "kvServiceNamespacePatch.enabled must be a boolean (true or false)" -}}
+{{- end -}}
+{{- if $namespacePatch.enabled -}}
+{{- $workloadNamespace := $namespacePatch.workloadNamespace -}}
+{{- if not $workloadNamespace -}}
+{{- fail "kvServiceNamespacePatch.workloadNamespace is required when kvServiceNamespacePatch.enabled is true" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $workloadNamespace)) (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $workloadNamespace)) -}}
+{{- fail "kvServiceNamespacePatch.workloadNamespace must be a valid Kubernetes namespace name" -}}
+{{- end -}}
+{{- $labels := $namespacePatch.labels -}}
+{{- $annotations := $namespacePatch.annotations -}}
+{{- $enableKey := "platform.splunk.com/kvservice" -}}
+{{- $tenantKey := "platform.splunk.com/tenant" -}}
+{{- $addressKey := "platform.splunk.com/kvservice-addr" -}}
+{{- range $key := keys (default dict $labels) -}}
+{{- if not (has $key (list $enableKey $tenantKey)) -}}
+{{- fail "kvServiceNamespacePatch.labels accepts only platform.splunk.com/kvservice and platform.splunk.com/tenant" -}}
+{{- end -}}
+{{- end -}}
+{{- range $key := keys (default dict $annotations) -}}
+{{- if ne $key $addressKey -}}
+{{- fail "kvServiceNamespacePatch.annotations accepts only platform.splunk.com/kvservice-addr" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (toString (get (default dict $labels) $enableKey)) "enabled" -}}
+{{- fail "kvServiceNamespacePatch.enabled requires the platform.splunk.com/kvservice label to be enabled" -}}
+{{- end -}}
+{{- $tenant := get $labels $tenantKey -}}
+{{- if not $tenant -}}
+{{- fail "kvServiceNamespacePatch.enabled requires the platform.splunk.com/tenant label" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" $tenant)) (eq $tenant "kvservicesystem") (not (regexMatch "^[a-z][a-z0-9]{0,29}$" $tenant)) -}}
+{{- fail "kvServiceNamespacePatch.labels platform.splunk.com/tenant must be a valid KVService tenant name" -}}
+{{- end -}}
+{{- $address := get (default dict $annotations) $addressKey -}}
+{{- if not $address -}}
+{{- fail "kvServiceNamespacePatch.enabled requires the platform.splunk.com/kvservice-addr annotation" -}}
+{{- end -}}
+{{- /* Match the short Service DNS contract in pkg/splunk/util/kvservice_address.go. */ -}}
+{{- $addressPattern := "^(https?://)?splunk-[a-z0-9]([-a-z0-9]{0,36}[a-z0-9])?-kvservice-service[.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:8066/?$" -}}
+{{- if or (not (kindIs "string" $address)) (not (regexMatch $addressPattern $address)) -}}
+{{- fail "kvServiceNamespacePatch.annotations platform.splunk.com/kvservice-addr must use short Service DNS splunk-<name>-kvservice-service.<namespace>:8066" -}}
+{{- end -}}
+{{- $releaseNamespace := .Release.Namespace -}}
+{{- $releaseID := printf "%s/%s" $releaseNamespace .Release.Name | sha256sum | trunc 10 -}}
+{{- $name := printf "%s-kvs-ns-%s" (.Release.Name | trunc 45 | trimAll "-.") $releaseID -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $releaseNamespace | quote }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-20"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-20"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [{{ $workloadNamespace | quote }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $releaseNamespace | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $releaseNamespace | quote }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml $namespacePatch.securityContext | nindent 8 }}
+      {{- with $namespacePatch.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: patch-namespace
+          image: {{ $namespacePatch.image | quote }}
+          command: ["/bin/kubectl"]
+          args:
+            - patch
+            - namespace
+            - {{ $workloadNamespace | quote }}
+            - --type=merge
+            - --patch
+            - {{ dict "metadata" (dict "labels" $labels "annotations" $annotations) | toJson | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - name: cache
+              mountPath: /tmp
+          env:
+            - name: HOME
+              value: /tmp
+      volumes:
+        - name: cache
+          emptyDir:
+            sizeLimit: 16Mi
+{{- end }}
