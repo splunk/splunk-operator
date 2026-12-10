@@ -82,6 +82,46 @@ defaultKVStoreType = local
 postgresMigrateOnStartup = false
 ```
 
+### Inputlookup cursor default and customer override
+
+For KVService-enabled workloads other than IndexerCluster, SOK supplies this default in
+`$SPLUNK_HOME/etc/apps/100-sok/local/limits.conf`:
+
+```ini
+[inputlookup]
+inputlookup_cursor = false
+```
+
+Active inputlookup cursor state is held in memory inside one KVService pod.
+Subsequent batches must reach that same pod; ordinary multi-replica Service routing does not
+guarantee this. Streaming and prefetch settings are unchanged.
+
+Customers can override the default through the existing Enterprise CR
+`spec.defaults` field. Merge the following into any existing defaults on the
+relevant SearchHeadCluster or Standalone CR:
+
+```yaml
+spec:
+  defaults: |
+    splunk:
+      conf:
+        limits:
+          directory: /opt/splunk/etc/system/local
+          content:
+            inputlookup:
+              inputlookup_cursor: true
+```
+
+Ansible writes the explicit value to `system/local/limits.conf`, which has
+higher precedence than the managed `100-sok` default. Setting it to `false`
+explicitly is also supported. Enable cursor mode only when reliable cursor
+routing is provided. IndexerCluster does not receive this cursor override; its
+existing KVService connection settings are unchanged.
+
+Disabling KVService removes the managed cursor default while preserving customer
+`system/local` overrides. Make configuration changes through the Enterprise CR;
+do not edit the generated file or defaults ConfigMap directly.
+
 ## Configuration and health
 
 Workload settings such as image, resources, scheduling, Service customization,

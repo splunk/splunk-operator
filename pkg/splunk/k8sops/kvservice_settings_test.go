@@ -123,8 +123,17 @@ func TestGetSplunkStatefulSetKVServiceSystemLocalDefaults(t *testing.T) {
 			assert.Equal(t, tc.cr.GetUID(), owner.UID)
 			var defaults splcommon.DefaultYML
 			require.NoError(t, yaml.Unmarshal([]byte(cm.Data["conf-defaults.yml"]), &defaults))
-			assert.Len(t, defaults.Splunk.Conf, 1)
-			require.NotEmpty(t, defaults.Splunk.Conf, "configuration entry is required for the following checks")
+			if tc.role == k8sops.SplunkIndexer {
+				require.Len(t, defaults.Splunk.Conf, 1, "indexers receive only connection settings")
+			} else {
+				require.Len(t, defaults.Splunk.Conf, 2)
+				lookupDefaults := defaults.Splunk.Conf[1]
+				assert.Equal(t, "limits", lookupDefaults.ConfFileName)
+				assert.Equal(t, splunkconfig.SOKAppDir, lookupDefaults.Value.Directory)
+				assert.Equal(t, splcommon.ConfFileStanzas{
+					"inputlookup": {"inputlookup_cursor": "false"},
+				}, lookupDefaults.Value.Stanzas)
+			}
 			conf := defaults.Splunk.Conf[0]
 			assert.Equal(t, "server", conf.ConfFileName)
 			assert.Empty(t, conf.Value.Directory, "use the implicit system/local target")
@@ -226,9 +235,7 @@ func TestKVServiceDefaultsUpdateAndOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, initial.Immutable)
 	assert.True(t, *initial.Immutable)
-	set, err := splunkconfig.ForRole(k8sops.SplunkStandalone).
-		NonSensitiveConfDir("").
-		With(kvservice.Conf("splunk-changed-kvservice-service.backend:8066", "customer")).Build()
+	set, err := kvservice.Conf("splunk-changed-kvservice-service.backend:8066", "customer").Contribute(k8sops.SplunkStandalone)
 	require.NoError(t, err)
 	owner := splcommon.AsOwner(cr, true)
 	changed, err := configworkflow.EnsureConfigMap(t.Context(), c, cr, set.NonSensitive, &owner)
@@ -263,7 +270,10 @@ func TestGetSplunkStatefulSetWithoutKVServiceKeepsLocalDefaults(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: "workload", Name: defaults.Name}, &cm))
 	var data splcommon.DefaultYML
 	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["conf-defaults.yml"]), &data))
-	require.Len(t, data.Splunk.Conf, 1)
+	require.Len(t, data.Splunk.Conf, 2)
+	assert.Equal(t, "limits", data.Splunk.Conf[1].ConfFileName)
+	assert.Equal(t, splunkconfig.SOKAppDir, data.Splunk.Conf[1].Value.Directory)
+	assert.Empty(t, data.Splunk.Conf[1].Value.Stanzas)
 	assert.Equal(t, splcommon.ConfFileStanzas{"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"}}, data.Splunk.Conf[0].Value.Stanzas)
 }
 
@@ -303,7 +313,10 @@ func TestNamespaceKVServiceChangesUpdateAndRestoreLocalPodDefaults(t *testing.T)
 	require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: "workload", Name: disabledName}, &cm))
 	var data splcommon.DefaultYML
 	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["conf-defaults.yml"]), &data))
-	require.Len(t, data.Splunk.Conf, 1)
+	require.Len(t, data.Splunk.Conf, 2)
+	assert.Equal(t, "limits", data.Splunk.Conf[1].ConfFileName)
+	assert.Equal(t, splunkconfig.SOKAppDir, data.Splunk.Conf[1].Value.Directory)
+	assert.Empty(t, data.Splunk.Conf[1].Value.Stanzas)
 	assert.Equal(t, splcommon.ConfFileStanzas{"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"}}, data.Splunk.Conf[0].Value.Stanzas)
 	env := map[string]string{}
 	for _, item := range disabled.Spec.Template.Spec.Containers[0].Env {
