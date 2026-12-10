@@ -113,7 +113,7 @@ API from completed Pods owned by the client Job. Namespace teardown removes succ
 Jobs; failure preservation keeps them for diagnostics. Cluster/database Delete
 specs check published child resources and cluster PVC removal before teardown.
 
-`CLUSTER_PROVIDER` controls shell provider defaults; `TEST_CLUSTER_PLATFORM` selects cluster setup and Go test provider behavior. Kraken sets both to `kraken`.
+`CLUSTER_PROVIDER` controls shell provider defaults; `TEST_CLUSTER_PLATFORM` selects cluster setup and Go test provider behavior. Kraken is an internal CI infrastructure provider; references to it in test labels and CI describe internal test environments.
 
 ## Nightly artifact inputs in CI
 

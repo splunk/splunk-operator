@@ -71,7 +71,7 @@ var _ = Describe("Ingestor rolling restart driven by reconcile loop", Label("tie
 	//  4. Verify no restart_required remains on any pod.
 	Context("IngestorCluster with 3 replicas", func() {
 		It("rolling restart via reconcile loop evicts pods one-by-one and returns to Ready",
-			Label("sva:ingestor"), NodeTimeout(2*time.Hour),
+			Label("sva:ingestor", "cloud:kraken"), NodeTimeout(2*time.Hour),
 			func(ctx SpecContext) {
 				const replicas = 3
 				icName := deployment.GetName() + "-ingest"
