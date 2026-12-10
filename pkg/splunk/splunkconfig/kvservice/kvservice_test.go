@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
+	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,7 +29,13 @@ func TestConnectionString(t *testing.T) {
 		t.Run(address, func(t *testing.T) {
 			set, err := Conf(address, "tenant1").Contribute(common.SplunkStandalone)
 			require.NoError(t, err)
-			require.Len(t, set.NonSensitive, 1)
+			require.Len(t, set.NonSensitive, 2)
+			require.Empty(t, set.NonSensitive[0].Value.Directory)
+			require.Equal(t, "limits", set.NonSensitive[1].ConfFileName)
+			require.Equal(t, splunkconfig.SOKAppDir, set.NonSensitive[1].Value.Directory)
+			require.Equal(t, common.ConfFileStanzas{
+				"inputlookup": {"inputlookup_cursor": "false"},
+			}, set.NonSensitive[1].Value.Stanzas)
 			stanzas := set.NonSensitive[0].Value.Stanzas
 			want := address
 			if address == "splunk-backend-kvservice-service.default:8066" {
@@ -53,10 +60,13 @@ func TestRejectInvalidEndpoint(t *testing.T) {
 func TestEmptyConnectionStringSelectsLocal(t *testing.T) {
 	set, err := Conf("", "tenant1").Contribute(common.SplunkStandalone)
 	require.NoError(t, err)
-	require.Len(t, set.NonSensitive, 1)
+	require.Len(t, set.NonSensitive, 2)
 	require.Equal(t, common.ConfFileStanzas{
 		"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"},
 	}, set.NonSensitive[0].Value.Stanzas)
+	require.Equal(t, "limits", set.NonSensitive[1].ConfFileName)
+	require.Equal(t, splunkconfig.SOKAppDir, set.NonSensitive[1].Value.Directory)
+	require.Empty(t, set.NonSensitive[1].Value.Stanzas, "withdraw only the managed cursor default")
 }
 
 func TestDeployerUsesSearchHeadClientSettings(t *testing.T) {
@@ -77,5 +87,20 @@ func TestExcludedRolesDoNotReceiveConnectionString(t *testing.T) {
 		set, err := Conf("http://splunk-backend-kvservice-service.default:8066", "tenant1").Contribute(role)
 		require.NoError(t, err)
 		require.Empty(t, set.NonSensitive)
+	}
+}
+
+func TestIndexersKeepConnectionSettingsWithoutCursorOverride(t *testing.T) {
+	for _, address := range []string{"", "http://splunk-backend-kvservice-service.default:8066"} {
+		t.Run(address, func(t *testing.T) {
+			set, err := Conf(address, "tenant1").Contribute(common.SplunkIndexer)
+			require.NoError(t, err)
+			require.Len(t, set.NonSensitive, 1)
+			require.Equal(t, "server", set.NonSensitive[0].ConfFileName)
+			require.Empty(t, set.NonSensitive[0].Value.Directory)
+			if address != "" {
+				require.Equal(t, address, set.NonSensitive[0].Value.Stanzas["kvstore"]["kvserviceConnectionString"])
+			}
+		})
 	}
 }
