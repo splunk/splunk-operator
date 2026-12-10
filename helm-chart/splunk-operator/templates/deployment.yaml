@@ -101,6 +101,10 @@ spec:
             - name: GODEBUG
               value: "fips140=on"
 {{- end }}
+{{- if .Values.splunkOperator.ignorePass4SymmKeyLength }}
+            - name: IGNORE_PASS4SYMMKEY_LENGTH
+              value: "true"
+{{- end }}
 {{- with .Values.extraEnvs }}
 {{- toYaml . | trim | nindent 12 }}
 {{- end }}

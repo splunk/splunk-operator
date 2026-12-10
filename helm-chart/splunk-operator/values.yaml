@@ -334,6 +334,14 @@ splunkOperator:
   fips:
     enabled: false
 
+  # Skip the minimum length check that the operator applies to pass4SymmKey in the
+  # namespace-scoped secret (splunk-<namespace>-secret). An empty pass4SymmKey is still
+  # rejected, and the checks for all other secrets (password, idxc_secret, shc_secret,
+  # hec_token) are unchanged. Leave this false unless pass4SymmKey has to keep a value
+  # that is shorter than the operator's minimum.
+  # reference: https://splunk.github.io/splunk-operator/PasswordManagement
+  ignorePass4SymmKeyLength: false
+
 # Array with extra yaml to deploy with the chart. Evaluated as a template
 extraManifests: []
 # extraManifests:
