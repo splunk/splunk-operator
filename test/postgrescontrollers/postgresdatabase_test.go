@@ -311,7 +311,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-database-scenarios"
 	)
 
 	It("postgrescontrollers, integration, postgres-database-scenarios: multiple databases in one CR all reach Ready",
-		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "feature:postgres"),
+		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:postgres"),
 		NodeTimeout(testenv.ShortTimeout),
 		func(ctx SpecContext) {
 			ns := testcaseEnvInst.GetName()

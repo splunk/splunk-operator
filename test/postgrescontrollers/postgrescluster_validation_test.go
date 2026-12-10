@@ -140,7 +140,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-validation", Label(
 	)
 
 	It("postgrescontrollers, integration, postgres-validation: apiserver rejects enabled backup without a provider",
-		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "feature:postgres"),
+		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:postgres"),
 		NodeTimeout(testenv.ShortTimeout),
 		func(ctx SpecContext) {
 			ns := testcaseEnvInst.GetName()

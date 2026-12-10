@@ -85,7 +85,14 @@ var _ = Describe("Monitoring Console C3 scale-up tests", func() {
 				Expect(testenv.TeardownTestCaseEnv(ctx, testcaseEnvInst, deployment)).To(Succeed(), "Failed to teardown test case environment")
 			})
 
-			It("MC can configure SHC, indexer instances after scale up and standalone in a namespace", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "variant:"+cfg.Label, "feature:monitoringconsole"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+			cloudLabels := []string{"cloud:aws"}
+			if cfg.Label == "manager" {
+				cloudLabels = append(cloudLabels, "cloud:kraken")
+			}
+			labels := []string{"tier:e2e-pr", "sva:c3"}
+			labels = append(labels, cloudLabels...)
+			labels = append(labels, "variant:"+cfg.Label, "feature:monitoringconsole")
+			It("MC can configure SHC, indexer instances after scale up and standalone in a namespace", Label(labels...), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 				RunC3MCScaleUpTest(ctx, deployment, testcaseEnvInst, cfg)
 			})
 		})

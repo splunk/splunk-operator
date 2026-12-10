@@ -37,6 +37,11 @@ var _ = Describe("License Manager test", func() {
 
 	for _, tc := range masterManagerLMConfigs {
 		tc := tc
+		s1Labels := []string{"tier:e2e-pr", "sva:s1", "cloud:aws"}
+		if tc.Label == "manager" {
+			s1Labels = append(s1Labels, "cloud:kraken")
+		}
+		s1Labels = append(s1Labels, "variant:"+tc.Label, "feature:licensemanager")
 
 		Context("Standalone deployment (S1) with "+tc.Label, func() {
 			BeforeEach(func() {
@@ -49,7 +54,7 @@ var _ = Describe("License Manager test", func() {
 				Expect(testenv.TeardownTestCaseEnv(ctx, testcaseEnvInst, deployment)).To(Succeed(), "Failed to teardown test case environment")
 			})
 
-			It("Splunk Operator can configure LM with Standalone in S1 SVA", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "variant:"+tc.Label, "feature:licensemanager"), func() {
+			It("Splunk Operator can configure LM with Standalone in S1 SVA", Label(s1Labels...), func() {
 				RunLMS1Test(ctx, deployment, testcaseEnvInst, tc.NewConfig())
 			})
 		})

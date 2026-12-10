@@ -57,7 +57,7 @@ var _ = Describe("c3appfw test", func() {
 	})
 
 	Context("Single Site Indexer Cluster with Search Head Cluster (C3) and App Framework", func() {
-		It("can deploy a C3 SVA with App Framework enabled, install apps then upgrade them", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+		It("can deploy a C3 SVA with App Framework enabled, install apps then upgrade them", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -360,7 +360,7 @@ var _ = Describe("c3appfw test", func() {
 	})
 
 	Context("Single Site Indexer Cluster with Search Head Cluster (C3) with App Framework", func() {
-		It("can deploy a C3 SVA with App Framework enabled, install apps then downgrade them", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:azure", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+		It("can deploy a C3 SVA with App Framework enabled, install apps then downgrade them", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:azure", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -776,7 +776,7 @@ var _ = Describe("c3appfw test", func() {
 	})
 
 	Context("Clustered deployment (C3 - clustered indexer, search head cluster)", func() {
-		It("can deploy a C3 SVA and have apps installed locally on Cluster Manager and Deployer", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:azure", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+		It("can deploy a C3 SVA and have apps installed locally on Cluster Manager and Deployer", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:azure", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -2820,7 +2820,7 @@ var _ = Describe("c3appfw test", func() {
 	})
 
 	Context("Single Site Indexer Cluster with Search Head Cluster (C3) and App Framework", func() {
-		It("can deploy a C3 SVA with App Framework enabled and check isDeploymentInProgressFlag for CM and SHC CR's", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+		It("can deploy a C3 SVA with App Framework enabled and check isDeploymentInProgressFlag for CM and SHC CR's", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 
 			/*
 			   Test Steps

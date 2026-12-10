@@ -70,7 +70,7 @@ var _ = Describe("Indexing and Clustering Test", func() {
 	})
 
 	Context("Single-site cluster deployment (C3)", func() {
-		It("all indexer peers are registered on cluster manager", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "variant:manager", "feature:idxclustering"), NodeTimeout(testenv.MediumLongTimeout), func(ctx SpecContext) {
+		It("all indexer peers are registered on cluster manager", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "cloud:kraken", "variant:manager", "feature:idxclustering"), NodeTimeout(testenv.MediumLongTimeout), func(ctx SpecContext) {
 
 			indexerCount := 3
 			err := c3Config.DeployAndVerifyC3(ctx, deployment, testcaseEnvInst, indexerCount, false /*no shc*/)

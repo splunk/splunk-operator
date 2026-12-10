@@ -45,7 +45,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 	})
 
 	It("postgrescontrollers, integration, postgres-scaling: resizes storage and returns to Ready",
-		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "feature:postgres"),
+		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:postgres"),
 		NodeTimeout(testenv.MediumTimeout),
 		func(ctx SpecContext) {
 			ns := testcaseEnvInst.GetName()
