@@ -25,7 +25,7 @@ type CloudStorageBackend interface {
 // are used by S3 and GCP; Azure ignores them.
 func NewCloudStorageBackend(bucket, dataBucket string) CloudStorageBackend {
 	switch ClusterProvider {
-	case "eks":
+	case "eks", "kraken":
 		return NewS3Backend(bucket, dataBucket)
 	case "azure":
 		return NewAzureBackend()
