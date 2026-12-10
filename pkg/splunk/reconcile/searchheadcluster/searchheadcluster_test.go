@@ -47,6 +47,7 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
+	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -272,7 +273,17 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 				require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cmName}, &cm))
 				var data splcommon.DefaultYML
 				require.NoError(t, yaml.Unmarshal([]byte(cm.Data["conf-defaults.yml"]), &data))
-				require.Len(t, data.Splunk.Conf, 1)
+				require.Len(t, data.Splunk.Conf, 2)
+				require.Equal(t, "server", data.Splunk.Conf[0].ConfFileName)
+				require.Empty(t, data.Splunk.Conf[0].Value.Directory)
+				limits := data.Splunk.Conf[1]
+				require.Equal(t, "limits", limits.ConfFileName)
+				require.Equal(t, splunkconfig.SOKAppDir, limits.Value.Directory)
+				if step.label == "enabled" {
+					require.Equal(t, splcommon.ConfFileStanzas{"inputlookup": {"inputlookup_cursor": "false"}}, limits.Value.Stanzas)
+				} else {
+					require.Empty(t, limits.Value.Stanzas)
+				}
 				want := splcommon.ConfFileStanzas{"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"}}
 				if step.label == "enabled" {
 					want = splcommon.ConfFileStanzas{

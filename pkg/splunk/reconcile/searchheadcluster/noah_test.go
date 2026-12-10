@@ -385,7 +385,14 @@ func TestNoahNamespaceKVServiceDefaultsUseSystemLocalDictionary(t *testing.T) {
 				} `yaml:"splunk"`
 			}
 			require.NoError(t, yaml.Unmarshal([]byte(configMap.Data["conf-defaults.yml"]), &defaults))
-			require.Len(t, defaults.Splunk.Conf, 1)
+			require.Len(t, defaults.Splunk.Conf, 2)
+			limits := defaults.Splunk.Conf["limits"]
+			assert.Equal(t, "/opt/splunk/etc/apps/100-sok/local", limits.Directory)
+			if enabled {
+				assert.Equal(t, splcommon.ConfFileStanzas{"inputlookup": {"inputlookup_cursor": "false"}}, limits.Stanzas)
+			} else {
+				assert.Empty(t, limits.Stanzas)
+			}
 			require.Contains(t, defaults.Splunk.Conf, "server")
 			server := defaults.Splunk.Conf["server"]
 			assert.Empty(t, server.Directory, "Noah and KVService share the implicit system/local target")

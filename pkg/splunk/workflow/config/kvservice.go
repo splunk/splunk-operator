@@ -22,7 +22,6 @@ import (
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
-	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig/kvservice"
 )
 
@@ -55,10 +54,9 @@ func ResolveKVServiceClientConfig(ctx context.Context, c common.ControllerClient
 	if err != nil {
 		return KVServiceClientConfig{}, err
 	}
-	set, err := splunkconfig.ForRole(role).
-		NonSensitiveConfDir("").
-		With(kvservice.Conf(settings.ConnectionString, settings.Tenant)).
-		Build()
+	// Preserve the feature's per-file targets: connection settings belong in
+	// system/local, while lookup defaults must allow customer overrides.
+	set, err := kvservice.Conf(settings.ConnectionString, settings.Tenant).Contribute(role)
 	if err != nil {
 		return KVServiceClientConfig{}, err
 	}
