@@ -16,6 +16,28 @@ splunk-operator:
 splunk-universalforwarder:
   enabled: false
 
+# Configure access to an existing KVService by patching the workload Namespace.
+kvServiceNamespacePatch:
+  # Supply the workload namespace, tenant label, and backend address annotation when enabled.
+  enabled: false
+  # workloadNamespace: "customer-workloads"
+  labels:
+    platform.splunk.com/kvservice: "enabled"
+    # platform.splunk.com/tenant: "customer1"
+  annotations: {}
+    # platform.splunk.com/kvservice-addr: "splunk-shared-kvservice-service.backend:8066"
+  # Override for your Kubernetes version or an air-gapped mirror.
+  image: registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788
+  imagePullSecrets: []
+  # Override numeric IDs for namespace-specific policies such as OpenShift SCCs.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+
 sva:
 
   # Single Server Deployment (S1)

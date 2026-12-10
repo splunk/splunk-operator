@@ -380,6 +380,9 @@ release "splunk-operator-test" uninstalled
 
 The Splunk Enterprise chart allows you to install and configure Splunk Enterprise custom resources. The ```splunk/splunk-enterprise``` chart has the ```splunk/splunk-operator``` chart as a dependency by default.
 
+To configure KVService for supported Enterprise resources in a workload namespace, see
+[Connect a Splunk Enterprise release to KVService](../operate/KVServiceHelm.md#connect-a-splunk-enterprise-release-to-kvservice).
+
 If the operator is already installed then you will need to disable the dependency:
 ```
 helm install --set splunk-operator.enabled=false <RELEASE_NAME> splunk/splunk-enterprise -n <RELEASE_NAMESPACE>
