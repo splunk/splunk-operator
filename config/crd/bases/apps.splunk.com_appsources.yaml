@@ -1,0 +1,307 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.18.0
+    splunk.com/feature-stage: Alpha
+  labels:
+    splunk.com/feature-stage: alpha
+  name: appsources.apps.splunk.com
+spec:
+  group: apps.splunk.com
+  names:
+    kind: AppSource
+    listKind: AppSourceList
+    plural: appsources
+    singular: appsource
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].reason
+      name: Status
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="BackendAccessible")].status
+      name: Backend
+      priority: 1
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="SecretValid")].status
+      name: Secret
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AppSource is the Schema for the appsources API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AppSourceSpec defines the desired state of an AppSource.
+            properties:
+              auth:
+                description: Auth references credentials for source types that require
+                  authentication.
+                properties:
+                  secretRef:
+                    description: SecretRef references the Kubernetes Secret containing
+                      source credentials.
+                    properties:
+                      name:
+                        default: ""
+                        description: |-
+                          Name of the referent.
+                          This field is effectively required, but due to backwards compatibility is
+                          allowed to be empty. Instances of this type with an empty value here are
+                          almost certainly wrong.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                required:
+                - secretRef
+                type: object
+              azureBlob:
+                description: AzureBlob configures an Azure Blob Storage source.
+                properties:
+                  container:
+                    description: Container is the blob container that stores app packages.
+                    minLength: 1
+                    type: string
+                  endpoint:
+                    description: |-
+                      Endpoint is the Azure Blob Storage service endpoint. Required: unlike
+                      AWS S3 or GCS, there is no default, account-independent Azure Blob
+                      endpoint to fall back to.
+                    pattern: ^https://[^[:space:]]+$
+                    type: string
+                  path:
+                    description: Path is the prefix under the container to scan for
+                      app packages.
+                    type: string
+                required:
+                - container
+                - endpoint
+                type: object
+              gcs:
+                description: GCS configures a Google Cloud Storage source.
+                properties:
+                  bucket:
+                    description: Bucket is the bucket name that stores app packages.
+                    minLength: 1
+                    type: string
+                  endpoint:
+                    description: |-
+                      Endpoint optionally overrides the GCS service endpoint. When empty, the
+                      controller uses the storage library default endpoint.
+                      An override must start with http:// or https:// and contain no whitespace.
+                    pattern: ^(https?://[^[:space:]]+)?$
+                    type: string
+                  path:
+                    description: Path is the prefix under the bucket to scan for app
+                      packages.
+                    type: string
+                required:
+                - bucket
+                type: object
+              git:
+                description: Git configures a Git repository source.
+                properties:
+                  ref:
+                    default: main
+                    description: |-
+                      Ref resolves in this order: exact full ref, branch name, then tag name.
+                      For example, "refs/heads/main" resolves as an exact ref.
+                    type: string
+                  repo:
+                    description: Repo is the repository URL to validate.
+                    type: string
+                required:
+                - repo
+                type: object
+                x-kubernetes-validations:
+                - message: git.repo must use https://
+                  rule: self.repo.matches('^https://[^[:space:]]+$')
+              s3:
+                description: S3 configures an Amazon S3 object storage source.
+                properties:
+                  bucket:
+                    description: Bucket is the bucket name that stores app packages.
+                    minLength: 1
+                    type: string
+                  endpoint:
+                    description: |-
+                      Endpoint optionally overrides the default AWS S3 endpoint for the given
+                      Region. Leave unset to use AWS S3 directly.
+                      An override must start with http:// or https:// and contain no whitespace.
+                    pattern: ^(https?://[^[:space:]]+)?$
+                    type: string
+                  path:
+                    description: Path is the prefix under the bucket to scan for app
+                      packages.
+                    type: string
+                  region:
+                    description: |-
+                      Region is the AWS region used for signing and, when Endpoint is unset,
+                      for resolving the default AWS S3 endpoint. Required even when Endpoint
+                      is set, since the request signature embeds the region regardless of
+                      which host the request is sent to.
+                    pattern: ^[a-z]{2}(-[a-z]+)+-\d+$
+                    type: string
+                required:
+                - bucket
+                - region
+                type: object
+              splunkbase:
+                description: SplunkBase configures a Splunkbase source.
+                properties:
+                  limit:
+                    default: 10
+                    description: |-
+                      Limit is the maximum number of apps to inspect from Splunkbase.
+                      When omitted, it defaults to 10. Explicit values must be between 1 and 1000.
+                    format: int32
+                    maximum: 1000
+                    minimum: 1
+                    type: integer
+                type: object
+              type:
+                description: |-
+                  Type selects the AppSource backend.
+                  Valid values are "git", "s3", "gcs", "azureBlob", and "splunkbase".
+                enum:
+                - git
+                - s3
+                - gcs
+                - azureBlob
+                - splunkbase
+                type: string
+            required:
+            - type
+            type: object
+            x-kubernetes-validations:
+            - message: s3 configuration is required when type is s3
+              rule: self.type != 's3' || has(self.s3)
+            - message: git configuration is required when type is git
+              rule: self.type != 'git' || has(self.git)
+            - message: gcs configuration is required when type is gcs
+              rule: self.type != 'gcs' || has(self.gcs)
+            - message: azure blob configuration is required when type is azureBlob
+              rule: self.type != 'azureBlob' || has(self.azureBlob)
+            - message: splunkbase configuration is required when type is splunkbase
+              rule: self.type != 'splunkbase' || has(self.splunkbase)
+            - message: auth is required when type is s3
+              rule: self.type != 's3' || has(self.auth)
+            - message: auth is required when type is azureBlob
+              rule: self.type != 'azureBlob' || has(self.auth)
+            - message: auth is required when type is gcs
+              rule: self.type != 'gcs' || has(self.auth)
+            - message: auth is required when type is splunkbase
+              rule: self.type != 'splunkbase' || has(self.auth)
+            - message: auth.secretRef.name must not be empty when auth is set
+              rule: '!has(self.auth) || size(self.auth.secretRef.name) > 0'
+            - message: exactly one of s3, splunkbase, git, gcs, or azureBlob must
+                be specified
+              rule: '[has(self.s3), has(self.git), has(self.gcs), has(self.azureBlob),
+                has(self.splunkbase)].filter(x, x == true).size() == 1'
+          status:
+            description: AppSourceStatus defines the observed state of AppSource.
+            properties:
+              conditions:
+                description: Conditions represent the current state of the AppSource.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              lastPolledTime:
+                description: LastPolledTime is the last time the AppSource was polled.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the most recent generation observed
+                  for this AppSource.
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

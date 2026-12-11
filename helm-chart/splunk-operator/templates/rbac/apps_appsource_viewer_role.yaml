@@ -1,0 +1,24 @@
+# permissions for end users to view AppSources.
+apiVersion: rbac.authorization.k8s.io/v1
+{{- if .Values.splunkOperator.clusterWideAccess }}
+kind: ClusterRole
+{{- else }}
+kind: Role
+{{- end }}
+metadata:
+  name: {{ include "splunk-operator.operator.fullname" . }}-apps-appsource-viewer-role
+rules:
+- apiGroups:
+  - apps.splunk.com
+  resources:
+  - appsources
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps.splunk.com
+  resources:
+  - appsources/status
+  verbs:
+  - get

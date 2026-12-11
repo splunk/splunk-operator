@@ -1,0 +1,89 @@
+apiVersion: apps.splunk.com/v1alpha1
+kind: AppSource
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: appsource-sample-s3
+spec:
+  type: s3
+  s3:
+    bucket: "my-bucket"
+    region: "us-east-1"
+    # region: "us-gov-west-1" # AWS GovCloud (US)
+    # region: "cn-north-1"    # AWS China (Beijing)
+    # Optional HTTP(S) endpoint override; omit or leave empty for the AWS default.
+    # endpoint: "https://s3.example.com:9000"
+    path: "my-path"
+  auth:
+    secretRef:
+      name: "my-secret"
+
+---
+apiVersion: apps.splunk.com/v1alpha1
+kind: AppSource
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: appsource-sample-gcs
+spec:
+  type: gcs
+  gcs:
+    bucket: "my-bucket"
+    # Optional HTTP(S) endpoint override; omit or leave empty for the GCS default.
+    # endpoint: "https://storage.example.com"
+    path: "my-path"
+  auth:
+    secretRef:
+      name: "my-secret"
+
+---
+apiVersion: apps.splunk.com/v1alpha1
+kind: AppSource
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: appsource-sample-azureblob
+spec:
+  type: azureBlob
+  azureBlob:
+    container: "my-container"
+    endpoint: "https://mystorageaccount.blob.core.windows.net"
+    # endpoint: "https://mystorageaccount.blob.core.usgovcloudapi.net" # Azure Government
+    # endpoint: "https://mystorageaccount.blob.core.chinacloudapi.cn"  # Azure China
+    path: "my-path"
+  auth:
+    secretRef:
+      name: "my-secret"
+
+---
+apiVersion: apps.splunk.com/v1alpha1
+kind: AppSource
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: appsource-sample-git
+spec:
+  type: git
+  git:
+    repo: "https://github.com/my-org/my-apps-repo"
+    ref: "main"
+
+---
+apiVersion: apps.splunk.com/v1alpha1
+kind: AppSource
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: appsource-sample-splunkbase
+spec:
+  type: splunkbase
+  splunkbase:
+    limit: 10
+  auth:
+    secretRef:
+      name: "my-secret"

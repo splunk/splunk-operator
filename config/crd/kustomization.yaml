@@ -18,6 +18,8 @@ resources:
 - bases/platform.splunk.com_postgresdatabases.yaml
 - bases/platform.splunk.com_postgresclusterclasses.yaml
 - bases/platform.splunk.com_postgresclusters.yaml
+- bases/apps.splunk.com_appsources.yaml
+- bases/apps.splunk.com_apps.yaml
 #+kubebuilder:scaffold:crdkustomizeresource
 
 
