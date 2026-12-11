@@ -5,3 +5,4 @@
 {{- fail (printf "%s.enabled must be explicitly true or false; for legacy --reuse-values upgrades set both cloudnative-pg.enabled=false and plugin-barman-cloud.enabled=false unless installing those controllers" $name) -}}
 {{- end -}}
 {{- end -}}
+{{- include "splunk-operator.postgresDependencies" . -}}

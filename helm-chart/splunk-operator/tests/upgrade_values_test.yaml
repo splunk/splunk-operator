@@ -1,3 +1,4 @@
+---
 suite: published values compatibility
 templates:
   - templates/deployment.yaml
@@ -12,6 +13,8 @@ templates:
   - templates/telemetry_configmap.yaml
   - templates/validate-postgresql-dependencies.yaml
 set:
+  cloudnative-pg.enabled: false
+  plugin-barman-cloud.enabled: false
   splunkOperator.metrics: null
   splunkOperator.pprof: null
   splunkOperator.fips: null

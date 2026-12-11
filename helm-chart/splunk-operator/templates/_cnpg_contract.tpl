@@ -92,10 +92,8 @@
 {{- if not (index .Subcharts "cloudnative-pg") -}}
 {{- include "splunk-operator.cnpgError" (set $error "reason" "bundled chart is untested or unavailable; restore the pinned dependency with make helm-dependencies") -}}
 {{- end -}}
-{{- $child = deepCopy (index .Subcharts "cloudnative-pg") -}}
-{{- $base := printf "%s/charts/cloudnative-pg/templates" (trimSuffix "/templates" .Template.BasePath) -}}
-{{- $_ := set $child "Template" (dict "Name" (printf "%s/deployment.yaml" $base) "BasePath" $base) -}}
-{{- $deployment = include (printf "%s/deployment.yaml" $base) $child | fromYaml -}}
+{{- $child = index .Subcharts "cloudnative-pg" -}}
+{{- $deployment = include "splunk-operator.postgresDependencyResource" (dict "ctx" . "name" "cloudnative-pg" "file" "deployment.yaml") | fromYaml -}}
 {{- $builds := list -}}
 {{- range $contract.builds -}}
 {{- if and (eq .chartVersion $child.Chart.Version) (eq .version $child.Chart.AppVersion) -}}
@@ -114,6 +112,9 @@
 {{- $deployment = lookup "apps/v1" "Deployment" $ref.namespace $ref.name -}}
 {{- if not $deployment -}}
 {{- include "splunk-operator.cnpgError" (set $error "reason" (printf "external Deployment %s/%s was not found or cannot be verified; Helm client-only rendering cannot verify external controllers (use --dry-run=server)" $ref.namespace $ref.name)) -}}
+{{- end -}}
+{{- if and .Release.IsUpgrade (include "splunk-operator.postgresDependencyOwned" (dict "ctx" . "object" $deployment "releaseOnly" true)) -}}
+{{- include "splunk-operator.cnpgError" (set $error "reason" "external Deployment belongs to this Helm release and would be removed by the CNPG opt-out; select a separately managed controller before disabling cloudnative-pg.enabled") -}}
 {{- end -}}
 {{- $desired := int (dig "spec" "replicas" 1 $deployment) -}}
 {{- $status := $deployment.status | default dict -}}
@@ -186,7 +187,7 @@
 {{- $configName := index $flags "--config-map-name" -}}
 {{- if $configName -}}
 {{- if and $bundled $child.Values.config.create (not $child.Values.config.secret) (eq $child.Values.config.name $configName) -}}
-{{- $rendered := include (printf "%s/config.yaml" $child.Template.BasePath) $child | fromYaml -}}
+{{- $rendered := include "splunk-operator.postgresDependencyResource" (dict "ctx" . "name" "cloudnative-pg" "file" "config.yaml") | fromYaml -}}
 {{- $config = $rendered.data | default dict -}}
 {{- else -}}
 {{- $found := lookup "v1" "ConfigMap" $deployment.metadata.namespace $configName -}}
