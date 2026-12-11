@@ -21,4 +21,6 @@ resources:
 - platform_v1alpha1_postgresdatabase.yaml
 - platform_v1alpha1_postgresclusterclass_dev.yaml
 - platform_v1alpha1_postgrescluster_dev.yaml
+- apps_v1alpha1_appsource.yaml
+- apps_v1alpha1_app.yaml
 #+kubebuilder:scaffold:manifestskustomizesamples
