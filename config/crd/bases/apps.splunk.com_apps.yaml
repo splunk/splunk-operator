@@ -1,0 +1,555 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.18.0
+    splunk.com/feature-stage: Alpha
+  labels:
+    splunk.com/feature-stage: alpha
+  name: apps.apps.splunk.com
+spec:
+  group: apps.splunk.com
+  names:
+    kind: App
+    listKind: AppList
+    plural: apps
+    singular: app
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.appID
+      name: AppID
+      type: string
+    - jsonPath: .spec.version
+      name: Version
+      type: string
+    - jsonPath: .spec.targetRef.name
+      name: Target
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Status
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    - jsonPath: .spec.targetRef.kind
+      name: Kind
+      priority: 1
+      type: string
+    - jsonPath: .spec.sourceRef.name
+      name: Source
+      priority: 1
+      type: string
+    - jsonPath: .status.resolvedArtifact.resolvedPath
+      name: Artifact
+      priority: 1
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: App is the Schema for the apps API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AppSpec defines the desired state of App.
+            properties:
+              appID:
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: spec.appID is immutable
+                  rule: self == oldSelf
+              package:
+                description: |-
+                  Package identifies the package within the source. Omit it for Splunkbase
+                  AppSources, which resolve packages from appID and version.
+                properties:
+                  path:
+                    description: |-
+                      Path is the package location for non-Splunkbase AppSources. It is omitted
+                      for Splunkbase AppSources, where the provider resolves the package from
+                      spec.appID and spec.version. An explicitly empty path is invalid.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: spec.package.path must be a valid splunk app package
+                        (.tgz, .tar.gz, or .spl)
+                      rule: self.endsWith('.tgz') || self.endsWith('.tar.gz') || self.endsWith('.spl')
+                type: object
+              sourceRef:
+                description: AppSourceRef defines the app source details.
+                properties:
+                  name:
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: spec.sourceRef is immutable
+                  rule: self == oldSelf
+              targetRef:
+                description: AppTargetRef defines the target environment the app should
+                  bind to.
+                properties:
+                  kind:
+                    enum:
+                    - Standalone
+                    type: string
+                  name:
+                    minLength: 1
+                    type: string
+                required:
+                - kind
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: spec.targetRef is immutable
+                  rule: self == oldSelf
+              version:
+                minLength: 1
+                pattern: ^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)(?:-(?P<prerelease>(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$
+                type: string
+            required:
+            - appID
+            - sourceRef
+            - targetRef
+            - version
+            type: object
+          status:
+            description: AppStatus defines the observed state of App.
+            properties:
+              appDeploymentContext:
+                description: AppDeploymentContext tracks the App Framework deployment
+                  state for this app.
+                properties:
+                  appRepo:
+                    description: List of App package (*.spl, *.tgz) locations on remote
+                      volume
+                    properties:
+                      appInstallPeriodSeconds:
+                        default: 90
+                        description: |-
+                          App installation period within a reconcile. Apps will be installed during this period before the next reconcile is attempted.
+                          Note: Do not change this setting unless instructed to do so by Splunk Support
+                        format: int64
+                        minimum: 30
+                        type: integer
+                      appSources:
+                        description: List of App sources on remote storage
+                        items:
+                          description: AppSourceSpec defines list of App package (*.spl,
+                            *.tgz) locations on remote volumes
+                          properties:
+                            location:
+                              description: Location relative to the volume path
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Logical name for the set of apps placed
+                                in this location. Logical name must be unique to the
+                                appRepo
+                              minLength: 1
+                              type: string
+                            premiumAppsProps:
+                              description: Properties for premium apps, fill in when
+                                scope premiumApps is chosen
+                              properties:
+                                esDefaults:
+                                  description: Enterpreise Security App defaults
+                                  properties:
+                                    sslEnablement:
+                                      description: "Sets the sslEnablement value for
+                                        ES app installation\n    strict: Ensure that
+                                        SSL is enabled\n            in the web.conf
+                                        configuration file to use\n            this
+                                        mode. Otherwise, the installer exists\n\t
+                                        \    \t   with an error. This is the DEFAULT
+                                        mode used\n            by the operator if
+                                        left empty.\n    auto: Enables SSL in the
+                                        etc/system/local/web.conf\n          configuration
+                                        file.\n    ignore: Ignores whether SSL is
+                                        enabled or disabled."
+                                      type: string
+                                  type: object
+                                type:
+                                  description: 'Type: enterpriseSecurity for now,
+                                    can accommodate itsi etc.. later'
+                                  enum:
+                                  - enterpriseSecurity
+                                  type: string
+                              type: object
+                            scope:
+                              description: 'Scope of the App deployment: cluster,
+                                clusterWithPreConfig, local, premiumApps. Scope determines
+                                whether the App(s) is/are installed locally, cluster-wide
+                                or its a premium app'
+                              type: string
+                            volumeName:
+                              description: Remote Storage Volume name
+                              type: string
+                          required:
+                          - location
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      appsRepoPollIntervalSeconds:
+                        description: |-
+                          Interval in seconds to check the Remote Storage for App changes.
+                          The default value for this config is 1 hour(3600 sec),
+                          minimum value is 1 minute(60sec) and maximum value is 1 day(86400 sec).
+                          We assign the value based on following conditions -
+                             1. If no value or 0 is specified then it means periodic polling is disabled.
+                             2. If anything less than min is specified then we set it to 1 min.
+                             3. If anything more than the max value is specified then we set it to 1 day.
+                        format: int64
+                        type: integer
+                      defaults:
+                        description: Defines the default configuration settings for
+                          App sources
+                        properties:
+                          premiumAppsProps:
+                            description: Properties for premium apps, fill in when
+                              scope premiumApps is chosen
+                            properties:
+                              esDefaults:
+                                description: Enterpreise Security App defaults
+                                properties:
+                                  sslEnablement:
+                                    description: "Sets the sslEnablement value for
+                                      ES app installation\n    strict: Ensure that
+                                      SSL is enabled\n            in the web.conf
+                                      configuration file to use\n            this
+                                      mode. Otherwise, the installer exists\n\t     \t
+                                      \  with an error. This is the DEFAULT mode used\n
+                                      \           by the operator if left empty.\n
+                                      \   auto: Enables SSL in the etc/system/local/web.conf\n
+                                      \         configuration file.\n    ignore: Ignores
+                                      whether SSL is enabled or disabled."
+                                    type: string
+                                type: object
+                              type:
+                                description: 'Type: enterpriseSecurity for now, can
+                                  accommodate itsi etc.. later'
+                                enum:
+                                - enterpriseSecurity
+                                type: string
+                            type: object
+                          scope:
+                            description: 'Scope of the App deployment: cluster, clusterWithPreConfig,
+                              local, premiumApps. Scope determines whether the App(s)
+                              is/are installed locally, cluster-wide or its a premium
+                              app'
+                            type: string
+                          volumeName:
+                            description: Remote Storage Volume name
+                            type: string
+                        type: object
+                      installMaxRetries:
+                        default: 2
+                        description: Maximum number of retries to install Apps
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      maxConcurrentAppDownloads:
+                        description: Maximum number of apps that can be downloaded
+                          at same time
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      volumes:
+                        description: List of remote storage volumes
+                        items:
+                          description: VolumeSpec defines remote volume config
+                          properties:
+                            endpoint:
+                              description: Remote volume URI
+                              minLength: 1
+                              type: string
+                            name:
+                              description: Remote volume name
+                              minLength: 1
+                              type: string
+                            path:
+                              description: Remote volume path
+                              minLength: 1
+                              type: string
+                            provider:
+                              description: 'App Package Remote Store provider. Supported
+                                values: aws, minio, azure, gcp.'
+                              enum:
+                              - aws
+                              - minio
+                              - azure
+                              - gcp
+                              type: string
+                            region:
+                              description: Region of the remote storage volume where
+                                apps reside. Required for aws, optional for azure
+                                and gcp.
+                              type: string
+                            secretRef:
+                              description: Secret object name
+                              type: string
+                            storageType:
+                              description: 'Remote Storage type. Supported values:
+                                s3, blob, gcs. s3 works with aws or minio providers,
+                                whereas blob works with azure provider, gcs works
+                                for gcp.'
+                              enum:
+                              - s3
+                              - blob
+                              - gcs
+                              type: string
+                          required:
+                          - endpoint
+                          - name
+                          - path
+                          type: object
+                          x-kubernetes-validations:
+                          - message: region is required when provider is aws
+                            rule: '!has(self.provider) || self.provider != ''aws''
+                              || (has(self.region) && size(self.region) > 0)'
+                        type: array
+                    type: object
+                  appSrcDeployStatus:
+                    additionalProperties:
+                      description: AppSrcDeployInfo represents deployment info for
+                        list of Apps
+                      properties:
+                        appDeploymentInfo:
+                          items:
+                            description: AppDeploymentInfo represents a single App
+                              deployment information
+                            properties:
+                              Size:
+                                format: int64
+                                type: integer
+                              appName:
+                                description: |-
+                                  AppName is the name of app archive retrieved from the
+                                  remote bucket e.g app1.tgz or app2.spl
+                                type: string
+                              appPackageTopFolder:
+                                description: |-
+                                  AppPackageTopFolder is the name of top folder when we untar the
+                                  app archive, which is also assumed to be same as the name of the
+                                  app after it is installed.
+                                type: string
+                              auxPhaseInfo:
+                                description: |-
+                                  Used to track the copy and install status for each replica member.
+                                  Each Pod's phase info is mapped to its ordinal value.
+                                  Ignored, once the DeployStatus is marked as Complete
+                                items:
+                                  description: PhaseInfo defines the status to track
+                                    the App framework installation phase
+                                  properties:
+                                    failCount:
+                                      description: represents number of failures
+                                      format: int32
+                                      type: integer
+                                    phase:
+                                      description: Phase type
+                                      type: string
+                                    status:
+                                      description: Status of the phase
+                                      format: int32
+                                      type: integer
+                                  type: object
+                                type: array
+                              deployStatus:
+                                description: AppDeploymentStatus represents the status
+                                  of an App on the Pod
+                                type: integer
+                              isUpdate:
+                                type: boolean
+                              lastModifiedTime:
+                                type: string
+                              objectHash:
+                                type: string
+                              phaseInfo:
+                                description: App phase info to track download, copy
+                                  and install
+                                properties:
+                                  failCount:
+                                    description: represents number of failures
+                                    format: int32
+                                    type: integer
+                                  phase:
+                                    description: Phase type
+                                    type: string
+                                  status:
+                                    description: Status of the phase
+                                    format: int32
+                                    type: integer
+                                type: object
+                              repoState:
+                                description: AppRepoState represent the App state
+                                  on remote store
+                                type: integer
+                            type: object
+                          type: array
+                      type: object
+                    description: Represents the Apps deployment status
+                    type: object
+                  appsRepoStatusPollIntervalSeconds:
+                    description: |-
+                      Interval in seconds to check the Remote Storage for App changes
+                      This is introduced here so that we dont do spec validation in every reconcile just
+                      because the spec and status are different.
+                    format: int64
+                    type: integer
+                  appsStatusMaxConcurrentAppDownloads:
+                    description: Represents the Status field for maximum number of
+                      apps that can be downloaded at same time
+                    format: int64
+                    type: integer
+                  bundlePushStatus:
+                    description: Internal to the App framework. Used in case of CM(IDXC)
+                      and deployer(SHC)
+                    properties:
+                      bundlePushStage:
+                        description: Represents the current stage. Internal to the
+                          App framework
+                        type: integer
+                      retryCount:
+                        description: defines the number of retries completed so far
+                        format: int32
+                        type: integer
+                    type: object
+                  isDeploymentInProgress:
+                    description: IsDeploymentInProgress indicates if the Apps deployment
+                      is in progress
+                    type: boolean
+                  lastAppInfoCheckTime:
+                    description: This is set to the time when we get the list of apps
+                      from remote storage.
+                    format: int64
+                    type: integer
+                  version:
+                    description: App Framework version info for future use
+                    type: integer
+                type: object
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the app
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              installedVersion:
+                description: InstalledVersion is the app version installed on target
+                type: string
+              observedGeneration:
+                description: ObservedGeneration tracks the latest reconciled generation
+                format: int64
+                type: integer
+              resolvedArtifact:
+                description: ResolvedArtifact tracks the resolved app package details
+                properties:
+                  etag:
+                    description: ETag is the object ETag used to detect changes to
+                      the resolved artifact
+                    type: string
+                  lastFetchedTime:
+                    description: LastFetchedTime is the last time the artifact was
+                      fetched
+                    format: date-time
+                    type: string
+                  name:
+                    description: Name is the base file name of the resolved artifact
+                    type: string
+                  resolvedPath:
+                    description: ResolvedPath is the resolved artifact path within
+                      the source
+                    type: string
+                  size:
+                    description: Size is the size of the artifact in bytes
+                    format: int64
+                    type: integer
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
