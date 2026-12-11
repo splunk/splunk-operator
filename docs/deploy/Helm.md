@@ -105,14 +105,15 @@ helm upgrade -f new_values.yaml <RELEASE_NAME> splunk/splunk-operator -n <RELEAS
 
 ### PostgreSQL backend controllers
 
-CNPG and Barman dependencies are **disabled by default**. Enable them with the
-alpha PostgreSQL controller gate:
+The pinned CNPG controller is **installed by default**. Barman remains opt-in
+because it requires cert-manager. Their switches are independent of shared
+PostgreSQL/KVService provisioning, which stays off by default. To enable SOK's
+PostgreSQL controller and bundle Barman:
 
 ```yaml
 splunkOperator:
   featureGates:
     PostgresController: true
-cloudnative-pg: {enabled: true}
 plugin-barman-cloud: {enabled: true}
 ```
 
@@ -129,7 +130,7 @@ release-owned PostgreSQL backend. Configure backups, or explicitly set
 For setup and readiness checks, see [Enable shared PostgreSQL](../postgresql/deploy/provision.md#enable-the-shared-helm-cluster).
 PG17/PG18/PgBouncer runtime compatibility remains subject to installation validation.
 
-For an existing compatible controller, leave `cloudnative-pg.enabled=false`,
+For an existing compatible controller, set `cloudnative-pg.enabled=false`,
 enable the PostgreSQL gate, and select its Deployment explicitly:
 
 ```yaml
@@ -138,6 +139,43 @@ postgresql:
     name: cnpg-cloudnative-pg
     namespace: cnpg-system
 ```
+
+For an Enterprise-only installation using separately managed controllers, disable
+the dependencies without enabling PostgreSQL or selecting an external Deployment:
+
+```yaml
+cloudnative-pg: {enabled: false}
+plugin-barman-cloud: {enabled: false}
+```
+
+Under the Enterprise umbrella chart, nest these switches under `splunk-operator`,
+for example `--set splunk-operator.cloudnative-pg.enabled=false`.
+
+For enabled bundles, Helm requires cluster-wide Deployment `list` and dependency
+CRD `get` permissions. Controllers must match the rendered name/namespace; both
+controllers and existing CRDs must carry this release's name, release namespace
+and `app.kubernetes.io/managed-by: Helm` ownership. Conflicts identify the dependency
+to disable, even with `crds.create=false`. Retained owned CRDs can be reused;
+foreign resources are never adopted or deleted automatically. Both switches false
+skips discovery. Use server dry-run to check the cluster; client-only rendering
+cannot detect existing installations.
+
+With external cert-manager, Barman requires the Certificate API and, when creating
+its Issuer, the Issuer API. Offline rendering can advertise these with
+`--api-versions cert-manager.io/v1/Certificate --api-versions cert-manager.io/v1/Issuer`,
+or enable bundled cert-manager. API presence does not verify controller health.
+
+Explicit `false` values remain opt-outs on upgrade. `--reuse-values` can retain old
+defaults; `--reset-then-reuse-values` applies new defaults then prior user values,
+preserving explicit opt-outs. Review `helm get values` and pass intended switches
+without resetting unrelated settings. Missing boolean switches fail with a hint.
+
+Dependency opt-outs remove controllers while retaining CRDs through
+`helm.sh/resource-policy: keep`, shared PostgreSQL/KVService and database data.
+Management stops until an external controller takes over. PostgreSQL-enabled
+upgrades must select a separately managed controller through the contract below,
+rather than the bundled Deployment being removed. Keep `sharedPostgres.enabled=true`
+for already provisioned shared databases.
 
 With PostgreSQL enabled, Helm checks CNPG before applying release resources.
 This release supports CNPG **1.30.1**, recorded in the chart's

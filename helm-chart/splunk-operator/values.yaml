@@ -16,12 +16,13 @@ cert-manager:
   crds:
     enabled: true
 
-# Optional bundled PostgreSQL controllers. Enable only when not already installed.
+# Install pinned CNPG by default; opt out when another installation manages it.
 cloudnative-pg:
-  enabled: false
+  enabled: true
   image:
     repository: registry-1.docker.io/splunk/postgresok-cnpg
 
+# Barman remains opt-in and requires cert-manager, independently of CNPG.
 plugin-barman-cloud:
   enabled: false
   image:
