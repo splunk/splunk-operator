@@ -1,17 +1,18 @@
-// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
+/*
+Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-// 	http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package standalone
 
@@ -443,6 +444,15 @@ func GetStandaloneStatefulSet(ctx context.Context, client splcommon.ControllerCl
 
 	// Setup App framework staging volume for apps
 	resources.SetupAppsStagingVolume(ctx, client, cr, &ss.Spec.Template, &cr.Spec.AppFrameworkConfig)
+
+	// Standalone is the only target kind the App/AppSource CRD-based install
+	// flow (apps.splunk.com/v1alpha1) currently supports, and that flow never
+	// populates spec.AppFrameworkConfig, so the call above is a no-op for it.
+	// Ensure the staging mount anyway so App CR installs have somewhere to
+	// exec into. Guarded so a legacy appRepo Standalone doesn't get it twice.
+	if len(cr.Spec.AppFrameworkConfig.AppSources) == 0 {
+		resources.SetupAppsStagingVolumeAlways(&ss.Spec.Template)
+	}
 
 	return ss, nil
 }
