@@ -1,4 +1,7 @@
+---
 # Render-only fixture. This image is deliberately not a deployable release.
+cert-manager:
+  enabled: true
 cloudnative-pg:
   enabled: true
 plugin-barman-cloud:
