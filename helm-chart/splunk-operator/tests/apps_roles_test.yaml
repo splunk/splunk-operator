@@ -1,0 +1,43 @@
+suite: App and AppSource editor and viewer roles
+templates:
+  - templates/rbac/apps_app_editor_role.yaml
+  - templates/rbac/apps_app_viewer_role.yaml
+  - templates/rbac/apps_appsource_editor_role.yaml
+  - templates/rbac/apps_appsource_viewer_role.yaml
+release:
+  name: verify
+  namespace: team-a
+tests:
+  - it: renders namespace-scoped Roles in namespace-only mode
+    set:
+      splunkOperator.clusterWideAccess: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Role
+      - notExists:
+          path: metadata.namespace
+      - matchRegex:
+          path: metadata.name
+          pattern: ^splunk-operator-apps-(app|appsource)-(editor|viewer)-role$
+
+  - it: renders ClusterRoles in cluster-wide mode
+    set:
+      splunkOperator.clusterWideAccess: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ClusterRole
+      - notExists:
+          path: metadata.namespace
+
+  - it: uses the operator name override instead of the chart fullname override
+    set:
+      splunkOperator.nameOverride: custom-operator
+      fullnameOverride: chart-fullname
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^custom-operator-apps-(app|appsource)-(editor|viewer)-role$
