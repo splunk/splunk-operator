@@ -1,17 +1,18 @@
-// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
+/*
+Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-// 	http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package resources
 
@@ -89,6 +90,31 @@ func SetupAppsStagingVolume(ctx context.Context, client splcommon.ControllerClie
 		// This assumes the Splunk instance container is Containers[0], which I *believe* is valid
 		podTemplateSpec.Spec.Containers[0].VolumeMounts = append(podTemplateSpec.Spec.Containers[0].VolumeMounts, initVolumeSpec)
 	}
+}
+
+// SetupAppsStagingVolumeAlways adds the operator-staging emptyDir volume and
+// mount unconditionally. Targets installable via the App/AppSource CRDs
+// (apps.splunk.com/v1alpha1) never populate their own spec.AppFrameworkConfig,
+// so SetupAppsStagingVolume's AppSources-length gate never fires for them;
+// this guarantees the mount those installs exec into is always present.
+func SetupAppsStagingVolumeAlways(podTemplateSpec *corev1.PodTemplateSpec) {
+	found := false
+	for _, volume := range podTemplateSpec.Spec.Volumes {
+		if volume.Name == AppVolumeMntName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		podTemplateSpec.Spec.Volumes = append(podTemplateSpec.Spec.Volumes, corev1.Volume{
+			Name:         AppVolumeMntName,
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		})
+	}
+	podTemplateSpec.Spec.Containers[0].VolumeMounts = append(podTemplateSpec.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name:      AppVolumeMntName,
+		MountPath: fmt.Sprintf("/%s/", AppVolumeMntName),
+	})
 }
 
 func boolPtr(value bool) *bool { return &value }
