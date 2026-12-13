@@ -272,3 +272,21 @@ tests:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
+
+  - it: should not set IGNORE_PASS4SYMMKEY_LENGTH by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IGNORE_PASS4SYMMKEY_LENGTH
+            value: "true"
+
+  - it: should set IGNORE_PASS4SYMMKEY_LENGTH when ignorePass4SymmKeyLength is true
+    set:
+      splunkOperator.ignorePass4SymmKeyLength: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IGNORE_PASS4SYMMKEY_LENGTH
+            value: "true"

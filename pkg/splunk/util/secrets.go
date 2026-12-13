@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -624,6 +625,17 @@ func ApplyNamespaceScopedSecretObject(ctx context.Context, client splcommon.Cont
 	return &current, nil
 }
 
+// ignorePass4SymmKeyLengthEnv is the operator environment variable that, when set to a true value
+// (as accepted by strconv.ParseBool), skips the minimum length check for pass4SymmKey.
+// The value must still be non-empty. Other secrets are not affected.
+const ignorePass4SymmKeyLengthEnv = "IGNORE_PASS4SYMMKEY_LENGTH"
+
+// isPass4SymmKeyLengthCheckIgnored reports whether the pass4SymmKey minimum length check is disabled
+func isPass4SymmKeyLengthCheckIgnored() bool {
+	ignore, err := strconv.ParseBool(os.Getenv(ignorePass4SymmKeyLengthEnv))
+	return err == nil && ignore
+}
+
 // validateNamespaceScopedSecrets validates that all Splunk secret tokens that exist are not empty
 // and meet their specific requirements
 // Validates secrets documented in PasswordManagement: hec_token, password, pass4SymmKey, idxc_secret, shc_secret
@@ -638,6 +650,12 @@ func validateNamespaceScopedSecrets(ctx context.Context, secret *corev1.Secret) 
 			var err error
 			if tokenType == "hec_token" {
 				err = ValidateHECToken(secretValue)
+			} else if tokenType == "pass4SymmKey" && isPass4SymmKeyLengthCheckIgnored() {
+				if len(secretValue) == 0 {
+					err = fmt.Errorf("secret is empty")
+				} else {
+					slog.WarnContext(ctx, "pass4SymmKey minimum length check is disabled", "env", ignorePass4SymmKeyLengthEnv)
+				}
 			} else {
 				err = ValidateSecret(secretValue)
 			}

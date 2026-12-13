@@ -73,6 +73,17 @@ The configurable Splunk Secret Tokens include:
 **Key name in global kubernetes secret object**: `shc.secret`
 **Description**: shc.secret is an authentication token for inter-communication specifically for search head clustering in Splunk Enterprise.
 
+### Validation of the secret tokens
+The operator validates the tokens in the global secret object on every reconcile, and stops reconciling if a token is invalid:
+
+* `hec_token` must be exactly 36 characters (UUID format).
+* `password`, `pass4SymmKey`, `idxc_secret` and `shc_secret` must not be empty and must be at least 12 characters long.
+
+The minimum length check for `pass4SymmKey` can be disabled. Use this only when `pass4SymmKey` has to keep an existing value that is shorter than 12 characters. An empty `pass4SymmKey` is still rejected, and the checks for all other tokens are unchanged.
+
+* **Helm:** set `splunkOperator.ignorePass4SymmKeyLength: true` in the `splunk-operator` chart values.
+* **Other installation methods:** set the environment variable `IGNORE_PASS4SYMMKEY_LENGTH=true` on the operator's `manager` container.
+
 For examples of performing CRUD operations on the global secrets object, see [examples](../reference/Examples.md#managing-global-kubernetes-secret-object). For more information on managing kubernetes secret objects refer [kubernetes.io managing secrets](https://kubernetes.io/docs/tasks/configmap-secret/managing-secret-using-kubectl/)
 
 ## Encrypting secrets at rest
