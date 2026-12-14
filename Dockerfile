@@ -81,6 +81,7 @@ RUN if grep -q 'Ubuntu' /etc/os-release; then \
         microdnf update -y libxml2 && \
         microdnf update -y libgcc && \
         microdnf update -y gnutls && \
+        microdnf update -y json-glib && \
         microdnf clean all; \
     fi
 
