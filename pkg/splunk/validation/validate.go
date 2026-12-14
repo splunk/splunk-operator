@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	appsv1alpha1 "github.com/splunk/splunk-operator/api/apps/v1alpha1"
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -40,6 +41,7 @@ var (
 )
 
 func init() {
+	_ = appsv1alpha1.AddToScheme(scheme)
 	_ = enterpriseApiV3.AddToScheme(scheme)
 	_ = enterpriseApi.AddToScheme(scheme)
 	_ = platformApi.AddToScheme(scheme)
