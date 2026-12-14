@@ -389,7 +389,8 @@ sharedPostgres:
   monitoring:
     postgresqlMetrics: true
     connectionPoolerMetrics: true
-  postgresqlConfig: {}
+  postgresqlConfig:
+    track_commit_timestamp: "on"
   pgHBA:
     - hostnossl all all 0.0.0.0/0 reject
     - hostnossl all all ::/0 reject
