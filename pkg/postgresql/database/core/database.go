@@ -251,28 +251,31 @@ func validateAuthoritativeProviderUID(ctx context.Context, c client.Reader, auth
 	return nil
 }
 
-// observeClusterReadiness applies the pure cluster readiness decision at the
-// facade boundary, where condition transitions, events, and status persistence
-// remain owned by PostgresDatabase reconciliation.
-func observeClusterReadiness(
-	ctx context.Context,
-	rc *ReconcileContext,
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	wasReady bool,
-	updateStatus func(conditionTypes, metav1.ConditionStatus, conditionReasons, string, reconcileDBPhases) error,
-) (dbclusterinfo.ResolvedClusterFacts, ctrl.Result, error, bool) {
+// observeClusterReadiness reads the logical parent without publishing a positive
+// proof before its authoritative provider has also been observed.
+func observeClusterReadiness(ctx context.Context, rc *ReconcileContext, postgresDB *platformv1alpha1.PostgresDatabase, wasReady bool) dbclusterreadiness.Result {
 	previous := meta.FindStatusCondition(postgresDB.Status.Conditions, string(clusterReady))
 	previousReason := ""
 	if previous != nil {
 		previousReason = previous.Reason
 	}
 
-	decision := dbclusterreadiness.New(rc.ClusterReader).Observe(ctx, dbclusterreadiness.Input{
+	return dbclusterreadiness.New(rc.ClusterReader).Observe(ctx, dbclusterreadiness.Input{
 		Namespace:                  postgresDB.Namespace,
 		Name:                       postgresDB.Spec.ClusterRef.Name,
 		WasReady:                   wasReady,
 		PreviousClusterReadyReason: previousReason,
 	})
+}
+
+// publishClusterReadiness owns the condition transition and its status write.
+func publishClusterReadiness(
+	ctx context.Context,
+	rc *ReconcileContext,
+	postgresDB *platformv1alpha1.PostgresDatabase,
+	decision dbclusterreadiness.Result,
+	updateStatus func(conditionTypes, metav1.ConditionStatus, conditionReasons, string, reconcileDBPhases) error,
+) (dbclusterinfo.ResolvedClusterFacts, ctrl.Result, error, bool) {
 	outcome := decision.Outcome
 	if err := outcome.Validate("cluster readiness"); err != nil {
 		return decision.Facts, ctrl.Result{}, err, true
@@ -404,10 +407,10 @@ func sameRoleOwner(a, b platformv1alpha1.RoleOwnerReference) bool {
 	return a.Name == b.Name && a.UID == b.UID
 }
 
-func persistStatus(ctx context.Context, c client.Client, metrics ports.Recorder, db *platformv1alpha1.PostgresDatabase, wasReadyAtReconcileStart bool, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases,
+func persistStatus(ctx context.Context, c client.Client, metrics ports.Recorder, db *platformv1alpha1.PostgresDatabase, wasReadyAtReconcileStart bool, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases, rowReasons ...map[string]string,
 ) error {
 	before := db.Status.DeepCopy()
-	applyStatus(db, conditionType, conditionStatus, reason, message, phase)
+	applyStatus(db, conditionType, conditionStatus, reason, message, phase, rowReasons...)
 	beginReadinessCycle(db, before, wasReadyAtReconcileStart, conditionStatus, phase)
 	if equality.Semantic.DeepEqual(*before, db.Status) {
 		return nil
@@ -446,7 +449,33 @@ func completeReadinessCycle(db *platformv1alpha1.PostgresDatabase) (time.Time, b
 	return lastTransitionTime, true
 }
 
-func applyStatus(db *platformv1alpha1.PostgresDatabase, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases) {
+func applyStatus(db *platformv1alpha1.PostgresDatabase, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases, rowReasons ...map[string]string) {
+	// A successful intermediate check revalidates one component. It does not
+	// invalidate a complete Ready result for this same desired generation.
+	if phase == provisioningDBPhase && conditionStatus == metav1.ConditionTrue && databaseReadyForGeneration(db) {
+		phase = readyDBPhase
+	}
+	// Advancing the generation must withdraw the previous generation's row
+	// proof in this same write, before any later component can fail or wait.
+	generationChanged := db.Status.ObservedGeneration == nil || *db.Status.ObservedGeneration != db.Generation
+	// A failed grant has a known set of attempted databases. Preserve all other
+	// row state; an absent/empty scope retains the conservative global fallback.
+	scopedPrivilegeFailure := conditionType == privilegesReady && conditionStatus != metav1.ConditionTrue && len(rowReasons) > 0 && len(rowReasons[0]) > 0
+	globallyBlocked := conditionStatus != metav1.ConditionTrue && databaseReadinessGloballyBlocked(conditionType, reason) && !scopedPrivilegeFailure
+	if generationChanged || globallyBlocked {
+		for i := range db.Status.Databases {
+			db.Status.Databases[i].Ready = false
+		}
+	} else if scopedPrivilegeFailure {
+		for i := range db.Status.Databases {
+			if _, affected := rowReasons[0][db.Status.Databases[i].Name]; affected {
+				db.Status.Databases[i].Ready = false
+			}
+		}
+	}
+	if len(rowReasons) > 0 && conditionType != privilegesReady {
+		applyDatabaseMessages(db, rowReasons[0])
+	}
 	meta.SetStatusCondition(&db.Status.Conditions, metav1.Condition{
 		Type:               string(conditionType),
 		Status:             conditionStatus,
@@ -458,6 +487,27 @@ func applyStatus(db *platformv1alpha1.PostgresDatabase, conditionType conditionT
 	db.Status.Phase = &p
 	db.Status.ObservedGeneration = &db.Generation
 	applyReadyCondition(db, phase, conditionStatus, reason, message)
+}
+
+// Global prerequisites invalidate every row, retaining its resource identities.
+// Role/database waits publish their own per-database reasons instead: an
+// established database can remain ready while another completes bootstrap.
+func databaseReadinessGloballyBlocked(condition conditionTypes, reason conditionReasons) bool {
+	switch condition {
+	case clusterReady, secretsReady, configMapsReady, privilegesReady:
+		return true
+	case databasesReady:
+		return reason == reasonDatabaseReconcileFailed
+	default:
+		return false
+	}
+}
+
+func databaseReadyForGeneration(db *platformv1alpha1.PostgresDatabase) bool {
+	ready := meta.FindStatusCondition(db.Status.Conditions, string(readyCondition))
+	return db.Status.Phase != nil && *db.Status.Phase == string(readyDBPhase) &&
+		db.Status.ObservedGeneration != nil && *db.Status.ObservedGeneration == db.Generation &&
+		ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == db.Generation
 }
 
 // applyReadyCondition derives the aggregate Ready condition from the phase this
@@ -1108,9 +1158,37 @@ func reconcileRoleConfigMaps(ctx context.Context, c client.Client, scheme *runti
 	return nil
 }
 
-func persistDatabaseInfos(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, ready bool, exists bool, providerClusterName string) error {
+func persistDatabaseInfos(ctx context.Context, c client.Client, metrics ports.Recorder, postgresDB *platformv1alpha1.PostgresDatabase, exists bool, providerClusterName string) error {
 	before := postgresDB.Status.DeepCopy()
-	postgresDB.Status.Databases = populateDatabaseStatusForEnvironment(postgresDB, providerClusterName, ready, exists)
+	postgresDB.Status.Databases = populateDatabaseStatusForEnvironment(postgresDB, providerClusterName, false, exists)
+	previousByName := make(map[string]platformv1alpha1.DatabaseInfo, len(before.Databases))
+	for _, database := range before.Databases {
+		previousByName[database.Name] = database
+	}
+	inSpec := make(map[string]struct{}, len(postgresDB.Spec.Databases))
+	for _, database := range postgresDB.Spec.Databases {
+		inSpec[database.Name] = struct{}{}
+	}
+	sameGeneration := before.ObservedGeneration != nil && *before.ObservedGeneration == postgresDB.Generation
+	providerChanged := false
+	for i := range postgresDB.Status.Databases {
+		database := &postgresDB.Status.Databases[i]
+		if _, active := inSpec[database.Name]; !active {
+			continue // Keep the normalized role-cleanup tombstone unready.
+		}
+		previous := previousByName[database.Name]
+		// Credentials cannot certify a different provider or manufacture a
+		// bootstrap receipt. Retain the recorded reference and UID together
+		// until provider inspection and successful grants establish a new pair.
+		sameProvider := previous.DatabaseRef != nil && previous.DatabaseRef.Name == cnpgDatabaseResourceName(postgresDB, database.Name, providerClusterName)
+		providerChanged = providerChanged || !sameProvider
+		database.DatabaseRef, database.DatabaseUID = previous.DatabaseRef, previous.DatabaseUID
+		database.Ready = sameGeneration && sameProvider && previous.Ready
+	}
+	if providerChanged && databaseReadyForGeneration(postgresDB) {
+		return persistStatus(ctx, c, metrics, postgresDB, true, databasesReady, metav1.ConditionFalse,
+			reasonWaitingForCNPG, "Waiting for database verification on the selected provider", provisioningDBPhase)
+	}
 	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
 	if equality.Semantic.DeepEqual(*before, postgresDB.Status) {
 		return nil
@@ -1118,22 +1196,21 @@ func persistDatabaseInfos(ctx context.Context, c client.Client, postgresDB *plat
 	return c.Status().Update(ctx, postgresDB)
 }
 
-// persistDatabaseMessages overlays per-database readiness onto existing status entries: a
-// database is ready exactly when the reasons map holds no failure for it, and carries that
-// reason as its message otherwise. Roles and the bootstrap identity are never touched, so
-// reporting a failure here cannot re-run the privileges phase.
-func persistDatabaseMessages(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, reasons map[string]string) error {
-	before := postgresDB.Status.DeepCopy()
+// applyDatabaseMessages applies the per-database readiness decision
+// without changing roles or the UID-bound bootstrap receipt.
+func applyDatabaseMessages(postgresDB *platformv1alpha1.PostgresDatabase, reasons map[string]string) {
+	inSpec := make(map[string]struct{}, len(postgresDB.Spec.Databases))
+	for _, database := range postgresDB.Spec.Databases {
+		inSpec[database.Name] = struct{}{}
+	}
 	for i := range postgresDB.Status.Databases {
+		if _, active := inSpec[postgresDB.Status.Databases[i].Name]; !active {
+			continue
+		}
 		reason, hasReason := reasons[postgresDB.Status.Databases[i].Name]
 		postgresDB.Status.Databases[i].Message = reason
 		postgresDB.Status.Databases[i].Ready = !hasReason
 	}
-	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
-	if equality.Semantic.DeepEqual(*before, postgresDB.Status) {
-		return nil
-	}
-	return c.Status().Update(ctx, postgresDB)
 }
 
 func populateDatabaseStatus(postgresDB *platformv1alpha1.PostgresDatabase, flags ...bool) []platformv1alpha1.DatabaseInfo {
@@ -1234,7 +1311,7 @@ func populateDatabaseStatusForDefinitionsForEnvironment(
 			info.DatabaseRef = &corev1.LocalObjectReference{Name: cnpgDatabaseResourceName(postgresDB, dbSpec.Name, providerClusterName)}
 			info.DatabaseUID = existingUID[dbSpec.Name]
 		}
-		// Preserve any existing not-ready message; persistDatabaseMessages owns setting and clearing it.
+		// Preserve any existing not-ready message; applyDatabaseMessages owns setting and clearing it.
 		if !info.Ready {
 			info.Message = existingMessage[dbSpec.Name]
 		}

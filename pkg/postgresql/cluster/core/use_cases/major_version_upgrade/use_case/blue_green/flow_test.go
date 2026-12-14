@@ -167,6 +167,19 @@ func TestAdvanceCertifiesOnlyCandidateWithCompleteReplicationProof(t *testing.T)
 	assert.Equal(t, string(mvutypes.ReadyForSwitchover), outcome.Report.Phase)
 	assert.Equal(t, mvutypes.ReasonCandidateReady, outcome.Report.Reason)
 	assert.True(t, outcome.Report.Retry, "the ready candidate remains continuously verified")
+	for range 3 {
+		outcome, err = New(mvutypes.ReadyForSwitchover, &countingPreparer{}, candidateWithStatus{status: status}, nil).Advance(t.Context(), intent)
+		require.NoError(t, err)
+		assert.Equal(t, string(mvutypes.ReadyForSwitchover), outcome.Report.Phase)
+	}
+	status.DatabaseReplication[0].SubscriptionHealthy = new(false)
+	outcome, err = New(mvutypes.ReadyForSwitchover, &countingPreparer{}, candidateWithStatus{status: status}, nil).Advance(t.Context(), intent)
+	require.NoError(t, err)
+	assert.Equal(t, string(mvutypes.Upgrading), outcome.Report.Phase, "genuine loss of proof must withdraw readiness")
+	status.DatabaseReplication[0].SubscriptionHealthy = new(true)
+	outcome, err = New(mvutypes.Upgrading, &countingPreparer{}, candidateWithStatus{status: status}, nil).Advance(t.Context(), intent)
+	require.NoError(t, err)
+	assert.Equal(t, string(mvutypes.ReadyForSwitchover), outcome.Report.Phase)
 }
 
 func TestCandidateReadyRequiresEveryReplicationProof(t *testing.T) {

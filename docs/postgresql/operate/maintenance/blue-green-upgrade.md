@@ -91,6 +91,47 @@ candidate readiness conditions to pass. The green identity and candidate
 endpoints are recorded under that entry's `blueGreen` status. They are not the
 application endpoint publication.
 
+Candidate readiness is continuously revalidated while blue remains writable.
+During candidate preparation, each replication check uses one fixed blue WAL
+sample and allows up to 30 seconds for otherwise healthy subscriptions and
+source failover slots to report that position. This absorbs ordinary asynchronous feedback delays;
+the candidate must cover the sampled position before switchover can start.
+If catch-up exceeds that window, the entry returns to `Upgrading`. Stopped
+workers, incomplete initial copies, unhealthy slots, or changed configuration
+also prevent readiness. After catch-up, green's identity, live instances, topology,
+and endpoints are checked again before reporting readiness. Final parity is
+checked again after blue is fenced.
+The observation window changes neither the replication timers nor the rebuild
+policy below: a recorded apply-worker error still requires a fresh candidate.
+
+This wait occupies a cluster-controller worker. With two workers, two lagging
+candidates can delay other reconciles, including newly submitted cancellation
+requests, for up to the observation window. Cancelling a running context ends
+its check promptly; a cancellation request is processed by a later reconcile.
+Retry revalidation after a failed switchover has restored blue access still
+samples and checks once per reconcile. The preparation observation window does
+not apply to that retry path or to final parity after fencing.
+
+Successful intermediate checks preserve an already-ready `PostgresDatabase`
+and its database readiness rows for the same observed generation. A real
+readiness blocker or a changed desired generation still withdraws readiness.
+Global connection failures also clear database row readiness while retaining
+resource references and bootstrap identities. Partial database waits continue
+to report readiness separately for each database.
+The first status publication for a changed desired generation clears the old
+row readiness before marking that generation observed. A privilege-grant
+failure withdraws readiness for the databases included in that grant attempt
+and preserves the other rows' existing readiness.
+Readiness also belongs to the recorded provider database. When the authoritative
+provider changes without a child generation change, credential publication keeps
+the previous database reference and UID together and withdraws both row and
+aggregate readiness until the new provider and application privileges are
+verified. Rows retained only for role cleanup remain unready.
+`ReadyForSwitchover` is candidate status, not a report of application downtime.
+Cancellation remains available before Endpoint Committed, including while a
+candidate is waiting to become ready again. After commit, recovery proceeds
+forward on green.
+
 ### Recover after a source-primary change
 
 When authorizing subscription creation, the operator records blue's primary and
@@ -207,8 +248,10 @@ replication or credential retirement.
 
 Local native PostgreSQL 17.12 → 18.7 tests used explicit 5-second sender/receiver
 timers and default 10-second feedback / 5-second worker restart intervals.
-A short table-lock stall waited then reused the candidate; a lock held until
-the sender timer expired and a terminated publisher connection both required
+A short table-lock stall caught up within one verification while blue continued
+receiving writes. A separate cancelled verification reused the same candidate
+after the lock was released. A lock held until the sender timer expired and a
+terminated publisher connection both required
 rebuilding after reconnect and SQL catch-up. A privileged duplicate-key
 injection required rebuilding and retained the distinguishable conflicting
 payload. Every case verified all acknowledged blue payloads and rejection of

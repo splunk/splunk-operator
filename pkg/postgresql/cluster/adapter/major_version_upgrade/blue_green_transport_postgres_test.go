@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,16 +54,75 @@ func TestBlueGreenTransportPolicyAgainstPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	blue, green := transportPostgresPair(t, ctx, sourceImage, targetImage)
-	t.Run("short lag", func(t *testing.T) {
+	t.Run("cancelled short lag remains reusable", func(t *testing.T) {
 		f := newTransportScenario(t, ctx, blue, green)
 		release := f.lockGreen()
 		f.write(2)
-		ready, err := f.verify(ctx)
-		require.NoError(t, err)
+		// Bound this blocked observation below the transport timeout. A
+		// cancelled observation cannot certify readiness or require a rebuild;
+		// releasing the short lock must still let this candidate be reused.
+		check, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		ready, err := f.verify(check)
+		stop()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.False(t, ready, "lag must block readiness")
 		f.write(3)
 		release()
 		f.finish(transportAcknowledged, false)
+	})
+	t.Run("one verification catches up while blue keeps receiving writes", func(t *testing.T) {
+		f := newTransportScenario(t, ctx, blue, green)
+		release := f.lockGreen()
+		f.write(2)
+		// Discard setup observations before starting the single call under test.
+		for len(f.lagObserved) > 0 {
+			<-f.lagObserved
+		}
+		check, stop := context.WithTimeout(ctx, 20*time.Second)
+		type result struct {
+			ready bool
+			err   error
+		}
+		finished := make(chan result, 1)
+		var workers sync.WaitGroup
+		workers.Go(func() {
+			ready, err := f.verify(check)
+			finished <- result{ready: ready, err: err}
+		})
+		defer func() {
+			stop()
+			workers.Wait() // join before fixture cleanup, even on assertion failure
+		}()
+		select {
+		case <-f.lagObserved:
+		case outcome := <-finished:
+			t.Fatalf("verification returned before the blocked row caught up: %+v", outcome)
+		case <-check.Done():
+			t.Fatal(check.Err())
+		}
+		f.write(3) // acknowledged after the fixed WAL sample
+		release()
+		want := []string{"1=ack-1", "2=ack-2", "3=ack-3"}
+		writes := time.NewTicker(100 * time.Millisecond)
+		defer writes.Stop()
+		for {
+			select {
+			case outcome := <-finished:
+				require.NoError(t, outcome.err)
+				require.True(t, outcome.ready, "the same call must wait out ordinary feedback lag")
+				expected := strings.Join(want, ",")
+				require.Equal(t, expected, f.contents(ctx, f.blue))
+				f.awaitContents(expected)
+				f.assertGuarded()
+				return
+			case <-writes.C:
+				id := len(want) + 1
+				f.write(id)
+				want = append(want, fmt.Sprintf("%d=ack-%d", id, id))
+			case <-check.Done():
+				t.Fatal(check.Err())
+			}
+		}
 	})
 	t.Run("sender timeout", func(t *testing.T) {
 		f := newTransportScenario(t, ctx, blue, green)
@@ -132,6 +192,7 @@ type transportScenario struct {
 	blue, green *pgx.Conn
 	sub         string
 	verify      func(context.Context) (bool, error)
+	lagObserved chan struct{}
 }
 
 func newTransportScenario(t *testing.T, ctx context.Context, blue, green transportPostgres) *transportScenario {
@@ -169,7 +230,8 @@ func newTransportScenario(t *testing.T, ctx context.Context, blue, green transpo
 		assert.NoError(t, err)
 	})
 	require.NoError(t, installCandidateDMLGuards(ctx, livePreflightSQLConn{Conn: f.green}))
-	f.verify = transportReplicationVerifier(t, blue, green, database, attempt)
+	f.lagObserved = make(chan struct{}, 1)
+	f.verify = transportReplicationVerifier(t, blue, green, database, attempt, f.lagObserved)
 	f.write(1)
 	f.awaitContents("1=ack-1")
 	transportPoll(t, ctx, func(poll context.Context) bool {
@@ -259,15 +321,20 @@ func (f *transportScenario) finish(wantGreen string, rebuild bool) {
 			return ready
 		})
 	}
-	require.NoError(f.t, verifyCandidateDMLGuards(f.ctx, livePreflightSQLConn{Conn: f.green}))
-	_, err := f.green.Exec(f.ctx, "INSERT INTO public.orders VALUES (4,'ordinary-green-write')")
-	pgErr, ok := errors.AsType[*pgconn.PgError](err)
-	require.True(f.t, ok)
-	assert.Equal(f.t, "P0001", pgErr.Code, "green must remain guarded")
+	f.assertGuarded()
 	assert.Equal(f.t, transportAcknowledged, f.contents(f.ctx, f.blue))
 }
 
-func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, database, attempt string) func(context.Context) (bool, error) {
+func (f *transportScenario) assertGuarded() {
+	f.t.Helper()
+	require.NoError(f.t, verifyCandidateDMLGuards(f.ctx, livePreflightSQLConn{Conn: f.green}))
+	_, err := f.green.Exec(f.ctx, "INSERT INTO public.orders VALUES (-1,'ordinary-green-write')")
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(f.t, ok)
+	assert.Equal(f.t, "P0001", pgErr.Code, "green must remain guarded")
+}
+
+func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, database, attempt string, lagObserved chan<- struct{}) func(context.Context) (bool, error) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -283,12 +350,44 @@ func transportReplicationVerifier(t *testing.T, blue, green transportPostgres, d
 			server = blue
 		}
 		conn, err := server.connect(ctx, db)
-		return livePreflightSQLConn{Conn: conn}, err
+		return transportObservationConn{Conn: livePreflightSQLConn{Conn: conn}, lagObserved: lagObserved}, err
 	}
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: attempt, DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{DatabaseName: database}}}
 	return func(ctx context.Context) (bool, error) {
 		return v.VerifyReplication(ctx, source, target, []declaredDatabase{{name: database}}, status)
 	}
+}
+
+// Observe real SQL progress without changing its result or replication timing.
+type transportObservationConn struct {
+	pginfra.Conn
+	lagObserved chan<- struct{}
+}
+
+func (c transportObservationConn) Query(ctx context.Context, sql string, args ...any) (pginfra.Rows, error) {
+	rows, err := c.Conn.Query(ctx, sql, args...)
+	if err != nil || !strings.Contains(sql, "CASE WHEN worker.latest_end_lsn") {
+		return rows, err
+	}
+	return transportObservationRows{Rows: rows, lagObserved: c.lagObserved}, nil
+}
+
+type transportObservationRows struct {
+	pginfra.Rows
+	lagObserved chan<- struct{}
+}
+
+func (r transportObservationRows) Scan(dest ...any) error {
+	if err := r.Rows.Scan(dest...); err != nil {
+		return err
+	}
+	if *dest[0].(*int64) == 1 {
+		select {
+		case r.lagObserved <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 type transportPostgres struct {

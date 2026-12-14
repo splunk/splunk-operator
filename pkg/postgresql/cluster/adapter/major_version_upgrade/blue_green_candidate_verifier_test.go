@@ -338,7 +338,14 @@ func (c subscriptionStateConn) Query(_ context.Context, sql string, args ...any)
 		assert.Contains(c.t, sql, "sub.subslotname = $2")
 		assert.Contains(c.t, sql, "worker.latest_end_lsn >= $3::pg_lsn")
 		assert.Equal(c.t, []any{subscriptionName("orders", "orders"), replicationSlotName("orders", "orders"), "0/16B6C50"}, args)
-		return &sourceInventoryRows{values: []any{c.applyWorker && c.caughtUp}}, nil
+		var progress int64
+		if c.applyWorker {
+			progress = 1
+			if c.caughtUp {
+				progress = 2
+			}
+		}
+		return &sourceInventoryRows{values: []any{progress}}, nil
 	case strings.Contains(sql, "pg_subscription_rel"):
 		assert.Contains(c.t, sql, "rel.srrelid = c.oid")
 		assert.Contains(c.t, sql, "rel.srsubstate = 'r'")

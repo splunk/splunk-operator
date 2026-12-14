@@ -104,7 +104,10 @@ func candidateCatchUpSQLFixture(t *testing.T) (*postgresSwitchoverSQL, *cnpgv1.C
 				return [][]any{{model.applyErrors}}, nil
 			case strings.Contains(query, "JOIN pg_stat_subscription worker"):
 				require.Equal(t, "0/100", args[2], "catch-up must use this pass's blue sample")
-				return [][]any{{!model.behind}}, nil
+				if model.behind {
+					return [][]any{{int64(1)}}, nil
+				}
+				return [][]any{{int64(2)}}, nil
 			case strings.Contains(query, "pg_subscription_rel rel"):
 				return [][]any{{!model.copying}}, nil
 			case strings.Contains(query, "current_setting('hot_standby_feedback')::boolean"):

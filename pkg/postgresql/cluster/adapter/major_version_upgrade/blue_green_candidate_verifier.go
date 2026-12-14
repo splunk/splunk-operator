@@ -18,9 +18,11 @@ package majorupgradeadapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -31,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -222,51 +225,82 @@ func (v *postgresCandidateVerifier) VerifyReplication(ctx context.Context, sourc
 		}
 		return false, nil
 	}
-	healthy, pods, err := v.healthySourcePods(ctx, source)
-	if err != nil {
-		return false, err
+	// Blue remains writable and feedback is asynchronous (normally up to ten
+	// seconds). Allow one bounded window to cover a fixed sample, rather than
+	// publishing Upgrading every time a new sample gets ahead of feedback.
+	observationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ready, err := v.waitForReplication(observationCtx, source, target, databases, status)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
-	if len(healthy) == 0 {
+	if observationCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
 		return false, nil
 	}
-	// Blue stays writable. A fresh sample makes readiness wait until this pass
-	// has caught up; final switchover parity is checked after blue is fenced.
+	return ready, err
+}
+
+func (v *postgresCandidateVerifier) waitForReplication(ctx context.Context, source, target *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
+	// Validate live instance identities before opening SQL connections. A
+	// missing or unhealthy pod must not wait behind a stalled WAL sample.
+	if healthy, _, err := v.healthySourcePods(ctx, source); err != nil || len(healthy) == 0 {
+		return false, err
+	}
 	sourceLSN, err := v.sourceWALPosition(ctx, source)
 	if err != nil {
 		return false, err
+	}
+	var ready bool
+	err = wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+		var lagging bool
+		var err error
+		ready, lagging, err = v.observeReplication(ctx, source, target, databases, status, sourceLSN)
+		// Startup waits and unhealthy prerequisites return promptly, leaving
+		// controller workers available for other clusters and cancellation.
+		return ready || !lagging, err
+	})
+	return ready, err
+}
+
+func (v *postgresCandidateVerifier) observeReplication(ctx context.Context, source, target *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, sourceLSN string) (bool, bool, error) {
+	healthy, pods, err := v.healthySourcePods(ctx, source)
+	if err != nil || len(healthy) == 0 {
+		return false, false, err
 	}
 	byDatabase := make(map[string]int, len(status.DatabaseReplication))
 	for index, replication := range status.DatabaseReplication {
 		byDatabase[replication.DatabaseName] = index
 	}
 	ready := true
+	prerequisitesReady := true
 	for _, database := range databases {
 		index, found := byDatabase[database.name]
 		if !found {
-			return false, fmt.Errorf("%w: no candidate replication status for database %q", mvutypes.ErrUpgradeFlowFailed, database.name)
+			return false, false, fmt.Errorf("%w: no candidate replication status for database %q", mvutypes.ErrUpgradeFlowFailed, database.name)
 		}
-		subscriptionReady, copyComplete, err := v.subscriptionState(ctx, target, &status.DatabaseReplication[index], sourceLSN, status.AttemptID)
+		subscription, err := v.observeSubscription(ctx, target, &status.DatabaseReplication[index], sourceLSN, status.AttemptID)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		slots, slotsReady, err := v.slotState(ctx, source, &status.DatabaseReplication[index], sourceLSN, healthy, pods, status.AttemptID)
+		slots, slotsHealthy, slotsReady, err := v.observeSlots(ctx, source, &status.DatabaseReplication[index], sourceLSN, healthy, pods, status.AttemptID)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		status.DatabaseReplication[index].SubscriptionHealthy = new(subscriptionReady)
-		status.DatabaseReplication[index].InitialCopyComplete = new(copyComplete)
+		status.DatabaseReplication[index].SubscriptionHealthy = new(subscription.running && subscription.caughtUp)
+		status.DatabaseReplication[index].InitialCopyComplete = new(subscription.copyComplete)
 		status.DatabaseReplication[index].SlotHealthy = new(slotsReady)
 		status.DatabaseReplication[index].ReplicaSlots = slots
-		ready = ready && subscriptionReady && copyComplete && slotsReady
+		prerequisitesReady = prerequisitesReady && subscription.running && subscription.copyComplete && slotsHealthy
+		ready = ready && subscription.running && subscription.caughtUp && subscription.copyComplete && slotsReady
 	}
 	if ready {
 		inventoryReady, err := v.verifySourceSlotInventory(ctx, source, databases, status.AttemptID)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		ready = inventoryReady
+		return inventoryReady, false, nil
 	}
-	return ready, nil
+	return false, prerequisitesReady, nil
 }
 
 func sourceReadyForFailover(source *cnpgv1.Cluster) bool {
@@ -348,29 +382,41 @@ const subscriptionApplyErrorsSQL = `SELECT COALESCE((SELECT stats.apply_error_co
   JOIN pg_catalog.pg_subscription sub ON sub.oid = stats.subid WHERE sub.subname = $1), 0)`
 
 func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, target *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN, attempt string) (bool, bool, error) {
+	state, err := v.observeSubscription(ctx, target, replication, sourceLSN, attempt)
+	return state.running && state.caughtUp, state.copyComplete, err
+}
+
+type subscriptionObservation struct {
+	running      bool
+	caughtUp     bool
+	copyComplete bool
+}
+
+func (v *postgresCandidateVerifier) observeSubscription(ctx context.Context, target *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN, attempt string) (subscriptionObservation, error) {
 	database := replication.DatabaseName
 	conn, err := v.connectTarget(ctx, target, database)
 	if err != nil {
-		return false, false, err
+		return subscriptionObservation{}, err
 	}
 	defer conn.Close(ctx)
 	name := subscriptionName(v.logicalName, database)
 	slotName := attemptReplicationSlotName(v.logicalName, database, attempt)
-	var subscriptionHealthy bool
-	if err := queryOne(ctx, conn, &subscriptionHealthy, `SELECT EXISTS (
-  SELECT 1 FROM pg_subscription sub
+	// 0: no live worker; 1: live but behind; 2: live and caught up.
+	var progress int64
+	if err := queryOne(ctx, conn, &progress, `SELECT COALESCE(MAX(
+  CASE WHEN worker.latest_end_lsn >= $3::pg_lsn THEN 2 ELSE 1 END), 0)
+  FROM pg_subscription sub
   JOIN pg_stat_subscription worker ON worker.subid = sub.oid
   WHERE sub.subname = $1 AND sub.subenabled AND sub.subfailover AND sub.subslotname = $2
     AND worker.relid IS NULL AND worker.pid IS NOT NULL
-    AND worker.latest_end_lsn >= $3::pg_lsn
-)`, name, slotName, sourceLSN); err != nil {
-		return false, false, fmt.Errorf("checking green subscription %q: %w", name, err)
+`, name, slotName, sourceLSN); err != nil {
+		return subscriptionObservation{}, fmt.Errorf("checking green subscription %q: %w", name, err)
 	}
 	// PostgreSQL exposes an aggregate count, without the error kind. Neither
 	// a conflict nor a worker disconnect can be proved harmless from it.
 	var applyErrors int64
 	if err := queryOne(ctx, conn, &applyErrors, subscriptionApplyErrorsSQL, name); err != nil {
-		return false, false, fmt.Errorf("checking green subscription %q apply errors: %w", name, err)
+		return subscriptionObservation{}, fmt.Errorf("checking green subscription %q apply errors: %w", name, err)
 	}
 	if applyErrors > 0 {
 		failure := &replicationIntegrityFailure{
@@ -378,7 +424,7 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
 		}
 		replication.Failure = new(failure.Error())
 		replication.SubscriptionHealthy = new(false)
-		return false, false, failure
+		return subscriptionObservation{}, failure
 	}
 	var copyComplete bool
 	if err := queryOne(ctx, conn, &copyComplete, `SELECT NOT EXISTS (
@@ -391,12 +437,17 @@ func (v *postgresCandidateVerifier) subscriptionState(ctx context.Context, targe
       WHERE sub.subname = $1 AND rel.srrelid = c.oid AND rel.srsubstate = 'r'
     )
 )`, name, candidateGuardSchema); err != nil {
-		return false, false, fmt.Errorf("checking initial copy for green subscription %q: %w", name, err)
+		return subscriptionObservation{}, fmt.Errorf("checking initial copy for green subscription %q: %w", name, err)
 	}
-	return subscriptionHealthy, copyComplete, nil
+	return subscriptionObservation{running: progress > 0, caughtUp: progress == 2, copyComplete: copyComplete}, nil
 }
 
 func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN string, healthy []string, pods map[string]corev1.Pod, attempt string) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, error) {
+	slots, _, ready, err := v.observeSlots(ctx, source, replication, sourceLSN, healthy, pods, attempt)
+	return slots, ready, err
+}
+
+func (v *postgresCandidateVerifier) observeSlots(ctx context.Context, source *cnpgv1.Cluster, replication *platformv1alpha1.BlueGreenDatabaseReplicationStatus, sourceLSN string, healthy []string, pods map[string]corev1.Pod, attempt string) ([]platformv1alpha1.BlueGreenReplicaSlotStatus, bool, bool, error) {
 	database := replication.DatabaseName
 	slotName := attemptReplicationSlotName(v.logicalName, database, attempt)
 	result := make([]platformv1alpha1.BlueGreenReplicaSlotStatus, 0, len(healthy))
@@ -407,11 +458,12 @@ func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv
 		}
 		slot := source.GetSlotNameFromInstanceName(instance)
 		if slot == "" {
-			return result, false, fmt.Errorf("%w: source HA replication slots are not enabled", mvutypes.ErrUpgradeFlowPending)
+			return result, false, false, fmt.Errorf("%w: source HA replication slots are not enabled", mvutypes.ErrUpgradeFlowPending)
 		}
 		standbySlots = append(standbySlots, slot)
 	}
 	ready := true
+	slotsHealthy := true
 	for _, instance := range healthy {
 		pod := pods[instance]
 		state, settingsReady, err := v.observeReplicaSlot(ctx, source, pod, database, slotName, sourceLSN, standbySlots)
@@ -428,21 +480,21 @@ func (v *postgresCandidateVerifier) slotState(ctx context.Context, source *cnpgv
 			replication.SlotHealthy = new(false)
 			replica.Valid, replica.Failure = new(false), replication.Failure
 			replication.ReplicaSlots = append(result, replica)
-			return replication.ReplicaSlots, false, failure
+			return replication.ReplicaSlots, false, false, failure
 		}
 		if err != nil {
-			return result, false, err
+			return result, false, false, err
 		}
 		valid := settingsReady && logicalSlotReady(state, instance == source.Status.CurrentPrimary)
 		replica.Valid = new(valid)
 		if !valid {
-			failure := replicaSlotFailure(settingsReady, instance == source.Status.CurrentPrimary)
-			replica.Failure = &failure
+			replica.Failure = new(replicaSlotFailure(settingsReady, instance == source.Status.CurrentPrimary))
 		}
 		result = append(result, replica)
 		ready = ready && valid
+		slotsHealthy = slotsHealthy && settingsReady && logicalSlotHealthy(state, instance == source.Status.CurrentPrimary)
 	}
-	return result, ready, nil
+	return result, slotsHealthy, ready, nil
 }
 
 func (v *postgresCandidateVerifier) observeReplicaSlot(ctx context.Context, source *cnpgv1.Cluster, pod corev1.Pod, database, slotName, sourceLSN string, standbySlots []string) (logicalSlotObservation, bool, error) {
@@ -499,7 +551,11 @@ type logicalSlotObservation struct {
 }
 
 func logicalSlotReady(state logicalSlotObservation, primary bool) bool {
-	if state.invalidation != "" || !state.confirmed || !state.failover || state.temporary || !state.positionCovered {
+	return state.positionCovered && logicalSlotHealthy(state, primary)
+}
+
+func logicalSlotHealthy(state logicalSlotObservation, primary bool) bool {
+	if state.invalidation != "" || !state.confirmed || !state.failover || state.temporary {
 		return false
 	}
 	if primary {
