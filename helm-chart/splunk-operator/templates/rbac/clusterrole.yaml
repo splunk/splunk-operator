@@ -40,6 +40,18 @@ rules:
   - update
   - watch
 - apiGroups:
+    - apps.splunk.com
+  resources:
+    - apps
+  verbs:
+    - list
+- apiGroups:
+    - apps.splunk.com
+  resources:
+    - appsources
+  verbs:
+    - get
+- apiGroups:
   - autoscaling
   resources:
   - horizontalpodautoscalers

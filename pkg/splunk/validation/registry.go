@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
+	appsv1alpha1 "github.com/splunk/splunk-operator/api/apps/v1alpha1"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
@@ -121,6 +122,12 @@ var (
 		Group:    "platform.splunk.com",
 		Version:  "v1alpha1",
 		Resource: "postgresdatabases",
+	}
+
+	AppGVR = schema.GroupVersionResource{
+		Group:    "apps.splunk.com",
+		Version:  "v1alpha1",
+		Resource: "apps",
 	}
 )
 
@@ -324,6 +331,19 @@ var DefaultValidators = map[schema.GroupVersionResource]Validator{
 		GroupKind: schema.GroupKind{
 			Group: "platform.splunk.com",
 			Kind:  "PostgresDatabase",
+		},
+	},
+
+	AppGVR: &GenericValidator[*appsv1alpha1.App]{
+		ValidateCreateFunc:            ValidateAppCreate,
+		ValidateUpdateFunc:            ValidateAppUpdate,
+		ValidateCreateWithContextFunc: ValidateAppCreateWithContext,
+		ValidateUpdateWithContextFunc: ValidateAppUpdateWithContext,
+		WarningsOnCreateFunc:          GetAppWarningsOnCreate,
+		WarningsOnUpdateFunc:          GetAppWarningsOnUpdate,
+		GroupKind: schema.GroupKind{
+			Group: "apps.splunk.com",
+			Kind:  "App",
 		},
 	},
 }

@@ -58,4 +58,14 @@ webhooks:
     resources:
     - postgresdatabases
     - postgresclusterclasses
+  - apiGroups:
+    - apps.splunk.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - apps
+    - appsources
   sideEffects: None
