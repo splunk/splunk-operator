@@ -154,7 +154,8 @@ func TestObserveClusterReadinessFacade(t *testing.T) {
 				return persistStatus(t.Context(), client, nil, postgresDB, tt.wasReady, condition, status, reason, message, phase)
 			}
 
-			_, result, err, stop := observeClusterReadiness(t.Context(), rc, postgresDB, tt.wasReady, updateStatus)
+			decision := observeClusterReadiness(t.Context(), rc, postgresDB, tt.wasReady)
+			_, result, err, stop := publishClusterReadiness(t.Context(), rc, postgresDB, decision, updateStatus)
 			assert.Equal(t, tt.wantStop, stop)
 			assert.Equal(t, tt.wantResult, result)
 			if tt.wantErr != nil {
@@ -203,7 +204,8 @@ func TestObserveClusterReadinessPrefersTransientReadErrorOverStatusPersistenceEr
 		}),
 	}
 
-	_, result, err, stop := observeClusterReadiness(t.Context(), rc, postgresDB, false, func(conditionTypes, metav1.ConditionStatus, conditionReasons, string, reconcileDBPhases) error {
+	decision := observeClusterReadiness(t.Context(), rc, postgresDB, false)
+	_, result, err, stop := publishClusterReadiness(t.Context(), rc, postgresDB, decision, func(conditionTypes, metav1.ConditionStatus, conditionReasons, string, reconcileDBPhases) error {
 		return statusErr
 	})
 

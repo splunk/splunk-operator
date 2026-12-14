@@ -92,6 +92,14 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 		return nil, fmt.Errorf("%w: blue/green candidate wiring is incomplete", mvutypes.ErrUpgradeFlowFailed)
 	}
 	status := previousBlueGreenStatus(intent)
+	// A retry retains its candidate identity and data progress, but must earn
+	// fresh availability and endpoint receipts before publishing them again.
+	if status != nil {
+		status.CandidateEndpoints = nil
+		if status.Green != nil {
+			status.Green.AvailableAt = nil
+		}
+	}
 	if status == nil || status.AttemptID != intent.AttemptID || status.SourcePreparation == nil ||
 		status.SourcePreparation.CompletedAt == nil || status.Blue == nil ||
 		status.Blue.Ref.Name == "" || status.SourceConfigurationFingerprint == nil {
@@ -209,14 +217,19 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	if !topologyReady {
 		return status, fmt.Errorf("%w: waiting for green candidate topology to scale", mvutypes.ErrUpgradeFlowPending)
 	}
-	endpointsReady, err := p.reconcileCandidateEndpoints(ctx, source, candidate, intent.AttemptID, status)
+	// Discovery can create Poolers, but its endpoint facts remain private until
+	// replication and the final shared endpoint proof both succeed.
+	endpointsReady, err := p.reconcileCandidateEndpoints(ctx, source, candidate, intent.AttemptID, status.DeepCopy())
 	if err != nil {
 		return status, err
 	}
 	if !endpointsReady {
 		return status, fmt.Errorf("%w: waiting for green candidate endpoints", mvutypes.ErrUpgradeFlowPending)
 	}
-	return status, p.verifyCandidateReplication(ctx, publisherSource, candidate, databases, status)
+	if err := p.verifyCandidateReplication(ctx, publisherSource, candidate, databases, status); err != nil {
+		return status, err
+	}
+	return status, p.revalidateCandidateReadiness(ctx, source, candidate, desired, intent.AttemptID, status)
 }
 
 func (p *BlueGreenCandidatePreparer) verifyCandidateReplication(ctx context.Context, source, candidate *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
@@ -268,6 +281,56 @@ func (p *BlueGreenCandidatePreparer) validateCandidateIdentity(candidate *cnpgv1
 		(status.Green.Ref.UID != "" && status.Green.Ref.UID != candidate.UID)) {
 		return fmt.Errorf("%w: recorded green CNPG Cluster does not match this attempt", mvutypes.ErrCandidateInvalid)
 	}
+	return nil
+}
+
+// Replication can wait while Kubernetes resources change. Refresh green's
+// complete proof before its readiness can authorize a switchover.
+func (p *BlueGreenCandidatePreparer) revalidateCandidateReadiness(ctx context.Context, source, candidate, desired *cnpgv1.Cluster, attemptID string, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	fresh := &cnpgv1.Cluster{}
+	if err := p.client.Get(ctx, client.ObjectKeyFromObject(candidate), fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: green CNPG Cluster disappeared during replication verification", mvutypes.ErrUpgradeFlowPending)
+		}
+		return fmt.Errorf("refreshing green CNPG Cluster after replication verification: %w", err)
+	}
+	if fresh.UID != candidate.UID {
+		return fmt.Errorf("%w: green CNPG Cluster UID changed during replication verification", mvutypes.ErrCandidateInvalid)
+	}
+	if fresh.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: green CNPG Cluster is terminating", mvutypes.ErrUpgradeFlowPending)
+	}
+	if err := p.validateCandidateIdentity(fresh, status); err != nil {
+		return err
+	}
+	if err := p.validateCandidate(fresh, desired, source); err != nil {
+		return err
+	}
+	ready, err := p.reconcileCandidateTopology(ctx, fresh, source)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: green topology changed during replication verification", mvutypes.ErrUpgradeFlowPending)
+	}
+	if _, _, err := healthyInstancePods(ctx, p.client, fresh); err != nil {
+		return err
+	}
+	validated := status.DeepCopy()
+	ready, err = p.reconcileCandidateEndpoints(ctx, source, fresh, attemptID, validated)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: green endpoints changed during replication verification", mvutypes.ErrUpgradeFlowPending)
+	}
+	// Preparation must prove the same Service routing and Pooler topology that
+	// cutover requires before publishing the refreshed availability receipt.
+	if _, _, err := (&EndpointProofResolver{Reader: p.client}).ResolveGreen(ctx, p.cluster, validated); err != nil {
+		return fmt.Errorf("%w: green endpoints changed during replication verification: %w", mvutypes.ErrUpgradeFlowPending, err)
+	}
+	status.Green.AvailableAt = validated.Green.AvailableAt
+	status.CandidateEndpoints = validated.CandidateEndpoints
 	return nil
 }
 
@@ -507,6 +570,9 @@ func (p *BlueGreenCandidatePreparer) reconcileCandidateEndpoints(ctx context.Con
 			return false, nil
 		}
 		return false, fmt.Errorf("reading green direct Service: %w", err)
+	}
+	if direct.DeletionTimestamp != nil {
+		return false, nil
 	}
 	endpoints := &platformv1alpha1.BlueGreenCandidateEndpointsStatus{DirectService: serviceReference(direct)}
 	poolerReady, poolerService, err := p.reconcileCandidatePoolers(ctx, source, candidate, attemptID)

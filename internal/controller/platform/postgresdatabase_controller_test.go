@@ -454,8 +454,9 @@ func expectCNPGDatabaseCreated(ctx context.Context, scenario readyClusterScenari
 	return cnpgDatabase
 }
 
-// These manager tests do not connect to PostgreSQL. Recording the provider UID
-// explicitly represents the completed bootstrap state promised by their setup.
+// These manager tests do not connect to PostgreSQL. Recording the provider
+// reference and UID represents the completed bootstrap promised by their setup;
+// credential publication alone does not issue that receipt.
 func markCNPGDatabaseAppliedWithBootstrap(ctx context.Context, cnpgDatabase *cnpgv1.Database) {
 	applied := true
 	cnpgDatabase.Status.Applied = &applied
@@ -468,14 +469,14 @@ func markCNPGDatabaseAppliedWithBootstrap(ctx context.Context, cnpgDatabase *cnp
 	Expect(k8sClient.Get(ctx, types.NamespacedName{
 		Name: owner.Name, Namespace: cnpgDatabase.Namespace,
 	}, postgresDB)).To(Succeed())
+	Expect(owner.UID).To(Equal(postgresDB.UID))
 	found := false
 	for i := range postgresDB.Status.Databases {
 		info := &postgresDB.Status.Databases[i]
 		if info.Name != cnpgDatabase.Spec.Name {
 			continue
 		}
-		Expect(info.DatabaseRef).NotTo(BeNil())
-		Expect(info.DatabaseRef.Name).To(Equal(cnpgDatabase.Name))
+		info.DatabaseRef = &corev1.LocalObjectReference{Name: cnpgDatabase.Name}
 		info.DatabaseUID = cnpgDatabase.UID
 		found = true
 		break

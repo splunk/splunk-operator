@@ -25,9 +25,11 @@ import (
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	dbmetrics "github.com/splunk/splunk-operator/pkg/postgresql/database/core/custom_metrics"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/database/core/types/reconciliation"
 	dbclusterinfo "github.com/splunk/splunk-operator/pkg/postgresql/database/ports/clusterinfo"
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -57,10 +59,11 @@ type databaseReconciliation struct {
 	databasesToGrant                      []platformv1alpha1.DatabaseDefinition
 	lastTransitionTime                    time.Time
 	completedReadinessCycle               bool
+	statusBeforeReady                     *platformv1alpha1.PostgresDatabaseStatus
 }
 
-func (r *databaseReconciliation) updateStatus(ctx context.Context, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases) error {
-	return persistStatus(ctx, r.rc.Client, r.rc.Metrics, r.db, r.wasReady, conditionType, conditionStatus, reason, message, phase)
+func (r *databaseReconciliation) updateStatus(ctx context.Context, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases, rowReasons ...map[string]string) error {
+	return persistStatus(ctx, r.rc.Client, r.rc.Metrics, r.db, r.wasReady, conditionType, conditionStatus, reason, message, phase, rowReasons...)
 }
 
 func (r *databaseReconciliation) initialize(ctx context.Context) (ctrl.Result, error, bool) {
@@ -169,12 +172,14 @@ func (r *databaseReconciliation) observeProvider(ctx context.Context) (ctrl.Resu
 		return r.updateStatus(ctx, conditionType, conditionStatus, reason, message, phase)
 	}
 	// Phase: ClusterValidation
-	clusterFacts, result, err, stop := observeClusterReadiness(ctx, rc, postgresDB, wasReady, updateStatus)
-	if stop {
+	decision := observeClusterReadiness(ctx, rc, postgresDB, wasReady)
+	if decision.Outcome.Mode() != reconciliationtypes.ModeConverged {
+		_, result, err, _ := publishClusterReadiness(ctx, rc, postgresDB, decision, updateStatus)
 		return result, err, true
 	}
+	clusterFacts := decision.Facts
 	if clusterFacts.Cluster == nil {
-		return ctrl.Result{}, fmt.Errorf("cluster readiness gate converged without cluster identity facts"), true
+		return r.providerObservationFailed(ctx, fmt.Errorf("cluster readiness gate converged without cluster identity facts"))
 	}
 	authoritativeEnvironment := clusterFacts.Cluster.Authoritative
 	providerClusterName := authoritativeEnvironment.Identity.Name
@@ -187,10 +192,14 @@ func (r *databaseReconciliation) observeProvider(ctx context.Context) (ctrl.Resu
 		Name:      providerClusterName,
 		Namespace: providerClusterNamespace,
 	}, cnpgCluster); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to fetch CNPG Cluster %s: %w", providerClusterName, err), true
+		return r.providerObservationFailed(ctx, fmt.Errorf("failed to fetch CNPG Cluster %s: %w", providerClusterName, err))
 	}
 	if providerClusterUID != "" && cnpgCluster.UID != providerClusterUID {
-		return ctrl.Result{}, fmt.Errorf("CNPG Cluster %s/%s UID %q does not match resolved provider identity UID %q", providerClusterNamespace, providerClusterName, cnpgCluster.UID, providerClusterUID), true
+		return r.providerObservationFailed(ctx, fmt.Errorf("CNPG Cluster %s/%s UID %q does not match resolved provider identity UID %q", providerClusterNamespace, providerClusterName, cnpgCluster.UID, providerClusterUID))
+	}
+
+	if _, result, err, stop := publishClusterReadiness(ctx, rc, postgresDB, decision, updateStatus); stop {
+		return result, err, true
 	}
 
 	r.clusterFacts = clusterFacts
@@ -198,6 +207,18 @@ func (r *databaseReconciliation) observeProvider(ctx context.Context) (ctrl.Resu
 	r.databaseEnvironmentName = databaseEnvironmentName
 	r.cnpgCluster = cnpgCluster
 	return ctrl.Result{}, nil, false
+}
+
+func (r *databaseReconciliation) providerObservationFailed(ctx context.Context, cause error) (ctrl.Result, error, bool) {
+	// Logical parent readiness cannot substitute for observing its actual
+	// authoritative provider. Withdraw the previous Ready proof on failure.
+	if err := r.updateStatus(ctx, clusterReady, metav1.ConditionFalse, reasonClusterInfoFetchFailed, cause.Error(), pendingDBPhase); err != nil {
+		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictClusterStatus, "persisting provider observation failure"); ok {
+			return result, conflictErr, true
+		}
+		return ctrl.Result{}, stderrors.Join(cause, fmt.Errorf("persisting provider observation failure: %w", err)), true
+	}
+	return ctrl.Result{}, cause, true
 }
 
 func (r *databaseReconciliation) reconcileCredentials(ctx context.Context) (ctrl.Result, error, bool) {
@@ -220,7 +241,7 @@ func (r *databaseReconciliation) reconcileCredentials(ctx context.Context) (ctrl
 		return ctrl.Result{}, err, true
 	}
 	// Publish credential-ready roles for cluster-side role reconciliation.
-	if err := persistDatabaseInfos(ctx, c, postgresDB, false, rolesExist, databaseEnvironmentName); err != nil {
+	if err := persistDatabaseInfos(ctx, c, rc.Metrics, postgresDB, rolesExist, databaseEnvironmentName); err != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictSecretsStatus, "publishing credential-ready role status"); ok {
 			return result, conflictErr, true
 		}
@@ -295,6 +316,8 @@ func (r *databaseReconciliation) reconcileDatabases(ctx context.Context) (ctrl.R
 	if len(provisioningResult.adopted) > 0 {
 		rc.emitNormal(postgresDB, EventResourcesAdopted, fmt.Sprintf("Adopted retained databases: %v", provisioningResult.adopted))
 	}
+	privilegeDatabases := privilegeReconciliationDatabases(postgresDB, provisioningResult.bootstrap, r.retryAfterStaleReconcileFailure)
+	provisioningResult.reasons = databaseReadinessReasons(provisioningResult, privilegeDatabases)
 
 	if len(provisioningResult.notReady) > 0 {
 		return r.waitForDatabases(ctx, provisioningResult)
@@ -326,11 +349,8 @@ func (r *databaseReconciliation) reconcilePrivileges(ctx context.Context) (ctrl.
 	// stale terminal recovery retains the previous all-database retry when no database is new.
 	databaseCount := len(postgresDB.Spec.Databases)
 	privilegesMsg := fmt.Sprintf("RW role privileges already current for all %d databases", databaseCount)
-	databasesToGrant := provisioningResult.bootstrap
+	databasesToGrant := privilegeReconciliationDatabases(postgresDB, provisioningResult.bootstrap, retryAfterStaleReconcileFailure)
 	if len(databasesToGrant) > 0 || retryAfterStaleReconcileFailure {
-		if len(databasesToGrant) == 0 {
-			databasesToGrant = postgresDB.Spec.Databases
-		}
 		// Use the readiness snapshot of the cluster-owned SecretKeySelector (name + key).
 		// The cluster created this reference when it provisioned the secret, which avoids
 		// depending on CNPG's spec field and makes the key explicit.
@@ -353,7 +373,7 @@ func (r *databaseReconciliation) reconcilePrivileges(ctx context.Context) (ctrl.
 		privilegeTargets := privilegeTargetsForDatabases(databasesToGrant)
 
 		if err := reconcileRWRolePrivileges(ctx, endpoints.RWHost, string(pw), privilegeTargets, newDBRepo); err != nil {
-			return r.handlePrivilegesError(ctx, err)
+			return r.handlePrivilegesError(ctx, err, databasesToGrant)
 		}
 		if retryAfterStaleReconcileFailure {
 			postgresDB.Status.ReconcileFailureType = ""
@@ -376,6 +396,8 @@ func (r *databaseReconciliation) completeBootstrap(ctx context.Context) (ctrl.Re
 	privilegesMsg := r.privilegesMsg
 	finalizeClosedDatabaseAfterPrivileges := r.finalizeClosedDatabaseAfterPrivileges
 	provisioningResult := r.provisioningResult
+	// The remaining successful phases prepare one final status publication.
+	r.statusBeforeReady = postgresDB.Status.DeepCopy()
 	applyStatus(postgresDB, privilegesReady, metav1.ConditionTrue, reasonPrivilegesGranted, privilegesMsg, readyDBPhase)
 	if finalizeClosedDatabaseAfterPrivileges {
 		if err := persistDatabaseBootstrapCompletion(
@@ -451,11 +473,13 @@ func (r *databaseReconciliation) persistReady(ctx context.Context) (ctrl.Result,
 	postgresDB.Status.Databases = populateDatabaseStatusForEnvironment(postgresDB, databaseEnvironmentName, true, rolesExist)
 	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
 
-	if err := c.Status().Update(ctx, postgresDB); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictFinalStatus, "persisting final status"); ok {
-			return result, conflictErr, true
+	if r.statusBeforeReady == nil || !equality.Semantic.DeepEqual(*r.statusBeforeReady, postgresDB.Status) {
+		if err := c.Status().Update(ctx, postgresDB); err != nil {
+			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictFinalStatus, "persisting final status"); ok {
+				return result, conflictErr, true
+			}
+			return ctrl.Result{}, fmt.Errorf("failed to persist final status: %w", err), true
 		}
-		return ctrl.Result{}, fmt.Errorf("failed to persist final status: %w", err), true
 	}
 	if completedReadinessCycle && rc.Metrics != nil {
 		rc.Metrics.ObserveProvisioningDuration(
@@ -628,64 +652,46 @@ func (r *databaseReconciliation) handleConfigMapFailure(ctx context.Context, err
 func (r *databaseReconciliation) waitForRoleConflict(ctx context.Context, gate roleGateDecision) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
-	c := r.rc.Client
 	logger := logging.FromContext(ctx)
 	conflictMsg := fmt.Sprintf(msgFmtRoleConflict, postgresDB.Name, gate.Message)
 	rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, rolesReady, EventRoleConflict, conflictMsg)
-	if statusErr := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonRoleConflict, conflictMsg, failedDBPhase); statusErr != nil {
+	if statusErr := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonRoleConflict, conflictMsg, failedDBPhase, roleGateReasons(postgresDB, gate)); statusErr != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictRoleConflictStatus, "persisting role conflict status"); ok {
 			return result, conflictErr, true
 		}
 		logger.ErrorContext(ctx, "failed to persist role conflict status", "error", statusErr)
 		return ctrl.Result{}, statusErr, true
 	}
-	if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRoleConflictStatus, "persisting role conflict status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
+
 	return ctrl.Result{RequeueAfter: retryDelay}, nil, true
 }
 
 func (r *databaseReconciliation) waitForRoleFailed(ctx context.Context, gate roleGateDecision) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
-	c := r.rc.Client
 	logger := logging.FromContext(ctx)
 	failedMsg := fmt.Sprintf(msgFmtRoleReconcileFailed, postgresDB.Name, gate.Message)
 	rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, rolesReady, EventRoleReconcileFailed, failedMsg)
-	if statusErr := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonRoleReconcileFailed, failedMsg, failedDBPhase); statusErr != nil {
+	if statusErr := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonRoleReconcileFailed, failedMsg, failedDBPhase, roleGateReasons(postgresDB, gate)); statusErr != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictRolesStatus, "persisting role reconcile failed status"); ok {
 			return result, conflictErr, true
 		}
 		logger.ErrorContext(ctx, "failed to persist role reconcile failed status", "error", statusErr)
 		return ctrl.Result{}, statusErr, true
 	}
-	if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting role reconcile failed status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
+
 	return ctrl.Result{RequeueAfter: retryDelay}, nil, true
 }
 
 func (r *databaseReconciliation) waitForRolePending(ctx context.Context, gate roleGateDecision) (ctrl.Result, error, bool) {
 	postgresDB := r.db
-	c := r.rc.Client
-	if err := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonWaitingForCNPG, gate.Message, provisioningDBPhase); err != nil {
+	if err := r.updateStatus(ctx, rolesReady, metav1.ConditionFalse, reasonWaitingForCNPG, gate.Message, provisioningDBPhase, roleGateReasons(postgresDB, gate)); err != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting roles pending status"); ok {
 			return result, conflictErr, true
 		}
 		return ctrl.Result{}, err, true
 	}
-	if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting roles pending status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
+
 	return ctrl.Result{RequeueAfter: retryDelay}, nil, true
 }
 
@@ -707,62 +713,39 @@ func (r *databaseReconciliation) handleDatabaseProvisioningError(ctx context.Con
 func (r *databaseReconciliation) waitForDatabases(ctx context.Context, provisioningResult databaseProvisioningResult) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
-	c := r.rc.Client
 	rc.emitOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, databasesReady, EventDatabaseReconciliationStarted, fmt.Sprintf("Reconciling %d databases, waiting for readiness", len(postgresDB.Spec.Databases)))
 	if err := r.updateStatus(ctx, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG,
-		fmt.Sprintf("Waiting for databases to be ready: %v", provisioningResult.notReady), provisioningDBPhase); err != nil {
+		fmt.Sprintf("Waiting for databases to be ready: %v", provisioningResult.notReady), provisioningDBPhase, provisioningResult.reasons); err != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases pending status"); ok {
 			return result, conflictErr, true
 		}
 		return ctrl.Result{}, err, true
 	}
-	// Persisted separately: the condition message is stable across requeues, so a
-	// change confined to a per-database message would be invisible to updateStatus.
-	if err := persistDatabaseMessages(ctx, c, postgresDB, provisioningResult.reasons); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases pending status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
+
 	return ctrl.Result{RequeueAfter: retryDelay}, nil, true
 }
 
 func (r *databaseReconciliation) waitForDatabaseBootstrap(ctx context.Context, provisioningResult databaseProvisioningResult, finalizeClosedDatabaseAfterPrivileges bool) (ctrl.Result, error, bool) {
-	postgresDB := r.db
-	c := r.rc.Client
 	message := "Waiting for initial application privileges"
 	if finalizeClosedDatabaseAfterPrivileges {
 		message += " before applying the final database connection policy"
 	}
-	if err := r.updateStatus(ctx, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG, message, provisioningDBPhase); err != nil {
+	if err := r.updateStatus(ctx, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG, message, provisioningDBPhase, provisioningResult.reasons); err != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting database bootstrap status"); ok {
 			return result, conflictErr, true
 		}
 		return ctrl.Result{}, err, true
 	}
-	if err := persistDatabaseMessages(ctx, c, postgresDB, bootstrapDatabaseReasons(provisioningResult.bootstrap)); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting database bootstrap status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
+
 	return ctrl.Result{}, nil, false
 }
 
-func (r *databaseReconciliation) markDatabasesReady(ctx context.Context) (ctrl.Result, error, bool) {
+func (r *databaseReconciliation) markDatabasesReady(ctx context.Context, reasons map[string]string) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
-	c := r.rc.Client
 	rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, databasesReady, EventDatabasesReady, fmt.Sprintf(msgFmtDatabasesReady, len(postgresDB.Spec.Databases)))
 	if err := r.updateStatus(ctx, databasesReady, metav1.ConditionTrue, reasonDatabasesAvailable,
-		fmt.Sprintf(msgFmtDatabasesReady, len(postgresDB.Spec.Databases)), provisioningDBPhase); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases ready status"); ok {
-			return result, conflictErr, true
-		}
-		return ctrl.Result{}, err, true
-	}
-	// Clear now-stale per-database messages before a later phase can fail and return early.
-	if err := persistDatabaseMessages(ctx, c, postgresDB, nil); err != nil {
+		fmt.Sprintf(msgFmtDatabasesReady, len(postgresDB.Spec.Databases)), provisioningDBPhase, reasons); err != nil {
 		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases ready status"); ok {
 			return result, conflictErr, true
 		}
@@ -775,24 +758,24 @@ func (r *databaseReconciliation) observeDatabaseBootstrap(ctx context.Context, p
 	if awaiting {
 		return r.waitForDatabaseBootstrap(ctx, provisioningResult, finalizeClosed)
 	}
-	return r.markDatabasesReady(ctx)
+	return r.markDatabasesReady(ctx, provisioningResult.reasons)
 }
 
-func (r *databaseReconciliation) handlePrivilegesError(ctx context.Context, err error) (ctrl.Result, error, bool) {
+func (r *databaseReconciliation) handlePrivilegesError(ctx context.Context, err error, databasesToGrant []platformv1alpha1.DatabaseDefinition) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
 	logger := logging.FromContext(ctx)
 	if failureType, ok := terminalFailureType(err); ok {
 		upsertFailureState(postgresDB, failureType)
 		logger.ErrorContext(ctx, "RW role privileges grant failed terminally", "error_category", "terminal")
-		return r.handleTerminalPrivilegesError(ctx, err)
+		return r.handleTerminalPrivilegesError(ctx, err, databasesToGrant)
 	}
 
 	msg := "Failed to grant RW role privileges. Will retry automatically; check operator logs for details."
 	eventMsg := fmt.Sprintf("failed to grant RW role privileges for PostgresDatabase %s — check operator logs", postgresDB.Name)
 	rc.emitWarning(postgresDB, EventPrivilegesGrantFailed, eventMsg)
 	if statusErr := r.updateStatus(ctx, privilegesReady, metav1.ConditionFalse, reasonPrivilegesGrantFailed,
-		msg, provisioningDBPhase); statusErr != nil {
+		msg, provisioningDBPhase, bootstrapDatabaseReasons(databasesToGrant)); statusErr != nil {
 		wrappedStatusErr := fmt.Errorf("failed to persist privileges status: %w", statusErr)
 		if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictPrivilegesStatus,
 			"persisting privileges failure status"); ok {
@@ -803,7 +786,7 @@ func (r *databaseReconciliation) handlePrivilegesError(ctx context.Context, err 
 	return ctrl.Result{}, err, true
 }
 
-func (r *databaseReconciliation) handleTerminalPrivilegesError(ctx context.Context, err error) (ctrl.Result, error, bool) {
+func (r *databaseReconciliation) handleTerminalPrivilegesError(ctx context.Context, err error, databasesToGrant []platformv1alpha1.DatabaseDefinition) (ctrl.Result, error, bool) {
 	rc := r.rc
 	postgresDB := r.db
 	providerClusterName := r.providerClusterName
@@ -815,7 +798,7 @@ func (r *databaseReconciliation) handleTerminalPrivilegesError(ctx context.Conte
 		"Check operator logs for details.", postgresDB.Name)
 	rc.emitWarning(postgresDB, EventPrivilegesGrantFailed, eventMsg)
 	if statusErr := r.updateStatus(ctx, privilegesReady, metav1.ConditionFalse, reasonPrivilegesTerminalFailure,
-		msg, failedDBPhase); statusErr != nil {
+		msg, failedDBPhase, bootstrapDatabaseReasons(databasesToGrant)); statusErr != nil {
 		wrappedStatusErr := fmt.Errorf("failed to persist terminal privileges status: %w", statusErr)
 		if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictPrivilegesStatus,
 			"persisting terminal privileges status"); ok {

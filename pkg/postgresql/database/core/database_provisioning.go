@@ -19,6 +19,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	dbtypes "github.com/splunk/splunk-operator/pkg/postgresql/database/types"
@@ -285,6 +286,29 @@ func bootstrapDatabaseReasons(databases []platformv1alpha1.DatabaseDefinition) m
 	for _, database := range databases {
 		reasons[database.Name] = "Waiting for initial application privileges"
 	}
+	return reasons
+}
+
+// privilegeReconciliationDatabases keeps bootstrap selection and the deliberate
+// all-database retry after a stale terminal failure consistent across phases.
+func privilegeReconciliationDatabases(postgresDB *platformv1alpha1.PostgresDatabase, bootstrap []platformv1alpha1.DatabaseDefinition, retryAfterStaleFailure bool) []platformv1alpha1.DatabaseDefinition {
+	if len(bootstrap) > 0 || !retryAfterStaleFailure {
+		return bootstrap
+	}
+	return postgresDB.Spec.Databases
+}
+
+// databaseReadinessReasons combines provider and privilege proofs. A converged
+// provider row still waits for outstanding grants; concrete provider failures
+// retain their more specific messages.
+func databaseReadinessReasons(result databaseProvisioningResult, privilegeDatabases []platformv1alpha1.DatabaseDefinition) map[string]string {
+	reasons := bootstrapDatabaseReasons(result.bootstrap)
+	for _, database := range privilegeDatabases {
+		if _, bootstrap := reasons[database.Name]; !bootstrap {
+			reasons[database.Name] = "Waiting for application privileges"
+		}
+	}
+	maps.Copy(reasons, result.reasons)
 	return reasons
 }
 

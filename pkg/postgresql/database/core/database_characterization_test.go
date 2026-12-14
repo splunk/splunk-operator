@@ -20,6 +20,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
@@ -29,6 +30,8 @@ import (
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -115,22 +118,24 @@ func buildFreshDatabaseObjects(requestName types.NamespacedName, dbName string) 
 	return []client.Object{postgresDB, postgresCluster, cnpgCluster, superSecret, cnpgDatabase}
 }
 
-func TestCharacterization_SteadyStateReadyReconcileWriteCount(t *testing.T) {
+func TestSteadyStateReconcilePreservesEveryPublishedReadyStatus(t *testing.T) {
 	scheme := testScheme(t)
 	ctx := t.Context()
 	requestName := types.NamespacedName{Name: "primary", Namespace: "dbs"}
 	dbName := "payments"
 
 	statusWrites := 0
+	var published []platformv1alpha1.PostgresDatabaseStatus
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&platformv1alpha1.PostgresDatabase{}).
+		WithStatusSubresource(&platformv1alpha1.PostgresDatabase{}, &platformv1alpha1.PostgresCluster{}).
 		WithObjects(buildFreshDatabaseObjects(requestName, dbName)...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if subResourceName == "status" {
-					if _, ok := obj.(*platformv1alpha1.PostgresDatabase); ok {
+					if db, ok := obj.(*platformv1alpha1.PostgresDatabase); ok {
 						statusWrites++
+						published = append(published, *db.Status.DeepCopy())
 					}
 				}
 				return cl.Status().Update(ctx, obj, opts...)
@@ -153,29 +158,146 @@ func TestCharacterization_SteadyStateReadyReconcileWriteCount(t *testing.T) {
 	settled := &platformv1alpha1.PostgresDatabase{}
 	for range 8 {
 		require.NoError(t, c.Get(ctx, requestName, settled))
-		if settled.Status.Phase != nil && *settled.Status.Phase == string(readyDBPhase) {
-			break
-		}
+		before := settled.Status.DeepCopy()
 		_, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
 		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, requestName, settled))
+		if settled.Status.Phase != nil && *settled.Status.Phase == string(readyDBPhase) && equality.Semantic.DeepEqual(*before, settled.Status) {
+			break
+		}
 	}
 	require.NoError(t, c.Get(ctx, requestName, settled))
 	require.NotNil(t, settled.Status.Phase)
 	require.Equal(t, string(readyDBPhase), *settled.Status.Phase, "must reach Ready before the steady-state pass under test")
 
 	statusWrites = 0
+	published = nil
 	metrics.provisioningDurations = nil
-	result, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
-	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{}, result)
-
-	// This captures today's Ready steady-state flicker: several intermediate
-	// status writes touch Provisioning/condition state before Ready is restored.
-	// A future pipeline may reduce this, but it should do so deliberately.
-	require.Equal(t, 4, statusWrites, "steady-state Ready reconcile status write count changed")
+	readyBefore := *meta.FindStatusCondition(settled.Status.Conditions, string(readyCondition))
+	for range 3 {
+		require.NoError(t, c.Get(ctx, requestName, settled))
+		result, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
+		require.NoError(t, err)
+		require.Equal(t, ctrl.Result{}, result)
+	}
+	for _, status := range published {
+		require.Equal(t, new(string(readyDBPhase)), status.Phase, "pollers must never observe routine Provisioning writes")
+		require.Equal(t, &readyBefore, meta.FindStatusCondition(status.Conditions, string(readyCondition)),
+			"watches must retain the aggregate Ready condition and its transition time")
+		for _, database := range status.Databases {
+			require.True(t, database.Ready, "credential publication must preserve completed database readiness")
+		}
+	}
+	require.Zero(t, statusWrites, "unchanged healthy status must not generate API writes")
 	require.Empty(t, metrics.provisioningDurations,
 		"a steady-state pass that was already Ready must not start a new readiness cycle, "+
 			"so no provisioning-duration observation is recorded")
+
+	// A real spec edit must never attach the new generation to the old row proof,
+	// including the first successful provider check before database observation.
+	previousRows := settled.Status.DeepCopy().Databases
+	settled.Generation++
+	settled.Spec.Databases[0].ConnectionLimit = new(int32(12))
+	require.NoError(t, c.Update(ctx, settled))
+	published = nil
+	_, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
+	require.NoError(t, err)
+	require.NotEmpty(t, published)
+	advancedGeneration := false
+	for _, status := range published {
+		if status.ObservedGeneration == nil || *status.ObservedGeneration != settled.Generation {
+			continue // Participation publication keeps the old readiness generation.
+		}
+		if !advancedGeneration {
+			advancedGeneration = true
+			expected := slices.Clone(previousRows)
+			for i := range expected {
+				expected[i].Ready = false
+			}
+			require.Equal(t, expected, status.Databases, "generation advancement must atomically withdraw old rows and retain bootstrap receipts")
+		}
+		for _, database := range status.Databases {
+			if !database.Ready {
+				continue
+			}
+			for _, prerequisite := range []conditionTypes{clusterReady, secretsReady, configMapsReady, rolesReady, databasesReady} {
+				condition := meta.FindStatusCondition(status.Conditions, string(prerequisite))
+				require.NotNil(t, condition)
+				require.Equal(t, settled.Generation, condition.ObservedGeneration, "ready rows require current database observation")
+				require.Equal(t, metav1.ConditionTrue, condition.Status)
+			}
+		}
+	}
+	require.True(t, advancedGeneration)
+	require.NoError(t, c.Get(ctx, requestName, settled))
+	require.True(t, databaseReadyForGeneration(settled), "the edited database must recover to Ready")
+	require.Equal(t, previousRows, settled.Status.Databases, "revalidating a spec edit retains resource identities and completed bootstrap")
+	published = nil
+	for range 3 {
+		require.NoError(t, c.Get(ctx, requestName, settled))
+		_, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
+		require.NoError(t, err)
+	}
+	require.Empty(t, published, "settled same-generation reconciliation must return to zero writes")
+
+	// A Ready logical parent cannot hide loss of its authoritative provider.
+	provider := new(cnpgv1.Cluster)
+	providerKey := client.ObjectKey{Namespace: requestName.Namespace, Name: "primary-cnpg"}
+	require.NoError(t, c.Get(ctx, providerKey, provider))
+	parent := new(platformv1alpha1.PostgresCluster)
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: requestName.Namespace, Name: "primary-cluster"}, parent))
+	for _, loss := range []string{"missing", "replaced"} {
+		t.Run(loss, func(t *testing.T) {
+			if loss == "missing" {
+				require.NoError(t, c.Delete(ctx, provider))
+			} else {
+				parent.Status.ProvisionerRef.UID = "different-provider-uid"
+				require.NoError(t, c.Status().Update(ctx, parent))
+			}
+			published = nil
+			for attempt := range 3 {
+				require.NoError(t, c.Get(ctx, requestName, settled))
+				if attempt == 1 {
+					settled.Generation++
+					settled.Spec.Databases[0].Extensions = []string{"pgcrypto"}
+					require.NoError(t, c.Update(ctx, settled))
+				}
+				before := settled.Status.DeepCopy()
+				_, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
+				require.Error(t, err)
+				require.NoError(t, c.Get(ctx, requestName, settled))
+				require.Equal(t, new(string(pendingDBPhase)), settled.Status.Phase)
+				require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(settled.Status.Conditions, string(readyCondition)).Status)
+				for _, database := range settled.Status.Databases {
+					require.False(t, database.Ready, "provider loss must withdraw row readiness even after a generation change")
+				}
+				for i := range before.Databases {
+					before.Databases[i].Ready = false
+				}
+				require.Equal(t, before.Databases, settled.Status.Databases, "failure must preserve cleanup references and UIDs")
+			}
+			for _, status := range published {
+				require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(status.Conditions, string(clusterReady)).Status,
+					"provider failure must never publish a transient positive parent condition")
+				for _, database := range status.Databases {
+					require.False(t, database.Ready, "every failure write must withdraw row readiness")
+				}
+			}
+
+			if loss == "missing" {
+				provider.ResourceVersion = ""
+				require.NoError(t, c.Create(ctx, provider))
+			} else {
+				parent.Status.ProvisionerRef.UID = ""
+				require.NoError(t, c.Status().Update(ctx, parent))
+			}
+			_, err := PostgresDatabaseService(ctx, rc, settled, newDBRepo)
+			require.NoError(t, err)
+			require.NoError(t, c.Get(ctx, requestName, settled))
+			require.Equal(t, new(string(readyDBPhase)), settled.Status.Phase)
+			require.Equal(t, metav1.ConditionTrue, meta.FindStatusCondition(settled.Status.Conditions, string(readyCondition)).Status)
+		})
+	}
 }
 
 func TestCharacterization_CurrentTerminalFailureWritesNoStatus(t *testing.T) {
