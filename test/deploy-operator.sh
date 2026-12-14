@@ -47,6 +47,19 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
+# FIPS validation jobs enable the operator's Go FIPS 140-3 runtime module. The
+# image always links the module (built with GOFIPS140=v1.0.0) but defaults to
+# off; this turns it on for the rollout the readiness gate below waits on.
+if [ "${JOB_OPERATOR_FIPS:-}" = "true" ]; then
+  echo "Enabling Go FIPS 140-3 runtime mode on the operator (GODEBUG=fips140=on)..."
+  # Fail loudly: a silently-ignored patch would let the job pass readiness checks
+  # against an unchanged Deployment and report FIPS validation while running fips140=off.
+  if ! kubectl set env deployment/splunk-operator-controller-manager -n splunk-operator GODEBUG=fips140=on; then
+    echo "Unable to enable FIPS mode (GODEBUG=fips140=on) on the operator. Exiting..."
+    exit 1
+  fi
+fi
+
 echo "Dumping operator config here..."
 kubectl describe deployment splunk-operator-controller-manager -n splunk-operator
 
