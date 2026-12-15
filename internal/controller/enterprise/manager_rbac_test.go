@@ -26,12 +26,17 @@ import (
 
 func TestGeneratedManagerWorkloadRBAC(t *testing.T) {
 	t.Run("Kustomize manager policy", func(t *testing.T) {
-		// Both Kustomize install modes use this policy. Namespace mode renders it as a Role.
+		// Both Kustomize install modes bind the manager and leader-election policies.
+		// Namespace mode renders the manager policy as a Role.
 		data, err := os.ReadFile("../../../config/rbac/role.yaml")
 		require.NoError(t, err)
 		var role rbacv1.ClusterRole
 		require.NoError(t, yaml.Unmarshal(data, &role))
-		checkManagerWorkloadRules(t, role.Rules)
+		data, err = os.ReadFile("../../../config/rbac/leader_election_role.yaml")
+		require.NoError(t, err)
+		var electionRole rbacv1.Role
+		require.NoError(t, yaml.Unmarshal(data, &electionRole))
+		checkManagerRules(t, role.Rules, electionRole.Rules)
 	})
 
 	t.Run("OLM manager policy", func(t *testing.T) {
@@ -52,31 +57,39 @@ func TestGeneratedManagerWorkloadRBAC(t *testing.T) {
 			} `json:"spec"`
 		}
 		require.NoError(t, yaml.Unmarshal(data, &bundle))
-		var rules []rbacv1.PolicyRule
-		for _, section := range [][]permissions{bundle.Spec.Install.Spec.ClusterPermissions, bundle.Spec.Install.Spec.Permissions} {
-			for _, entry := range section {
+		managerRules := func(entries []permissions) []rbacv1.PolicyRule {
+			var rules []rbacv1.PolicyRule
+			for _, entry := range entries {
 				if entry.ServiceAccountName == "splunk-operator-controller-manager" {
 					rules = append(rules, entry.Rules...)
 				}
 			}
+			return rules
 		}
-		checkManagerWorkloadRules(t, rules)
+		install := bundle.Spec.Install.Spec
+		checkManagerRules(t, managerRules(install.ClusterPermissions), managerRules(install.Permissions))
 	})
 }
 
-func checkManagerWorkloadRules(t *testing.T, rules []rbacv1.PolicyRule) {
+func checkManagerRules(t *testing.T, managerRules, electionRules []rbacv1.PolicyRule) {
 	t.Helper()
+	allRules := append(slices.Clone(managerRules), electionRules...)
 	for _, check := range []struct {
+		rules            []rbacv1.PolicyRule
+		group            string
 		resource         string
 		resourceWildcard string
 		requiredVerbs    []string
 	}{
-		{resource: "serviceaccounts", requiredVerbs: []string{"get", "list", "watch"}},
-		{resource: "pods/exec", resourceWildcard: "*/exec", requiredVerbs: []string{"create", "get"}},
+		{rules: allRules, resource: "serviceaccounts", requiredVerbs: []string{"get", "list", "watch"}},
+		{rules: allRules, resource: "pods/exec", resourceWildcard: "*/exec", requiredVerbs: []string{"create", "get"}},
+		{rules: allRules, resource: "endpoints"},
+		{rules: managerRules, group: "coordination.k8s.io", resource: "leases"},
+		{rules: electionRules, group: "coordination.k8s.io", resource: "leases", requiredVerbs: []string{"get", "create", "update"}},
 	} {
 		unrestricted := make(map[string]bool)
-		for _, rule := range rules {
-			if !slices.Contains(rule.APIGroups, "") && !slices.Contains(rule.APIGroups, rbacv1.APIGroupAll) {
+		for _, rule := range check.rules {
+			if !slices.Contains(rule.APIGroups, check.group) && !slices.Contains(rule.APIGroups, rbacv1.APIGroupAll) {
 				continue
 			}
 			if !slices.Contains(rule.Resources, check.resource) && !slices.Contains(rule.Resources, rbacv1.ResourceAll) &&
