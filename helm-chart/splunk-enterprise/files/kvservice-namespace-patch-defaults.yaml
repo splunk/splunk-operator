@@ -1,0 +1,11 @@
+# Loaded when the hook renders so upgrades can reuse older release values.
+image: registry.k8s.io/kubectl:v1.37.4@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21
+labels:
+  platform.splunk.com/kvservice: "enabled"
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
