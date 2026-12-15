@@ -26,7 +26,7 @@ import (
 )
 
 // KVServiceClientConfig keeps the client defaults and enablement decision from
-// one namespace read together until they are applied to the workload.
+// one policy resolution together until they are applied to the workload.
 type KVServiceClientConfig struct {
 	resources.DefaultsConfigMap
 	Entries []common.ConfFileEntry
@@ -46,8 +46,8 @@ func (config KVServiceClientConfig) AsStatefulSetOption() resources.StatefulSetO
 	}
 }
 
-// ResolveKVServiceClientConfig resolves the CR's namespace enable/tenant labels and address
-// annotation and builds its client entries. Reconcilers with other defaults can
+// ResolveKVServiceClientConfig resolves the per-CR label and namespace
+// settings and builds the client entries. Reconcilers with other defaults can
 // combine the returned entries before calling config.EnsureConfigMap.
 func ResolveKVServiceClientConfig(ctx context.Context, c common.ControllerClient, cr common.MetaObject, role common.InstanceType) (KVServiceClientConfig, error) {
 	settings, enabled, err := k8sops.GetKVServiceSettings(ctx, c, cr, role)
@@ -56,7 +56,11 @@ func ResolveKVServiceClientConfig(ctx context.Context, c common.ControllerClient
 	}
 	// Preserve the feature's per-file targets: connection settings belong in
 	// system/local, while lookup defaults must allow customer overrides.
-	set, err := kvservice.Conf(settings.ConnectionString, settings.Tenant).Contribute(role)
+	feature := kvservice.Conf(settings.ConnectionString, settings.Tenant)
+	if settings.ForceLocal {
+		feature = kvservice.LocalConf()
+	}
+	set, err := feature.Contribute(role)
 	if err != nil {
 		return KVServiceClientConfig{}, err
 	}

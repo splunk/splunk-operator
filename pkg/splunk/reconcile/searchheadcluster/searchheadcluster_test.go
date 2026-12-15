@@ -230,12 +230,14 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 	var mountedName, previousName string
 	var deployerPod *corev1.Pod
 	for _, step := range []struct {
-		name, label, address, tenant string
+		name, label, address, tenant, policy string
 	}{
 		{name: "disabled"},
 		{name: "enabled", label: "enabled", address: "splunk-shared-kvservice-service.backend:8066", tenant: "customer"},
 		{name: "address changed", label: "enabled", address: "splunk-replacement-kvservice-service.backend:8066", tenant: "customer"},
 		{name: "tenant changed", label: "enabled", address: "splunk-replacement-kvservice-service.backend:8066", tenant: "anothercustomer"},
+		{name: "CR opted out", label: "enabled", address: "splunk-replacement-kvservice-service.backend:8066", tenant: "anothercustomer", policy: "disabled"},
+		{name: "CR opt-out removed", label: "enabled", address: "splunk-replacement-kvservice-service.backend:8066", tenant: "anothercustomer"},
 		{name: "label removed"},
 	} {
 		t.Run(step.name, func(t *testing.T) {
@@ -245,6 +247,11 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 			}
 			namespace.Annotations = map[string]string{splcommon.AnnotationKVServiceAddr: step.address}
 			require.NoError(t, c.Update(ctx, namespace))
+			cr.SetLabels(nil)
+			if step.policy != "" {
+				cr.SetLabels(map[string]string{splcommon.LabelKVService: step.policy})
+			}
+			enabled := step.label == "enabled" && step.policy != "disabled"
 			_, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil)
 			require.NoError(t, err)
 			var sharedName string
@@ -255,7 +262,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 				for _, item := range sts.Spec.Template.Spec.Containers[0].Env {
 					env[item.Name] = item.Value
 				}
-				require.Equal(t, fmt.Sprint(step.label == "enabled"), env[splcommon.KVServiceEnabledEnvName])
+				require.Equal(t, fmt.Sprint(enabled), env[splcommon.KVServiceEnabledEnvName])
 				require.Equal(t, "local", env[splcommon.KVStoreDefaultTypeEnvName])
 				require.Contains(t, env["SPLUNK_DEFAULTS_URL"], "/mnt/sok-defaults/conf-defaults.yml")
 				var cmName string
@@ -281,17 +288,20 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 				limits := data.Splunk.Conf[1]
 				require.Equal(t, "limits", limits.ConfFileName)
 				require.Equal(t, splunkconfig.SOKAppDir, limits.Value.Directory)
-				if step.label == "enabled" {
+				if enabled {
 					require.Equal(t, splcommon.ConfFileStanzas{"inputlookup": {"inputlookup_cursor": "false"}}, limits.Value.Stanzas)
 				} else {
 					require.Empty(t, limits.Value.Stanzas)
 				}
 				want := splcommon.ConfFileStanzas{"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"}}
-				if step.label == "enabled" {
+				if enabled {
 					want = splcommon.ConfFileStanzas{
 						"kvstore": {"kvserviceConnectionString": "http://" + step.address},
 						"scs":     {"tenant": step.tenant, "mvl-enabled": "true"},
 					}
+				}
+				if step.policy == "disabled" {
+					want["kvstore"]["shutDownMongo"] = "false"
 				}
 				require.Equal(t, want, data.Splunk.Conf[0].Value.Stanzas)
 				if step.name == "enabled" && role == splcommon.SplunkDeployer {
@@ -301,7 +311,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 				}
 			}
 			if previousName != "" {
-				require.NotEqual(t, previousName, sharedName, "namespace changes must update both pod templates")
+				require.NotEqual(t, previousName, sharedName, "namespace or CR policy changes must update both pod templates")
 			}
 			previousName = sharedName
 			if mountedName != "" {

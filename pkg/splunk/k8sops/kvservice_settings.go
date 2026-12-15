@@ -30,10 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// KVServiceSettings holds the namespace-selected client settings written to 100-sok.
+// KVServiceSettings holds the resolved per-CR client settings for Ansible.
 type KVServiceSettings struct {
 	ConnectionString string
 	Tenant           string
+
+	// ForceLocal distinguishes a per-CR opt-out from an unlabelled namespace.
+	ForceLocal bool
 }
 
 // SupportsKVService reports whether this Enterprise CR consumes KVService settings.
@@ -53,7 +56,8 @@ func SupportsKVService(cr splcommon.MetaObject) bool {
 }
 
 // GetKVServiceSettings reads the consumer namespace's enable and tenant labels
-// and address annotation. Supported short Service DNS addresses are used unchanged.
+// and address annotation unless the CR explicitly opts out. Supported short
+// Service DNS addresses are used unchanged.
 // It does not require a KVService CR, Service, or ready backend to exist.
 func GetKVServiceSettings(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, _ InstanceType) (KVServiceSettings, bool, error) {
 	if !SupportsKVService(cr) {
@@ -62,6 +66,18 @@ func GetKVServiceSettings(ctx context.Context, client splcommon.ControllerClient
 	watchNamespaces := config.GetWatchNamespaces()
 	if len(watchNamespaces) > 0 && !slices.Contains(watchNamespaces, cr.GetNamespace()) {
 		return KVServiceSettings{}, false, fmt.Errorf("namespace %q is not watched by the operator", cr.GetNamespace())
+	}
+	// Resolve opt-out before reading namespace metadata, so rollback remains
+	// possible when the shared KVService configuration is incomplete or invalid.
+	if policy, configured := cr.GetLabels()[splcommon.LabelKVService]; configured {
+		switch policy {
+		case splcommon.LabelKVServiceDisabled:
+			return KVServiceSettings{ForceLocal: true}, false, nil
+		case splcommon.LabelKVServiceEnabled: // Inherit namespace selection; never force enablement.
+		default:
+			message := fmt.Sprintf("set label %s on %s/%s to \"enabled\" or \"disabled\", or remove it to inherit namespace settings", splcommon.LabelKVService, cr.GetNamespace(), cr.GetName())
+			return KVServiceSettings{}, false, splcommon.NewTerminalError(splcommon.EventReasonApplySplunkConfigFailed, message, nil)
+		}
 	}
 	namespace := &corev1.Namespace{}
 	if err := client.Get(ctx, types.NamespacedName{Name: cr.GetNamespace()}, namespace); err != nil {

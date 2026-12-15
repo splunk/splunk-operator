@@ -16,10 +16,13 @@
 package common
 
 const (
-	// LabelKVService enables KV Service tenant discovery for a namespace.
+	// LabelKVService selects namespace tenant discovery and per-CR KVService policy.
 	LabelKVService = "platform.splunk.com/kvservice"
 	// LabelTenant optionally overrides the tenant name for a namespace.
 	LabelTenant = "platform.splunk.com/tenant"
-	// LabelKVServiceEnabled is the value that enables KV Service tenant discovery.
+	// LabelKVServiceEnabled enables namespace tenant discovery; Enterprise CRs
+	// inherit the namespace selection with this value.
 	LabelKVServiceEnabled = "enabled"
+	// LabelKVServiceDisabled opts one Enterprise CR out of namespace KVService selection.
+	LabelKVServiceDisabled = "disabled"
 )

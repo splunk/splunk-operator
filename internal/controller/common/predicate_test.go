@@ -66,3 +66,20 @@ func TestKVServiceNamespacePredicate(t *testing.T) {
 	changed.Annotations[splcommon.AnnotationKVServiceAddr] = "shared.backend:9000"
 	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: updated, ObjectNew: changed}), "port changes must enqueue consumers")
 }
+
+func TestKVServiceClientLabelChanges(t *testing.T) {
+	original := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Generation: 1}}
+	disabled := original.DeepCopy()
+	disabled.Labels = map[string]string{splcommon.LabelKVService: splcommon.LabelKVServiceDisabled}
+	inherited := disabled.DeepCopy()
+	inherited.Labels[splcommon.LabelKVService] = splcommon.LabelKVServiceEnabled
+	for _, update := range []event.UpdateEvent{
+		{ObjectOld: original, ObjectNew: disabled},
+		{ObjectOld: disabled, ObjectNew: inherited},
+		{ObjectOld: disabled, ObjectNew: original},
+	} {
+		assert.False(t, GenerationChangedPredicate().Update(update))
+		assert.True(t, LabelChangedPredicate().Update(update), "metadata-only policy changes must enqueue reconciliation")
+	}
+	assert.False(t, LabelChangedPredicate().Update(event.UpdateEvent{ObjectOld: disabled, ObjectNew: disabled.DeepCopy()}))
+}
