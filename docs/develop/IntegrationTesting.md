@@ -146,6 +146,14 @@ Declarative E2E scenarios live in `kuttl/tests/` and use
 [KUTTL](https://kuttl.dev/). They primarily validate Helm and Splunk Validated
 Architecture scenarios.
 
+General Enterprise, SVA, upgrade and UF Helm cases use the published chart defaults,
+which leave bundled CNPG and Barman disabled. Successive releases therefore do not
+compete for retained cluster-scoped backend CRDs. The isolated
+`kuttl/kuttl-test-helm-postgresql.yaml` suite explicitly enables both dependencies
+on a fresh disposable cluster; run it separately from the general Helm cases.
+Focused rendering regressions cover default-off behavior, explicit opt-ins and
+retained CRD ownership for both the Operator and Enterprise charts.
+
 ---
 
 ## What to Test (and What Not To)
