@@ -1,0 +1,267 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package readiness
+
+import (
+	"context"
+	"time"
+
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	clusterk8s "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/k8s"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type readinessInspectFunc func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus
+
+func (f readinessInspectFunc) Inspect(ctx context.Context, parent *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	return f(ctx, parent)
+}
+
+type readinessPatchRaceClient struct {
+	client.Client
+	beforePatch func()
+	conflicts   int
+}
+
+func (c *readinessPatchRaceClient) Status() client.SubResourceWriter {
+	return &readinessPatchRaceWriter{SubResourceWriter: c.Client.Status(), owner: c}
+}
+
+type readinessPatchRaceWriter struct {
+	client.SubResourceWriter
+	owner *readinessPatchRaceClient
+}
+
+func (w *readinessPatchRaceWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if hook := w.owner.beforePatch; hook != nil {
+		w.owner.beforePatch = nil
+		hook()
+	}
+	err := w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+	if apierrors.IsConflict(err) {
+		w.owner.conflicts++
+	}
+	return err
+}
+
+var _ = Describe("Blue/green readiness concurrent status publication", Label("postgres"), func() {
+	var (
+		ctx    context.Context
+		parent *platformv1alpha1.PostgresCluster
+		r      *Observer
+		now    time.Time
+	)
+	BeforeEach(func() {
+		ctx = context.Background()
+		now = time.Now().UTC().Truncate(time.Second)
+		parent = &platformv1alpha1.PostgresCluster{GenerateName: "advisory-concurrent-", Namespace: "default",
+			Spec: platformv1alpha1.PostgresClusterSpec{Class: "advisory-fixture", Images: pgtestfixture.Images()},
+		}
+		Expect(k8sClient.Create(ctx, parent)).To(Succeed())
+		DeferCleanup(func() {
+			current := &platformv1alpha1.PostgresCluster{}
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), current)
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			current.Finalizers = nil
+			Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, current))).To(Succeed())
+		})
+		parent.Status.Phase = new("Ready")
+		parent.Status.ObservedGeneration = new(parent.Generation)
+		parent.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "FixtureReady", LastTransitionTime: metav1.NewTime(now)}}
+		Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+		r = &Observer{Client: k8sClient, APIReader: k8sClient, Now: func() time.Time { return now },
+			Inspector: readinessInspectFunc(func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+				return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18", ObservedProvisionerUID: "fixture-provider", Reason: "PrerequisitesPassed", Message: "Fixture observation passed."}
+			}),
+		}
+	})
+
+	read := func() *platformv1alpha1.PostgresCluster {
+		GinkgoHelper()
+		current := &platformv1alpha1.PostgresCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), current)).To(Succeed())
+		return current
+	}
+	reconcile := func() {
+		GinkgoHelper()
+		p := NewPoller(r, PollerOptions{})
+		_, err := p.observe(ctx, client.ObjectKeyFromObject(parent))
+		Expect(err).NotTo(HaveOccurred())
+		result, err := r.Apply(ctx, client.ObjectKeyFromObject(parent))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeZero())
+	}
+
+	It("conflicts with a stale whole-status write after advisory publication and preserves advisory on a fresh ordinary write", func() {
+		staleOrdinary := read()
+		reconcile()
+		staleOrdinary.Status.Phase = new("Provisioning")
+		Expect(apierrors.IsConflict(k8sClient.Status().Update(ctx, staleOrdinary))).To(BeTrue())
+		store, err := clusterk8s.NewClusterStateStoreWithReader(k8sClient, k8sClient, client.ObjectKeyFromObject(parent))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus, _ map[string]string) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
+			return append(entries, platformv1alpha1.PostgresMajorUpgradeStatus{Phase: new("Completed"), SourcePgVersion: new("17"), TargetPgVersion: new("18")}), nil
+		})).To(Succeed())
+		current := read()
+		Expect(current.Status.BlueGreenReadiness.State).To(Equal("Ready"))
+		Expect(current.Status.PostgresMajorUpgradeStatus).To(HaveLen(1))
+		Expect(current.Status.Phase).To(Equal(new("Ready")))
+		Expect(current.Status.Conditions).To(Equal(parent.Status.Conditions))
+	})
+
+	It("refetches after a whole-status write wins the optimistic patch race and withdraws the stale positive result", func() {
+		race := &readinessPatchRaceClient{Client: k8sClient}
+		race.beforePatch = func() {
+			ordinary := read()
+			ordinary.Status.Phase = new("Provisioning")
+			ordinary.Status.Instances = new(int32(3))
+			Expect(k8sClient.Status().Update(ctx, ordinary)).To(Succeed())
+		}
+		r.Client = race
+		reconcile()
+		current := read()
+		Expect(race.conflicts).To(Equal(1), "real API server must reject the stale optimistic patch")
+		Expect(current.Status.Phase).To(Equal(new("Provisioning")))
+		Expect(current.Status.Instances).To(Equal(new(int32(3))))
+		Expect(current.Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(current.Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+
+	It("does not publish Ready if the parent specification changes during inspection", func() {
+		r.Inspector = readinessInspectFunc(func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+			changed := read()
+			changed.Spec.Instances = new(int32(2))
+			Expect(k8sClient.Update(ctx, changed)).To(Succeed())
+			return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18"}
+		})
+		reconcile()
+		current := read()
+		Expect(current.Generation).To(BeNumerically(">", parent.Generation))
+		Expect(current.Spec.Instances).To(Equal(new(int32(2))))
+		Expect(current.Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(current.Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+
+	It("suspends publication when an upgrade starts during inspection", func() {
+		r.Inspector = readinessInspectFunc(func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+			changed := read()
+			changed.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Preflight"), Strategy: new("blueGreen")}}
+			Expect(k8sClient.Status().Update(ctx, changed)).To(Succeed())
+			return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready"}
+		})
+		reconcile()
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(read().Status.BlueGreenReadiness.Reason).To(Equal("UpgradeInProgress"))
+	})
+
+	It("does no status work if deletion starts during inspection", func() {
+		current := read()
+		current.Finalizers = []string{"test.splunk.com/hold"}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		r.Inspector = readinessInspectFunc(func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+			Expect(k8sClient.Delete(ctx, read())).To(Succeed())
+			return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready"}
+		})
+		reconcile()
+		Expect(read().Status.BlueGreenReadiness).To(BeNil())
+	})
+
+	It("revalidates a required Secret replacement against the real API before publishing", func() {
+		secret := &corev1.Secret{GenerateName: "advisory-secret-", Namespace: parent.Namespace, Data: map[string][]byte{"password": []byte("fixture")}}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, secret)).To(Succeed()) })
+		snapshot := newReadinessSnapshotClient(k8sClient, k8sClient)
+		Expect(snapshot.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+		originalUID := secret.UID
+		Expect(k8sClient.Delete(ctx, secret)).To(Succeed())
+		secret = &corev1.Secret{Name: secret.Name, Namespace: secret.Namespace, Data: map[string][]byte{"password": []byte("fixture")}}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		Expect(secret.UID).NotTo(Equal(originalUID))
+		checked := metav1.NewTime(now)
+		expires := metav1.NewTime(now.Add(15 * time.Minute))
+		result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", LastCheckedAt: &checked, ValidUntil: &expires, ObservedGeneration: new(parent.Generation)}
+		Expect(publishFixture(ctx, r, k8sClient, parent, result, snapshot)).To(Succeed())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(read().Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+
+	It("rejects evidence from a replaced authoritative provider even without a parent generation change", func() {
+		source := &cnpgv1.Cluster{GenerateName: "advisory-provider-", Namespace: parent.Namespace,
+			Spec: cnpgv1.ClusterSpec{Instances: 1, StorageConfiguration: cnpgv1.StorageConfiguration{Size: "10Gi"}},
+		}
+		Expect(k8sClient.Create(ctx, source)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, source)).To(Succeed()) })
+		snapshot := newReadinessSnapshotClient(k8sClient, k8sClient)
+		Expect(snapshot.Get(ctx, client.ObjectKeyFromObject(source), &cnpgv1.Cluster{})).To(Succeed())
+		uid := source.UID
+		Expect(k8sClient.Delete(ctx, source)).To(Succeed())
+		source = &cnpgv1.Cluster{Name: source.Name, Namespace: source.Namespace, Spec: source.Spec}
+		Expect(k8sClient.Create(ctx, source)).To(Succeed())
+		Expect(source.UID).NotTo(Equal(uid))
+		checked := metav1.NewTime(now)
+		expires := metav1.NewTime(now.Add(15 * time.Minute))
+		result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", LastCheckedAt: &checked, ValidUntil: &expires, ObservedGeneration: new(parent.Generation), ObservedProvisionerUID: string(uid)}
+		Expect(publishFixture(ctx, r, k8sClient, parent, result, snapshot)).To(Succeed())
+		current := read()
+		Expect(current.Generation).To(Equal(parent.Generation))
+		Expect(current.Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(current.Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+
+	It("revalidates a replaced class and a changed database inventory before publishing", func() {
+		class := &platformv1alpha1.PostgresClusterClass{GenerateName: "advisory-class-",
+			Spec: platformv1alpha1.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io", CNPG: &platformv1alpha1.CNPGConfig{}},
+		}
+		Expect(k8sClient.Create(ctx, class)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, class)).To(Succeed()) })
+		snapshot := newReadinessSnapshotClient(k8sClient, k8sClient)
+		Expect(snapshot.Get(ctx, client.ObjectKeyFromObject(class), &platformv1alpha1.PostgresClusterClass{})).To(Succeed())
+		Expect(k8sClient.Delete(ctx, class)).To(Succeed())
+		class = &platformv1alpha1.PostgresClusterClass{Name: class.Name, Spec: class.Spec}
+		Expect(k8sClient.Create(ctx, class)).To(Succeed())
+		checked := metav1.NewTime(now)
+		expires := metav1.NewTime(now.Add(15 * time.Minute))
+		result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", LastCheckedAt: &checked, ValidUntil: &expires, ObservedGeneration: new(parent.Generation)}
+		Expect(publishFixture(ctx, r, k8sClient, parent, result, snapshot)).To(Succeed())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+
+		parent = read()
+		parent.Status.BlueGreenReadiness = nil
+		Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+		snapshot = newReadinessSnapshotClient(k8sClient, k8sClient)
+		Expect(snapshot.List(ctx, &platformv1alpha1.PostgresDatabaseList{}, client.InNamespace(parent.Namespace))).To(Succeed())
+		database := &platformv1alpha1.PostgresDatabase{GenerateName: "advisory-db-", Namespace: parent.Namespace,
+			Spec: platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: parent.Name}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "orders"}}},
+		}
+		Expect(k8sClient.Create(ctx, database)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, database)).To(Succeed()) })
+		Expect(publishFixture(ctx, r, k8sClient, parent, result, snapshot)).To(Succeed())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		Expect(read().Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+})

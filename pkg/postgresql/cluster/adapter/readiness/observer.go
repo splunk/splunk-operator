@@ -1,0 +1,400 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package readiness
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
+	readinesscore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/blue_green_readiness"
+	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+// Observer owns immutable observation receipts and advisory status publication.
+// Poller performs SQL; the controller invokes Apply only to publish or invalidate.
+type Observer struct {
+	client.Client
+	APIReader        client.Reader
+	IdentityResolver clusteridentity.ClusterCardResolver
+	Inspector        readinesscore.Inspector
+	Now              func() time.Time
+	// Schedule wakes background discovery after a relevant parent event.
+	Schedule     func(types.NamespacedName)
+	mu           sync.Mutex
+	sequence     uint64
+	revisions    map[observationIdentity]uint64
+	handled      map[observationIdentity]uint64
+	dependencies map[types.NamespacedName]dependencyReceipt
+	pending      map[types.NamespacedName]*pendingReadinessObservation
+}
+
+type observationIdentity struct {
+	key types.NamespacedName
+	uid types.UID
+}
+
+type dependencyReceipt struct {
+	uid    types.UID
+	inputs map[string]bool
+}
+
+// Result and snapshot are immutable after registration. Revisions are separate
+// from value comparison so an observed A-to-B-to-A change cannot revive evidence.
+type pendingReadinessObservation struct {
+	parent   *platformv1alpha1.PostgresCluster
+	result   *platformv1alpha1.PostgresBlueGreenReadinessStatus
+	snapshot *readinessSnapshotClient
+	revision uint64
+	id       uint64
+}
+
+func identity(parent *platformv1alpha1.PostgresCluster) observationIdentity {
+	return observationIdentity{key: client.ObjectKeyFromObject(parent), uid: parent.UID}
+}
+
+func (r *Observer) pendingObservation(key types.NamespacedName) *pendingReadinessObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.pending[key]
+	if pending != nil && (pending.result.LastCheckedAt == nil || r.now().Before(pending.result.LastCheckedAt.Add(readinesscore.Interval))) {
+		return pending
+	}
+	delete(r.pending, key)
+	return nil
+}
+
+func (r *Observer) retainObservation(pending *pendingReadinessObservation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := client.ObjectKeyFromObject(pending.parent)
+	if r.pending == nil {
+		r.pending = make(map[types.NamespacedName]*pendingReadinessObservation)
+	}
+	if r.dependencies == nil {
+		r.dependencies = make(map[types.NamespacedName]dependencyReceipt)
+	}
+	r.sequence++
+	pending.id = r.sequence
+	r.pending[key] = pending
+	r.dependencies[key] = dependencyReceipt{uid: pending.parent.UID, inputs: pending.snapshot.dependencies}
+}
+
+func (r *Observer) acknowledge(pending *pendingReadinessObservation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := client.ObjectKeyFromObject(pending.parent)
+	if r.pending[key] == pending {
+		delete(r.pending, key)
+	}
+	// The published receipt covers its own input revision, even if it arrived
+	// after Apply read invalidation state. A later event remains unhandled.
+	r.handledRevisionLocked(pending.parent, pending.revision)
+}
+
+// forget is identity-conditional: an old delete or publisher cannot erase a
+// replacement parent's newer receipt, dependencies or invalidation revision.
+func (r *Observer) forget(key types.NamespacedName, uid types.UID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pending := r.pending[key]; pending != nil && pending.parent.UID == uid {
+		delete(r.pending, key)
+	}
+	if deps, ok := r.dependencies[key]; ok && deps.uid == uid {
+		delete(r.dependencies, key)
+	}
+	id := observationIdentity{key: key, uid: uid}
+	delete(r.revisions, id)
+	delete(r.handled, id)
+}
+
+func (r *Observer) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Observer) revision(parent *platformv1alpha1.PostgresCluster) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.revisions[identity(parent)]
+}
+
+// registerParent notices a UID once per process. A persisted advisory is
+// invalidated on restart as before; a late initial cache Create cannot invalidate
+// a new observation that this process already started for the same UID.
+func (r *Observer) registerParent(parent *platformv1alpha1.PostgresCluster) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revisions == nil {
+		r.revisions = make(map[observationIdentity]uint64)
+	}
+	id := identity(parent)
+	if revision, known := r.revisions[id]; known {
+		return revision
+	}
+	revision := uint64(0)
+	if parent.Status.BlueGreenReadiness != nil {
+		revision = 1
+	}
+	r.revisions[id] = revision
+	return revision
+}
+
+func (r *Observer) markInvalid(parent *platformv1alpha1.PostgresCluster) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revisions == nil {
+		r.revisions = make(map[observationIdentity]uint64)
+	}
+	r.revisions[identity(parent)]++
+}
+
+func (r *Observer) invalid(parent *platformv1alpha1.PostgresCluster) (uint64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := identity(parent)
+	rev := r.revisions[id]
+	return rev, rev > r.handled[id]
+}
+
+func (r *Observer) handledRevision(parent *platformv1alpha1.PostgresCluster, revision uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.handledRevisionLocked(parent, revision)
+}
+
+func (r *Observer) handledRevisionLocked(parent *platformv1alpha1.PostgresCluster, revision uint64) {
+	id := identity(parent)
+	if _, known := r.revisions[id]; !known {
+		return
+	}
+	if r.handled == nil {
+		r.handled = make(map[observationIdentity]uint64)
+	}
+	r.handled[id] = max(r.handled[id], revision)
+}
+
+func (r *Observer) schedule(key types.NamespacedName) {
+	if r.Schedule != nil {
+		r.Schedule(key)
+	}
+}
+
+// Apply performs bounded Kubernetes publication only. Periodic scheduling and
+// SQL observation belong exclusively to Poller, including publication retries.
+func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, readinesscore.ObservationTimeout)
+	defer cancel()
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	parent := &platformv1alpha1.PostgresCluster{}
+	if err := reader.Get(ctx, key, parent); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !parent.DeletionTimestamp.IsZero() {
+		r.forget(key, parent.UID)
+		return ctrl.Result{}, nil
+	}
+	revision, invalid := r.invalid(parent)
+	pending := r.pendingObservation(key)
+	if pending != nil && pending.parent.UID != parent.UID {
+		pending = nil
+	}
+	if pending == nil {
+		if !invalid && !advisoryInputsInvalid(parent) {
+			return ctrl.Result{}, nil
+		}
+		pending = &pendingReadinessObservation{
+			parent:   parent,
+			result:   invalidatedReadiness(parent.Status.BlueGreenReadiness, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."),
+			snapshot: newReadinessSnapshotClient(r.Client, reader), revision: revision,
+		}
+	}
+	if err := r.publish(ctx, reader, pending); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.acknowledge(pending)
+	// Only acknowledge the revision seen before publication. Any event racing
+	// the API write remains pending for the controller's dirty-key follow-up.
+	r.handledRevision(parent, revision)
+	return ctrl.Result{}, nil
+}
+
+func advisoryInputsInvalid(parent *platformv1alpha1.PostgresCluster) bool {
+	status := parent.Status.BlueGreenReadiness
+	if status == nil {
+		return false
+	}
+	if status.ObservedGeneration == nil || *status.ObservedGeneration != parent.Generation || status.LastCheckedAt == nil || status.ValidUntil == nil {
+		return true
+	}
+	if ref := parent.Status.ProvisionerRef; ref != nil && ref.UID != "" && string(ref.UID) != status.ObservedProvisionerUID {
+		return true
+	}
+	return status.TargetVersion != "" && mvutypes.NextSupportedMajor(status.SourceVersion) != status.TargetVersion
+}
+
+func invalidatedReadiness(previous *platformv1alpha1.PostgresBlueGreenReadinessStatus, now time.Time, reason, message string) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{}
+	if previous != nil {
+		copy := *previous
+		result = &copy
+	}
+	result.State, result.Reason, result.Message = "Unknown", reason, message
+	expiry := metav1.NewTime(now)
+	result.ValidUntil = &expiry
+	return result
+}
+
+func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *pendingReadinessObservation) error {
+	parent, result, snapshot := pending.parent, pending.result, pending.snapshot
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh := &platformv1alpha1.PostgresCluster{}
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(parent), fresh); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if !fresh.DeletionTimestamp.IsZero() || fresh.UID != parent.UID {
+			return nil
+		}
+		next := result
+		latest := fresh.Status.BlueGreenReadiness
+		newer := latest != nil && latest.LastCheckedAt != nil && result.LastCheckedAt != nil && latest.LastCheckedAt.After(result.LastCheckedAt.Time)
+		if mvutypes.ReadinessSuspended(fresh) {
+			next = invalidatedReadiness(latest, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
+		} else if newer {
+			// An obsolete mailbox must neither replace newer status nor swallow
+			// a pending invalidation of that newer status.
+			_, invalid := r.invalid(fresh)
+			if !invalid && !advisoryInputsInvalid(fresh) {
+				return nil
+			}
+			next = invalidatedReadiness(latest, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites.")
+		} else if r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh)) || !snapshot.current(ctx) {
+			next = invalidatedReadiness(result, r.now(), "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established.")
+		}
+		if equality.Semantic.DeepEqual(fresh.Status.BlueGreenReadiness, next) {
+			return nil
+		}
+		original := fresh.DeepCopy()
+		// Client response decoding may mutate its object; never expose the
+		// immutable mailbox's result through that writable publication target.
+		fresh.Status.BlueGreenReadiness = next.DeepCopy()
+		return r.Status().Patch(ctx, fresh, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	})
+}
+
+// ParentPredicate ignores advisory-only updates to prevent a status feedback loop.
+func (r *Observer) ParentPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			if parent, ok := e.Object.(*platformv1alpha1.PostgresCluster); ok {
+				r.registerParent(parent)
+				r.schedule(client.ObjectKeyFromObject(parent))
+			}
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object != nil {
+				r.forget(client.ObjectKeyFromObject(e.Object), e.Object.GetUID())
+				r.schedule(client.ObjectKeyFromObject(e.Object))
+			}
+			return false
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, ok := e.ObjectOld.(*platformv1alpha1.PostgresCluster)
+			if !ok {
+				return false
+			}
+			after, ok := e.ObjectNew.(*platformv1alpha1.PostgresCluster)
+			if !ok {
+				return false
+			}
+			changed := !equality.Semantic.DeepEqual(parentReadinessInputs(before), parentReadinessInputs(after))
+			if changed {
+				r.markInvalid(after)
+				r.schedule(client.ObjectKeyFromObject(after))
+			}
+			return changed
+		},
+	}
+}
+
+// MapDependency invalidates only clusters whose observation can use this object.
+func (r *Observer) MapDependency(ctx context.Context, obj client.Object) []reconcile.Request {
+	var parents platformv1alpha1.PostgresClusterList
+	opts := []client.ListOption{}
+	if obj.GetNamespace() != "" {
+		opts = append(opts, client.InNamespace(obj.GetNamespace()))
+	}
+	if err := r.List(ctx, &parents, opts...); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0)
+	for _, parent := range parents.Items {
+		key := client.ObjectKeyFromObject(&parent)
+		relevant := false
+		switch dependency := obj.(type) {
+		case *platformv1alpha1.PostgresClusterClass:
+			relevant = parent.Spec.Class == dependency.Name
+		case *platformv1alpha1.PostgresDatabase:
+			relevant = dependency.Spec.ClusterRef.Name == parent.Name
+		case *cnpgv1.Cluster:
+			name := parent.Name
+			if parent.Status.ProvisionerRef != nil {
+				name = parent.Status.ProvisionerRef.Name
+			}
+			relevant = name == dependency.Name
+		case *networkingv1.NetworkPolicy:
+			relevant = true
+		case *corev1.Pod:
+			name := parent.Name
+			if parent.Status.ProvisionerRef != nil {
+				name = parent.Status.ProvisionerRef.Name
+			}
+			relevant = dependency.Labels["cnpg.io/cluster"] == name
+		default:
+			r.mu.Lock()
+			known, observed := r.dependencies[key]
+			relevant = !observed || known.inputs[readinessDependency(obj)]
+			r.mu.Unlock()
+		}
+		if relevant {
+			r.markInvalid(&parent)
+			requests = append(requests, reconcile.Request{NamespacedName: key})
+		}
+	}
+	return requests
+}
