@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,7 +73,12 @@ func readinessInspectorFixture(t *testing.T) (*platformv1alpha1.PostgresCluster,
 	database := &platformv1alpha1.PostgresDatabase{Name: "db", Namespace: "default", UID: "db-owner", Spec: platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: "orders"}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "app"}}}, Status: platformv1alpha1.PostgresDatabaseStatus{Databases: []platformv1alpha1.DatabaseInfo{{Name: "app", AdminUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "app-admin"}, Key: "password"}, RWUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "app-rw"}, Key: "password"}}}}}
 	objects := []client.Object{parent, source, class, database, &corev1.Pod{Name: "green-1", Namespace: "default", Labels: map[string]string{"cnpg.io/cluster": "current-green"}}}
 	for _, name := range []string{"superuser", "server-ca", "app-admin", "app-rw"} {
-		objects = append(objects, &corev1.Secret{Name: name, Namespace: "default", UID: types.UID(name), Data: map[string][]byte{"password": []byte("fixture-value")}})
+		secret := &corev1.Secret{Name: name, Namespace: "default", UID: types.UID(name), Data: map[string][]byte{"password": []byte("fixture-value")}}
+		if name == "app-admin" || name == "app-rw" {
+			secret.Labels = map[string]string{"cnpg.io/reload": "true"}
+			secret.Data["username"] = []byte(strings.ReplaceAll(name, "-", "_"))
+		}
+		objects = append(objects, secret)
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(parent, source).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
@@ -369,5 +375,126 @@ func TestReadinessMonitorSuspendsDurableOwnersBeforeUnavailableClass(t *testing.
 				require.Zero(t, reads, "owned work suspends advisory reads before class or SQL dependencies")
 			}
 		})
+	}
+}
+
+func TestReadinessRejectsInvalidExternalSecretIdentityAndReloadLabel(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		for _, role := range []string{"admin", "rw"} {
+			for _, invalid := range []string{"username missing", "wrong username", "reload missing", "reload false", "secret missing", "password missing", "password empty"} {
+				t.Run(fmt.Sprintf("custom=%t/%s/%s", custom, role, invalid), func(t *testing.T) {
+					parent, c, inspector, _ := readinessInspectorFixture(t)
+					broken := false
+					inspector.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+						List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+							if err := c.List(ctx, list, opts...); err != nil {
+								return err
+							}
+							if dbs, ok := list.(*platformv1alpha1.PostgresDatabaseList); ok {
+								db := &dbs.Items[0].Spec.Databases[0]
+								db.PasswordConfig = &platformv1alpha1.PasswordConfig{ExternalAdminSecretRef: corev1.LocalObjectReference{Name: "app-admin"}, ExternalRWSecretRef: corev1.LocalObjectReference{Name: "app-rw"}}
+								if custom {
+									db.AdminRoleName, db.RWRoleName = "custom_owner", "custom_writer"
+								}
+							}
+							return nil
+						},
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if err := c.Get(ctx, key, obj, opts...); err != nil {
+								return err
+							}
+							if secret, ok := obj.(*corev1.Secret); ok && (key.Name == "app-admin" || key.Name == "app-rw") {
+								secret.Labels = map[string]string{"cnpg.io/reload": "true"}
+								username := "app_admin"
+								if key.Name == "app-rw" {
+									username = "app_rw"
+								}
+								if custom {
+									if key.Name == "app-admin" {
+										username = "custom_owner"
+									} else {
+										username = "custom_writer"
+									}
+								}
+								secret.Data["username"] = []byte(username)
+								if broken && key.Name == "app-"+role {
+									switch invalid {
+									case "username missing":
+										delete(secret.Data, "username")
+									case "wrong username":
+										secret.Data["username"] = []byte("private-wrong-role")
+									case "reload missing":
+										delete(secret.Labels, "cnpg.io/reload")
+									case "reload false":
+										secret.Labels["cnpg.io/reload"] = "false"
+									case "secret missing":
+										return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+									case "password missing":
+										delete(secret.Data, "password")
+									case "password empty":
+										secret.Data["password"] = nil
+									}
+								}
+							}
+							return nil
+						},
+					})
+					require.Equal(t, "Ready", inspector.Inspect(t.Context(), parent).State, "valid matched control")
+					broken = true
+					result := inspector.Inspect(t.Context(), parent)
+					require.Equal(t, "Unknown", result.State)
+					require.NotContains(t, result.Message, "private-wrong-role")
+					require.NotContains(t, result.Message, "fixture-value")
+				})
+			}
+		}
+	}
+}
+
+func TestReadinessClassifiesKnownUnsupportedAndUnobservedSourceMajors(t *testing.T) {
+	for _, tc := range []struct {
+		major         int
+		state, reason string
+	}{{16, "NotReady", mvutypes.ReasonSourcePrerequisiteFailed}, {0, "Unknown", "SourceVersionUnknown"}} {
+		t.Run(fmt.Sprint(tc.major), func(t *testing.T) {
+			parent, c, inspector, preflight := readinessInspectorFixture(t)
+			inspector.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if source, ok := obj.(*cnpgv1.Cluster); ok {
+					source.Status.PGDataImageInfo.MajorVersion = tc.major
+				}
+				return nil
+			}})
+			result := inspector.Inspect(t.Context(), parent)
+			require.Equal(t, tc.state, result.State)
+			require.Equal(t, tc.reason, result.Reason)
+			require.Zero(t, preflight.calls)
+		})
+	}
+}
+
+func TestReadinessCredentialCacheStillValidatesEveryExpectedRole(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&corev1.Secret{Name: "admin", Namespace: "default", Labels: map[string]string{"cnpg.io/reload": "true"}, Data: map[string][]byte{"username": []byte("shared_owner"), "password": []byte("fixture")}},
+		&corev1.Secret{Name: "rw", Namespace: "default", Labels: map[string]string{"cnpg.io/reload": "true"}, Data: map[string][]byte{"username": []byte("shared_writer"), "password": []byte("fixture")}},
+	).Build()
+	definition := platformv1alpha1.DatabaseDefinition{Name: "app", AdminRoleName: "shared_owner", RWRoleName: "shared_writer", PasswordConfig: &platformv1alpha1.PasswordConfig{ExternalAdminSecretRef: corev1.LocalObjectReference{Name: "admin"}, ExternalRWSecretRef: corev1.LocalObjectReference{Name: "rw"}}}
+	first := declaredDatabase{name: "app", definition: definition}
+	second := first
+	second.name, second.definition.Name = "another", "another"
+	baseline := sourceBaseline{client: c, key: client.ObjectKey{Namespace: "default"}}
+	require.NoError(t, baseline.observeApplicationCredentials(t.Context(), []declaredDatabase{first, second}), "both references expect the observed shared identities")
+	for _, role := range []string{"admin", "rw"} {
+		changed := second
+		if role == "admin" {
+			changed.definition.AdminRoleName = "different_owner"
+		} else {
+			changed.definition.RWRoleName = "different_writer"
+		}
+		require.ErrorContains(t, baseline.observeApplicationCredentials(t.Context(), []declaredDatabase{first, changed}), "username does not match", "cached Secret contents cannot prove a different expected role")
 	}
 }

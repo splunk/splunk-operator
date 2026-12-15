@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
@@ -327,7 +329,7 @@ func (s *cutoverSQLFake) Drain(_ context.Context, cluster *cnpgv1.Cluster, _ cut
 		name += "-terminate"
 	}
 	s.f.calls = append(s.f.calls, name)
-	if s.strictHA && !sourceReadyForFailover(cluster) {
+	if s.strictHA && !clusterCnpg.SourceReadyForFailover(cluster) {
 		return false, nil
 	}
 	return s.drained, nil

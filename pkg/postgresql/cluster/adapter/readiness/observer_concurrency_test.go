@@ -191,6 +191,19 @@ var _ = Describe("Blue/green readiness concurrent status publication", Label("po
 		Expect(read().Status.BlueGreenReadiness).To(BeNil())
 	})
 
+	DescribeTable("revalidates Secret reload-label changes without an event before publishing", func(labels map[string]string, expected string) {
+		secret := &corev1.Secret{GenerateName: "advisory-reload-", Namespace: parent.Namespace, Labels: map[string]string{"cnpg.io/reload": "true"}, Data: map[string][]byte{"password": []byte("fixture")}}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, secret)).To(Succeed()) })
+		snapshot := newReadinessSnapshotClient(k8sClient, k8sClient)
+		Expect(snapshot.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+		secret.Labels = labels
+		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+		result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", LastCheckedAt: new(metav1.NewTime(now)), ValidUntil: new(metav1.NewTime(now.Add(15 * time.Minute))), ObservedGeneration: new(parent.Generation)}
+		Expect(publishFixture(ctx, r, k8sClient, parent, result, snapshot)).To(Succeed())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal(expected))
+	}, Entry("unrelated label", map[string]string{"cnpg.io/reload": "true", "bookkeeping": "updated"}, "Ready"), Entry("removed", map[string]string(nil), "Unknown"), Entry("false", map[string]string{"cnpg.io/reload": "false"}, "Unknown"))
+
 	It("revalidates a required Secret replacement against the real API before publishing", func() {
 		secret := &corev1.Secret{GenerateName: "advisory-secret-", Namespace: parent.Namespace, Data: map[string][]byte{"password": []byte("fixture")}}
 		Expect(k8sClient.Create(ctx, secret)).To(Succeed())

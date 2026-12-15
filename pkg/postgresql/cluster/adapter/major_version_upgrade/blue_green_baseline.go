@@ -150,32 +150,6 @@ func databaseCredentialSelectors(database declaredDatabase) ([]corev1.SecretKeyS
 	return selectors, complete
 }
 
-func (p sourceBaseline) observeApplicationCredentials(ctx context.Context, databases []declaredDatabase) error {
-	type selectedKey struct{ name, key string }
-	observed := make(map[selectedKey]bool)
-	for _, database := range databases {
-		selectors, complete := databaseCredentialSelectors(database)
-		if !complete {
-			return fmt.Errorf("application credential references are incomplete")
-		}
-		for _, selector := range selectors {
-			key := selectedKey{selector.Name, selector.Key}
-			if observed[key] {
-				continue
-			}
-			secret := &corev1.Secret{}
-			if err := p.client.Get(ctx, types.NamespacedName{Namespace: p.key.Namespace, Name: selector.Name}, secret); err != nil {
-				return fmt.Errorf("observing application credential: %w", err)
-			}
-			if len(secret.Data[selector.Key]) == 0 {
-				return fmt.Errorf("application credential password data is unavailable")
-			}
-			observed[key] = true
-		}
-	}
-	return nil
-}
-
 func (p sourceBaseline) configurationFingerprint(source *cnpgv1.Cluster, databases []declaredDatabase) (string, error) {
 	if p.cluster == nil || source == nil {
 		return "", fmt.Errorf("%w: source configuration is unavailable", mvutypes.ErrUpgradeFlowFailed)

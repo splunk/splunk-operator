@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5/pgconn"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -251,7 +253,7 @@ func TestCandidateApplyFailureRefreshesPublisherBeforeClassification(t *testing.
 	for _, scenario := range []string{"same publisher", "confirmed promotion", "pending promotion"} {
 		t.Run(scenario, func(t *testing.T) {
 			sql, blue, green, database, status, _, _ := candidateCatchUpSQLFixture(t)
-			require.True(t, sourceReadyForFailover(blue))
+			require.True(t, clusterCnpg.SourceReadyForFailover(blue))
 			reportTestPublisher(blue, blue.Status.CurrentPrimary, 1)
 			require.NoError(t, sql.client.Update(t.Context(), blue))
 			status.SubscriptionCreationAuthorized = new(true)
@@ -307,7 +309,7 @@ func TestCandidateSlotInvalidationRefreshesPublisherBeforeClassification(t *test
 	for _, scenario := range []string{"same publisher", "confirmed promotion", "pending promotion"} {
 		t.Run(scenario, func(t *testing.T) {
 			sql, blue, green, database, status, _, _ := candidateCatchUpSQLFixture(t)
-			require.True(t, sourceReadyForFailover(blue))
+			require.True(t, clusterCnpg.SourceReadyForFailover(blue))
 			reportTestPublisher(blue, blue.Status.CurrentPrimary, 1)
 			require.NoError(t, sql.client.Update(t.Context(), blue))
 			status.SubscriptionCreationAuthorized = new(true)

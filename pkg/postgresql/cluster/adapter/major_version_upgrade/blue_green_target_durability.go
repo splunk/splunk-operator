@@ -21,6 +21,8 @@ import (
 	"errors"
 	"slices"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -35,7 +37,7 @@ const targetStandbyDurabilitySQL = `SELECT pg_is_in_recovery() AND COALESCE(pg_l
 // must replay them before blue can cease to be authoritative. No success is
 // cached across reconciles, and this read-only barrier never runs after commit.
 func (s *postgresSwitchoverSQL) VerifyTargetDurability(ctx context.Context, target *cnpgv1.Cluster, id cutoverIdentity) (bool, error) {
-	if target == nil || !sourceReadyForFailover(target) {
+	if target == nil || !clusterCnpg.SourceReadyForFailover(target) {
 		return false, nil
 	}
 	names, pods, err := healthyInstancePods(ctx, s.client, target)
@@ -74,7 +76,7 @@ func (s *postgresSwitchoverSQL) VerifyTargetDurability(ctx context.Context, targ
 	if err := s.client.Get(ctx, client.ObjectKeyFromObject(target), fresh); err != nil {
 		return false, err
 	}
-	if fresh.UID != target.UID || fresh.DeletionTimestamp != nil || !sourceReadyForFailover(fresh) || fresh.Status.CurrentPrimary != primary.Name {
+	if fresh.UID != target.UID || fresh.DeletionTimestamp != nil || !clusterCnpg.SourceReadyForFailover(fresh) || fresh.Status.CurrentPrimary != primary.Name {
 		return false, nil
 	}
 	currentNames, currentPods, err := healthyInstancePods(ctx, s.client, fresh)

@@ -23,6 +23,8 @@ import (
 	"slices"
 	"strings"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
@@ -53,7 +55,7 @@ func (s *postgresSwitchoverSQL) VerifyFinalParity(ctx context.Context, source, t
 	if status == nil || status.Switchover == nil || status.Switchover.FinalBlueLSN == nil || *status.Switchover.FinalBlueLSN == "" {
 		return false, fmt.Errorf("%w: final blue LSN is missing", mvutypes.ErrUpgradeFlowFailed)
 	}
-	if !sourceReadyForFailover(source) || !sourceReadyForFailover(target) {
+	if !clusterCnpg.SourceReadyForFailover(source) || !clusterCnpg.SourceReadyForFailover(target) {
 		return false, nil
 	}
 	for _, environment := range []struct {
@@ -78,7 +80,7 @@ func (s *postgresSwitchoverSQL) VerifyFinalParity(ctx context.Context, source, t
 // VerifyCandidateCatchUp checks a fenced green against a sampled blue LSN.
 // The next window re-establishes sequence parity.
 func (s *postgresSwitchoverSQL) VerifyCandidateCatchUp(ctx context.Context, source, target *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus, id cutoverIdentity) (bool, error) {
-	if !sourceReadyForFailover(source) || !sourceReadyForFailover(target) {
+	if !clusterCnpg.SourceReadyForFailover(source) || !clusterCnpg.SourceReadyForFailover(target) {
 		return false, nil
 	}
 	fenced, err := s.VerifyFence(ctx, target, id, roleNames(accessOriginalRoles(status, sideGreen)))

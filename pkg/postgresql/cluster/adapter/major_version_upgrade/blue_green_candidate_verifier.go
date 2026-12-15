@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -218,7 +217,7 @@ func (v *postgresCandidateVerifier) VerifyReplication(ctx context.Context, sourc
 	}
 	// Candidate Ready must retain source HA, not merely prove the slot on the
 	// surviving primary while an intended failover target is unavailable.
-	if !sourceReadyForFailover(source) {
+	if !clusterCnpg.SourceReadyForFailover(source) {
 		for i := range status.DatabaseReplication {
 			status.DatabaseReplication[i].SlotHealthy = new(false)
 			status.DatabaseReplication[i].ReplicaSlots = nil
@@ -301,12 +300,6 @@ func (v *postgresCandidateVerifier) observeReplication(ctx context.Context, sour
 		return inventoryReady, false, nil
 	}
 	return false, prerequisitesReady, nil
-}
-
-func sourceReadyForFailover(source *cnpgv1.Cluster) bool {
-	return clusterCnpg.ClusterReady(source) && source.Status.Instances == source.Spec.Instances &&
-		len(source.Status.InstancesStatus[cnpgv1.PodHealthy]) == source.Spec.Instances &&
-		slices.Contains(source.Status.InstancesStatus[cnpgv1.PodHealthy], source.Status.CurrentPrimary)
 }
 
 func (v *postgresCandidateVerifier) sourceWALPosition(ctx context.Context, source *cnpgv1.Cluster) (string, error) {

@@ -157,11 +157,16 @@ func readinessDependencyInputs(obj client.Object) client.Object {
 	case *platformv1alpha1.PostgresDatabase:
 		source.Status = platformv1alpha1.PostgresDatabaseStatus{Databases: source.Status.Databases}
 	}
-	// Object identity and termination matter; bookkeeping and Secret metadata do
-	// not change the inspected inputs. Pod labels drive network-policy selection.
+	// Object identity and termination matter. Pod labels drive network-policy
+	// selection; the Secret reload label is consumed by external credential validation.
 	metadata := metav1.ObjectMeta{Name: normalized.GetName(), Namespace: normalized.GetNamespace(), UID: normalized.GetUID(), DeletionTimestamp: normalized.GetDeletionTimestamp()}
 	if _, ok := normalized.(*corev1.Pod); ok {
 		metadata.Labels = normalized.GetLabels()
+	}
+	if _, ok := normalized.(*corev1.Secret); ok {
+		if reload, exists := normalized.GetLabels()["cnpg.io/reload"]; exists {
+			metadata.Labels = map[string]string{"cnpg.io/reload": reload}
+		}
 	}
 	normalized.SetAnnotations(nil)
 	normalized.SetLabels(metadata.Labels)

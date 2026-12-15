@@ -29,6 +29,8 @@ import (
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	clusterk8s "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/k8s"
 	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
+	databasecore "github.com/splunk/splunk-operator/pkg/postgresql/database/core"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -141,4 +143,47 @@ func safeReadinessMessage(message string) string {
 		message = string(runes[:1024])
 	}
 	return message
+}
+
+func (p sourceBaseline) observeApplicationCredentials(ctx context.Context, databases []declaredDatabase) error {
+	observed := make(map[string]*corev1.Secret)
+	readSecret := func(name string) (*corev1.Secret, error) {
+		if secret, ok := observed[name]; ok {
+			return secret, nil
+		}
+		secret := &corev1.Secret{}
+		if err := p.client.Get(ctx, client.ObjectKey{Namespace: p.key.Namespace, Name: name}, secret); err != nil {
+			return nil, fmt.Errorf("observing application credential: %w", err)
+		}
+		observed[name] = secret
+		return secret, nil
+	}
+	for _, database := range databases {
+		selectors, complete := databaseCredentialSelectors(database)
+		if !complete {
+			return fmt.Errorf("application credential references are incomplete")
+		}
+		for _, selector := range selectors {
+			secret, err := readSecret(selector.Name)
+			if err != nil {
+				return err
+			}
+			if len(secret.Data[selector.Key]) == 0 {
+				return fmt.Errorf("application credential password data is unavailable")
+			}
+		}
+		if config := database.definition.PasswordConfig; config != nil {
+			roles := databasecore.EffectiveRoleNames(database.definition)
+			for _, ref := range []struct{ name, role string }{{config.ExternalAdminSecretRef.Name, roles.Admin}, {config.ExternalRWSecretRef.Name, roles.RW}} {
+				secret, err := readSecret(ref.name)
+				if err != nil {
+					return err
+				}
+				if err := databasecore.ValidateExternalDatabaseSecret(secret, ref.name, ref.role); err != nil {
+					return fmt.Errorf("validating external application credential: %w", err)
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -211,3 +211,49 @@ func TestReadinessDependencyFilteringIgnoresBookkeepingAndWatchesInspectedInputs
 func publishFixture(ctx context.Context, r *Observer, reader client.Reader, parent *platformv1alpha1.PostgresCluster, result *platformv1alpha1.PostgresBlueGreenReadinessStatus, snapshot *readinessSnapshotClient) error {
 	return r.publish(ctx, reader, &pendingReadinessObservation{parent: parent, result: result, snapshot: snapshot, revision: r.revision(parent)})
 }
+
+func TestSecretReloadLabelInvalidatesPublishedReadinessWithoutRepeatingSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		labels  map[string]string
+		changed bool
+	}{
+		{"unrelated", map[string]string{"cnpg.io/reload": "true", "bookkeeping": "changed"}, false},
+		{"removed", nil, true}, {"false", map[string]string{"cnpg.io/reload": "false"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, r, c, parent, _, calls := pollerFixture(t)
+			secret := &corev1.Secret{Name: "credentials", Namespace: parent.Namespace, Labels: map[string]string{"cnpg.io/reload": "true"}, Data: map[string][]byte{"password": []byte("fixture")}}
+			require.NoError(t, c.Create(t.Context(), secret))
+			key := client.ObjectKeyFromObject(parent)
+			_, err := p.observe(t.Context(), key)
+			require.NoError(t, err)
+			original := r.pendingObservation(key)
+			snapshot := newReadinessSnapshotClient(c, c)
+			require.NoError(t, snapshot.Get(t.Context(), client.ObjectKeyFromObject(secret), &corev1.Secret{}))
+			r.retainObservation(&pendingReadinessObservation{parent: parent.DeepCopy(), result: original.result, snapshot: snapshot, revision: r.revision(parent)})
+			_, err = r.Apply(t.Context(), key)
+			require.NoError(t, err)
+			fresh := &platformv1alpha1.PostgresCluster{}
+			require.NoError(t, c.Get(t.Context(), key, fresh))
+			require.Equal(t, "Ready", fresh.Status.BlueGreenReadiness.State)
+			before := secret.DeepCopy()
+			secret.Labels = tc.labels
+			require.NoError(t, c.Update(t.Context(), secret))
+			changed := DependencyPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: secret})
+			require.Equal(t, tc.changed, changed)
+			if changed {
+				require.Len(t, r.MapDependency(t.Context(), secret), 1)
+				_, err = r.Apply(t.Context(), key)
+				require.NoError(t, err)
+			}
+			require.NoError(t, c.Get(t.Context(), key, fresh))
+			expected := "Ready"
+			if tc.changed {
+				expected = "Unknown"
+			}
+			require.Equal(t, expected, fresh.Status.BlueGreenReadiness.State)
+			require.EqualValues(t, 1, calls.Load(), "dependency events must not rerun SQL")
+		})
+	}
+}
