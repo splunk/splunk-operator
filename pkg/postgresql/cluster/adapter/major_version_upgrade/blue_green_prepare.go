@@ -16,6 +16,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -78,16 +79,12 @@ func (p *BlueGreenPreparer) Prepare(ctx context.Context, intent mvutypes.Intent)
 	if p == nil || p.client == nil || intent.AttemptID == "" {
 		return nil, fmt.Errorf("%w: blue/green preparation wiring is incomplete", mvutypes.ErrUpgradeFlowFailed)
 	}
-	cluster, err := p.readySource(ctx, intent)
-	if err != nil {
-		return nil, err
-	}
 	previous := previousBlueGreenStatus(intent)
-	if !p.plan.WALArchiveConfigured {
-		return previous, fmt.Errorf("%w: %w", mvutypes.ErrUpgradeFlowPending, mvutypes.ErrTargetWALArchiveMissing)
-	}
-	databases, checks, err := p.inspectSource(ctx, intent, cluster, previous)
+	cluster, databases, checks, err := p.inspectReadOnlySource(ctx, intent, previous)
 	if err != nil {
+		if errors.Is(err, mvutypes.ErrTargetWALArchiveMissing) {
+			return previous, err
+		}
 		return nil, err
 	}
 	if previous != nil && previous.Blue != nil &&
@@ -104,6 +101,20 @@ func (p *BlueGreenPreparer) Prepare(ctx context.Context, intent mvutypes.Intent)
 		return status, fmt.Errorf("%w: recording blue/green source ownership before preparation", mvutypes.ErrUpgradeFlowPending)
 	}
 	return p.prepareClaimedSource(ctx, intent, cluster, databases, previous, status)
+}
+
+// inspectReadOnlySource is shared by live initial/retry preparation and advisory
+// observation. It has no claim, backup, candidate or source mutation path.
+func (p *BlueGreenPreparer) inspectReadOnlySource(ctx context.Context, intent mvutypes.Intent, previous *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (*cnpgv1.Cluster, []declaredDatabase, []databasePreflight, error) {
+	source, err := p.readySource(ctx, intent)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !p.plan.WALArchiveConfigured {
+		return nil, nil, nil, fmt.Errorf("%w: %w", mvutypes.ErrUpgradeFlowPending, mvutypes.ErrTargetWALArchiveMissing)
+	}
+	databases, checks, err := p.inspectSource(ctx, intent, source, previous)
+	return source, databases, checks, err
 }
 
 func (p *BlueGreenPreparer) readySource(ctx context.Context, intent mvutypes.Intent) (*cnpgv1.Cluster, error) {
@@ -366,14 +377,14 @@ func (p *BlueGreenPreparer) validateTargetPlan(source *cnpgv1.Cluster) error {
 		return fmt.Errorf("%w: source storage is unavailable", mvutypes.ErrUpgradeFlowFailed)
 	}
 	if p.plan.TargetConfiguration.Instances != nil && int(*p.plan.TargetConfiguration.Instances) != source.Spec.Instances {
-		return fmt.Errorf("%w: green topology must inherit blue's %d instances", mvutypes.ErrUpgradeFlowFailed, source.Spec.Instances)
+		return verifiedPrerequisiteFailure("green topology must inherit blue's %d instances", source.Spec.Instances)
 	}
 	sourceStorage, err := resource.ParseQuantity(source.Spec.StorageConfiguration.Size)
 	if err != nil || sourceStorage.IsZero() {
 		return fmt.Errorf("%w: source storage capacity is unavailable", mvutypes.ErrUpgradeFlowFailed)
 	}
 	if p.plan.TargetConfiguration.Storage.Cmp(sourceStorage) < 0 {
-		return fmt.Errorf("%w: planned target storage %s is smaller than source storage %s", mvutypes.ErrUpgradeFlowFailed, p.plan.TargetConfiguration.Storage.String(), sourceStorage.String())
+		return verifiedPrerequisiteFailure("planned target storage %s is smaller than source storage %s", p.plan.TargetConfiguration.Storage.String(), sourceStorage.String())
 	}
 	return nil
 }
@@ -399,10 +410,10 @@ func (p *BlueGreenPreparer) validateReplicationNetworkPolicy(ctx context.Context
 			return fmt.Errorf("%w: network policy %s has an invalid pod selector", mvutypes.ErrUpgradeFlowFailed, policy.Name)
 		}
 		if policySelectsIngress(policy) && anyPodMatches(selector, pods.Items) {
-			return fmt.Errorf("%w: network policy %q selects blue; green-to-blue replication ingress cannot be proven before green exists", mvutypes.ErrUpgradeFlowFailed, policy.Name)
+			return verifiedPrerequisiteFailure("network policy %q selects blue; green-to-blue replication ingress cannot be proven before green exists", policy.Name)
 		}
 		if policySelectsEgress(policy) && !policyTargetsOnlySourceCluster(policy.Spec.PodSelector, source.Name) {
-			return fmt.Errorf("%w: network policy %q may select future green; replication egress cannot be proven before green exists", mvutypes.ErrUpgradeFlowFailed, policy.Name)
+			return verifiedPrerequisiteFailure("network policy %q may select future green; replication egress cannot be proven before green exists", policy.Name)
 		}
 	}
 	return nil
@@ -508,7 +519,7 @@ func listManagedDatabases(ctx context.Context, c client.Client, key types.Namesp
 		}
 		for _, database := range parent.Spec.Databases {
 			if owner, exists := owners[database.Name]; exists {
-				return nil, fmt.Errorf("%w: database %q is declared by both PostgresDatabase %q and %q", mvutypes.ErrUpgradeFlowFailed, database.Name, owner, parent.Name)
+				return nil, verifiedPrerequisiteFailure("database %q is declared by both PostgresDatabase %q and %q", database.Name, owner, parent.Name)
 			}
 			owners[database.Name] = parent.Name
 			result = append(result, declaredDatabase{parent: parent, name: database.Name, definition: database})

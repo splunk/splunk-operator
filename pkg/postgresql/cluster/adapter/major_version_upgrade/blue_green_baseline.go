@@ -108,21 +108,72 @@ func credentialSecretNames(source *cnpgv1.Cluster, databases []declaredDatabase,
 }
 
 func addDatabaseCredentialSecretNames(names map[string]struct{}, database declaredDatabase) {
+	selectors, _ := databaseCredentialSelectors(database)
+	for _, selector := range selectors {
+		names[selector.Name] = struct{}{}
+	}
+}
+
+// databaseCredentialSelectors resolves the same declared and published
+// credentials used by baseline capture. Managed credentials need published
+// selectors; external credentials have explicit names and the password key.
+// Completeness is separate from enumeration so existing live baseline capture
+// retains its behavior while advisory observation can reject partial evidence.
+func databaseCredentialSelectors(database declaredDatabase) ([]corev1.SecretKeySelector, bool) {
+	var selectors []corev1.SecretKeySelector
+	complete := false
 	if config := database.definition.PasswordConfig; config != nil {
-		names[config.ExternalAdminSecretRef.Name] = struct{}{}
-		names[config.ExternalRWSecretRef.Name] = struct{}{}
+		selectors = append(selectors,
+			corev1.SecretKeySelector{LocalObjectReference: config.ExternalAdminSecretRef, Key: "password"},
+			corev1.SecretKeySelector{LocalObjectReference: config.ExternalRWSecretRef, Key: "password"})
+		complete = true
 	}
 	for _, info := range database.parent.Status.Databases {
 		if info.Name != database.name {
 			continue
 		}
+		if database.definition.PasswordConfig == nil {
+			complete = info.AdminUserSecretRef != nil && info.RWUserSecretRef != nil
+		}
 		if info.AdminUserSecretRef != nil {
-			names[info.AdminUserSecretRef.Name] = struct{}{}
+			selectors = append(selectors, *info.AdminUserSecretRef)
 		}
 		if info.RWUserSecretRef != nil {
-			names[info.RWUserSecretRef.Name] = struct{}{}
+			selectors = append(selectors, *info.RWUserSecretRef)
 		}
 	}
+	for _, selector := range selectors {
+		if selector.Name == "" || selector.Key == "" {
+			complete = false
+		}
+	}
+	return selectors, complete
+}
+
+func (p sourceBaseline) observeApplicationCredentials(ctx context.Context, databases []declaredDatabase) error {
+	type selectedKey struct{ name, key string }
+	observed := make(map[selectedKey]bool)
+	for _, database := range databases {
+		selectors, complete := databaseCredentialSelectors(database)
+		if !complete {
+			return fmt.Errorf("application credential references are incomplete")
+		}
+		for _, selector := range selectors {
+			key := selectedKey{selector.Name, selector.Key}
+			if observed[key] {
+				continue
+			}
+			secret := &corev1.Secret{}
+			if err := p.client.Get(ctx, types.NamespacedName{Namespace: p.key.Namespace, Name: selector.Name}, secret); err != nil {
+				return fmt.Errorf("observing application credential: %w", err)
+			}
+			if len(secret.Data[selector.Key]) == 0 {
+				return fmt.Errorf("application credential password data is unavailable")
+			}
+			observed[key] = true
+		}
+	}
+	return nil
 }
 
 func (p sourceBaseline) configurationFingerprint(source *cnpgv1.Cluster, databases []declaredDatabase) (string, error) {
