@@ -490,10 +490,15 @@ func (p *BlueGreenPreparer) generation() int64 {
 }
 
 func (p *BlueGreenPreparer) validateLogicalSlotSupport(intent mvutypes.Intent) error {
-	if mvutypes.PostgresMajorVersion(intent.SourcePgVersion) < 17 {
-		return fmt.Errorf("%w: source PostgreSQL %q does not support native logical-slot failover without an explicitly managed extension", mvutypes.ErrUpgradeFlowFailed, intent.SourcePgVersion)
+	major := mvutypes.PostgresMajorVersion(intent.SourcePgVersion)
+	if major >= 17 {
+		return nil
 	}
-	return nil
+	const message = "source PostgreSQL %q does not support native logical-slot failover without an explicitly managed extension"
+	if major > 0 {
+		return verifiedPrerequisiteFailure(message, intent.SourcePgVersion)
+	}
+	return fmt.Errorf("%w: "+message, mvutypes.ErrUpgradeFlowFailed, intent.SourcePgVersion)
 }
 
 type declaredDatabase struct {

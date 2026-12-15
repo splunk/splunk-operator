@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5/pgconn"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -141,10 +143,10 @@ func TestCandidateReadyRequiresHealthySourceFailoverTopology(t *testing.T) {
 			InstancesStatus: map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {"source-1", "source-2", "source-3"}},
 		},
 	}
-	assert.True(t, sourceReadyForFailover(source))
+	assert.True(t, clusterCnpg.SourceReadyForFailover(source))
 	source.Status.ReadyInstances = 1
 	source.Status.InstancesStatus[cnpgv1.PodHealthy] = []string{"source-1"}
-	assert.False(t, sourceReadyForFailover(source), "a healthy primary alone is not a failover-safe source")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "a healthy primary alone is not a failover-safe source")
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{
 		DatabaseName: "orders", SlotHealthy: new(true), ReplicaSlots: []platformv1alpha1.BlueGreenReplicaSlotStatus{{ReplicaName: "source-1"}},
 	}}}
@@ -158,9 +160,9 @@ func TestCandidateReadyRequiresHealthySourceFailoverTopology(t *testing.T) {
 	assert.Equal(t, new(false), status.DatabaseReplication[0].SlotHealthy)
 	assert.Empty(t, status.DatabaseReplication[0].ReplicaSlots)
 	source.Status.ReadyInstances = 3
-	assert.False(t, sourceReadyForFailover(source), "a stale ready count does not prove replica health")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "a stale ready count does not prove replica health")
 	source.Status.InstancesStatus[cnpgv1.PodHealthy] = []string{"source-2", "source-3", "source-4"}
-	assert.False(t, sourceReadyForFailover(source), "the current primary must be in the healthy set")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "the current primary must be in the healthy set")
 }
 
 func TestCandidateSamplesBlueWALPosition(t *testing.T) {

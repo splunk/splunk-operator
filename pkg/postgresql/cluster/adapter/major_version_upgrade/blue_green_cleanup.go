@@ -22,6 +22,8 @@ import (
 	"math"
 	"time"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
@@ -78,7 +80,7 @@ func (c *BlueGreenCleanup) AdvanceCleanup(ctx context.Context, intent mvutypes.I
 		if !mvutypes.BlueGreenCleanupRequestedInSpec(&parent.Spec) || parent.Generation != intent.Generation {
 			return fail(fmt.Errorf("cleanup permission changed before consumption"))
 		}
-		if !sourceReadyForFailover(active) {
+		if !clusterCnpg.SourceReadyForFailover(active) {
 			outcome.Report.Reason = mvutypes.ReasonCleanupNotReady
 			return outcome, nil
 		}

@@ -84,3 +84,20 @@ func TestSharedCredentialSelectionPreservesEnumerationOfIncompleteEvidence(t *te
 	require.Len(t, selectors, 2)
 	require.Equal(t, "password", selectors[0].Key)
 }
+
+func TestSharedPreflightDistinguishesUnsupportedAndUnknownSourceMajor(t *testing.T) {
+	for _, tc := range []struct {
+		source   string
+		verified bool
+	}{{"16", true}, {"0", false}, {"unknown", false}, {"", false}, {"17", false}} {
+		t.Run("source="+tc.source, func(t *testing.T) {
+			_, _, _, err := (&BlueGreenPreparer{}).inspectReadOnlySource(t.Context(), mvutypes.Intent{SourcePgVersion: tc.source}, nil)
+			require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
+			_, verified := errors.AsType[*verifiedPrerequisiteError](err)
+			require.Equal(t, tc.verified, verified)
+			if tc.source == "17" {
+				require.ErrorContains(t, err, "source identity wiring is incomplete", "a supported major must proceed to source observation")
+			}
+		})
+	}
+}

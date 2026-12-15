@@ -20,10 +20,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -98,13 +98,7 @@ func (s *ClusterStateStore) GetReadyToStart(ctx context.Context) (bool, error) {
 // ReadyToStart is the shared initial live/advisory policy. Already-started live
 // Prepare retries deliberately retain their narrower primary-readiness check.
 func ReadyToStart(cluster *platformv1alpha1.PostgresCluster, source *cnpgv1.Cluster) bool {
-	if source == nil || !parentReadyToStart(cluster) {
-		return false
-	}
-	return source.Status.Phase == cnpgv1.PhaseHealthy && source.Spec.Instances > 0 &&
-		source.Status.Instances == source.Spec.Instances && source.Status.ReadyInstances == source.Spec.Instances &&
-		source.Status.CurrentPrimary != "" && len(source.Status.InstancesStatus[cnpgv1.PodHealthy]) == source.Spec.Instances &&
-		slices.Contains(source.Status.InstancesStatus[cnpgv1.PodHealthy], source.Status.CurrentPrimary)
+	return parentReadyToStart(cluster) && clusterCnpg.SourceReadyForFailover(source)
 }
 
 func parentReadyToStart(cluster *platformv1alpha1.PostgresCluster) bool {

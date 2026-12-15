@@ -22,6 +22,8 @@ import (
 	"net/netip"
 	"slices"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	corev1 "k8s.io/api/core/v1"
@@ -153,7 +155,7 @@ type cutoverInstanceTarget struct {
 }
 
 func (s *postgresSwitchoverSQL) instanceHosts(ctx context.Context, cluster *cnpgv1.Cluster) ([]cutoverInstanceTarget, error) {
-	if !sourceReadyForFailover(cluster) {
+	if !clusterCnpg.SourceReadyForFailover(cluster) {
 		return nil, nil
 	}
 	names, pods, err := healthyInstancePods(ctx, s.client, cluster)
