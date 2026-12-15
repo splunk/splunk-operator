@@ -32,6 +32,162 @@ kvServiceNamespacePatch:
   # Override numeric IDs for namespace-specific policies such as OpenShift SCCs.
   securityContext: {}
 
+# Tenant-scoped OpenTelemetry gateway.
+# A thin, stateless OpenTelemetry Collector (Splunk distribution) deployed in the tenant
+# namespace. It is the single interface between the tenant's Splunk workloads and the
+# observability backend: it receives OTLP, stamps the tenant on every resource, optionally
+# drops unwanted metrics, batches, and exports. Metrics pipeline only.
+# Disabled by default; enable with --set otelGateway.enabled=true
+# When enabling, set otelGateway.image.tag and at least one exporter.
+otelGateway:
+  enabled: false
+
+  # Resource name for the Deployment, Service, ConfigMap and ServiceAccount
+  name: otel-gateway
+  # Defaults to the release namespace
+  namespaceOverride: ""
+  additionalLabels: {}
+  additionalAnnotations: {}
+  podAnnotations: {}
+
+  # Tenant identity stamped on all telemetry (resource attribute below, action=upsert so a
+  # sender cannot override it). Defaults to the gateway namespace. Use lowercase letters,
+  # digits and hyphens; keep it identical to the tenant configured on the Splunk stack.
+  tenant: ""
+  # Resource attribute key carrying the tenant (align with the telemetry semantics contract)
+  tenantAttributeKey: tenant.id
+
+  replicaCount: 1
+
+  image:
+    repository: quay.io/signalfx/splunk-otel-collector
+    # Pinned splunk-otel-collector release (latest as of 2026-11-19). Must be set; override to upgrade.
+    tag: "0.165.1"
+    pullPolicy: IfNotPresent
+    pullSecrets: []
+
+  # Health check endpoint used by liveness/readiness probes
+  healthPort: 13133
+
+  receivers:
+    otlp:
+      grpc:
+        enabled: true
+        port: 4317
+      http:
+        enabled: true
+        port: 4318
+
+  processors:
+    memoryLimiter:
+      checkInterval: 1s
+      limitPercentage: 80
+      spikeLimitPercentage: 25
+    batch:
+      timeout: 5s
+      sendBatchSize: 8192
+
+  # Enrich telemetry with Kubernetes metadata (k8sattributesprocessor). Scoped to the tenant
+  # namespace: the gateway gets a namespaced Role on pods and replicasets only (no ClusterRole),
+  # so namespace/node labels and annotations are not available. Senders are matched to pods by
+  # k8s.pod.uid, then k8s.pod.ip, then the connection source address.
+  # Disabling also stops mounting the service account token into the gateway pod.
+  k8sattributes:
+    enabled: true
+    extractMetadata:
+      - k8s.pod.name
+      - k8s.pod.uid
+      - k8s.namespace.name
+      - k8s.node.name
+      - k8s.deployment.name
+      - k8s.statefulset.name
+      - k8s.daemonset.name
+    # Pod labels/annotations to copy onto telemetry, e.g.
+    #   - {tag_name: app, key: app.kubernetes.io/name, from: pod}
+    extractLabels: []
+    extractAnnotations: []
+
+  # Drop metrics whose name matches any of these regular expressions (OTTL IsMatch on the
+  # metric name). Empty means no filtering.
+  filter:
+    denyMetricNames: []
+
+  # Enable at least one exporter. Debug is enabled by default and can be disabled;
+  # all other exporters are opt-in.
+  exporters:
+    # Logs received data in the collector log; useful for verifying with curl
+    debug:
+      enabled: true
+      verbosity: basic
+    # Exposes a Prometheus scrape endpoint on the gateway Service
+    prometheus:
+      enabled: false
+      port: 8889
+    # Splunk Observability Cloud (SignalFx) metrics
+    signalfx:
+      enabled: false
+      realm: ""
+      ingestUrl: ""
+      accessTokenSecret:
+        name: ""
+        key: access-token
+    # Any OTLP/HTTP endpoint
+    otlphttp:
+      enabled: false
+      endpoint: ""
+      # Optional Secret holding the full value for the Authorization header
+      authorizationSecret:
+        name: ""
+        key: authorization
+    # Any OTLP/gRPC endpoint
+    otlp:
+      enabled: false
+      endpoint: ""
+      # Optional Secret holding the full value for the Authorization header
+      authorizationSecret:
+        name: ""
+        key: authorization
+
+  service:
+    type: ClusterIP
+    annotations: {}
+
+  serviceAccount:
+    annotations: {}
+
+  # Restrict ingress to pods in the tenant namespace (plus additionalIngressFrom peers)
+  networkPolicy:
+    enabled: true
+    additionalIngressFrom: []
+
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
 sva:
 
   # Single Server Deployment (S1)

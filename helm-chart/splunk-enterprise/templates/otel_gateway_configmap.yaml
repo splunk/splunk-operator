@@ -1,0 +1,13 @@
+{{- $gw := .Values.otelGateway | default dict -}}
+{{- if ($gw.enabled | default false) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+  namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+  labels:
+    {{- include "splunk-enterprise.otelGateway.labels" . | nindent 4 }}
+data:
+  relay.yaml: |
+    {{- include "splunk-enterprise.otelGateway.config" . | nindent 4 }}
+{{- end }}
