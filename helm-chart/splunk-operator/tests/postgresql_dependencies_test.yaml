@@ -80,15 +80,10 @@ tests:
       - equal:
           path: data.SIDECAR_IMAGE
           value: workloads.example.com/backend/sidecar:v0-15-1-splunk.10-ci.4591179d9060@sha256:97c5b015aea8882e8d571d100afcfb57f34412937e4fc9ecd1dbe2f5d247c956
-  - it: installs pinned CNPG by default
-    template: charts/cloudnative-pg/templates/deployment.yaml
+  - it: leaves bundled controllers opt-in by default
     asserts:
-      - equal:
-          path: spec.template.spec.containers[0].image
-          value: *cnpgImage
-  - it: leaves Barman opt-in by default
-    asserts:
-      - notMatchRegex: {path: metadata.name, pattern: barman}
+      - hasDocuments:
+          count: 0
   - it: respects both explicit opt-outs on upgrade
     release: {name: backend, namespace: backend, upgrade: true}
     set:

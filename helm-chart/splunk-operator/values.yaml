@@ -16,9 +16,9 @@ cert-manager:
   crds:
     enabled: true
 
-# Install pinned CNPG by default; opt out when another installation manages it.
+# CNPG remains opt-in until its controller resource budget is validated.
 cloudnative-pg:
-  enabled: true
+  enabled: false
   image:
     repository: registry-1.docker.io/splunk/postgresok-cnpg
 
