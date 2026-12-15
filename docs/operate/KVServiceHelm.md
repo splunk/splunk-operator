@@ -134,7 +134,9 @@ into the workload Namespace.
 
 Set `kvServiceNamespacePatch.enabled` to a boolean (`true` or `false`). When
 enabled, the chart requires an explicit workload namespace, tenant name, and
-backend address. See the
+backend address. The hook supplies the activation label, pinned kubectl image,
+and pod security defaults when omitted, including on upgrades that use
+`--reuse-values`. See the
 [namespace metadata contract](KVServiceTenantLabels.md) for tenant and address
 requirements. Use an `https://` address for an HTTPS listener.
 
