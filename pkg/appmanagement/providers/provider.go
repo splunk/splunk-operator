@@ -97,6 +97,8 @@ func (DefaultFactory) New(
 	case "azureBlob":
 		return NewAzureBlobProvider(ctx, source, secret)
 
+	case "git":
+		return NewGitProvider(ctx, source, secret)
 	default:
 		return nil, fmt.Errorf(
 			"unsupported AppSource type %q", source.Spec.Type,
