@@ -1,0 +1,40 @@
+{{- $gw := .Values.otelGateway | default dict -}}
+{{- $networkPolicy := $gw.networkPolicy | default dict -}}
+{{- if and ($gw.enabled | default false) ($networkPolicy.enabled | default false) }}
+# Ingress only: telemetry may be sent to the gateway from pods in the tenant namespace
+# (plus any extra peers configured), nothing else. Egress is left to cluster policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+  namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+  labels:
+    {{- include "splunk-enterprise.otelGateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "splunk-enterprise.otelGateway.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        {{- with $networkPolicy.additionalIngressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        {{- if $gw.receivers.otlp.grpc.enabled }}
+        - port: {{ $gw.receivers.otlp.grpc.port }}
+          protocol: TCP
+        {{- end }}
+        {{- if $gw.receivers.otlp.http.enabled }}
+        - port: {{ $gw.receivers.otlp.http.port }}
+          protocol: TCP
+        {{- end }}
+        {{- if $gw.exporters.prometheus.enabled }}
+        - port: {{ $gw.exporters.prometheus.port }}
+          protocol: TCP
+        {{- end }}
+        - port: {{ $gw.healthPort }}
+          protocol: TCP
+{{- end }}

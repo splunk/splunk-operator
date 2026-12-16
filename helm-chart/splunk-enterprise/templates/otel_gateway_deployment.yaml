@@ -1,0 +1,131 @@
+{{- $gw := .Values.otelGateway | default dict -}}
+{{- if ($gw.enabled | default false) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+  namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+  labels:
+    {{- include "splunk-enterprise.otelGateway.labels" . | nindent 4 }}
+{{- with $gw.additionalAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+{{- end }}
+spec:
+  replicas: {{ $gw.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "splunk-enterprise.otelGateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "splunk-enterprise.otelGateway.labels" . | nindent 8 }}
+      annotations:
+        # The collector does not hot-reload its config; roll pods when the rendered config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/otel_gateway_configmap.yaml") . | sha256sum }}
+        {{- with $gw.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "splunk-enterprise.otelGateway.name" . }}
+      automountServiceAccountToken: {{ $gw.k8sattributes.enabled }}
+      {{- with $gw.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $gw.podSecurityContext | nindent 8 }}
+      {{- with $gw.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $gw.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $gw.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: otel-collector
+          image: {{ include "splunk-enterprise.otelGateway.image" . | quote }}
+          imagePullPolicy: {{ $gw.image.pullPolicy }}
+          command:
+            - /otelcol
+          args:
+            - --config=/conf/relay.yaml
+          ports:
+            {{- if $gw.receivers.otlp.grpc.enabled }}
+            - name: otlp-grpc
+              containerPort: {{ $gw.receivers.otlp.grpc.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if $gw.receivers.otlp.http.enabled }}
+            - name: otlp-http
+              containerPort: {{ $gw.receivers.otlp.http.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if $gw.exporters.prometheus.enabled }}
+            - name: prometheus
+              containerPort: {{ $gw.exporters.prometheus.port }}
+              protocol: TCP
+            {{- end }}
+            - name: health
+              containerPort: {{ $gw.healthPort }}
+              protocol: TCP
+          {{- if or $gw.exporters.signalfx.enabled (and $gw.exporters.otlphttp.enabled $gw.exporters.otlphttp.authorizationSecret.name) (and $gw.exporters.otlp.enabled $gw.exporters.otlp.authorizationSecret.name) $gw.extraEnv }}
+          env:
+            {{- if $gw.exporters.signalfx.enabled }}
+            - name: SIGNALFX_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "otelGateway.exporters.signalfx.accessTokenSecret.name is required when the signalfx exporter is enabled" $gw.exporters.signalfx.accessTokenSecret.name }}
+                  key: {{ $gw.exporters.signalfx.accessTokenSecret.key }}
+            {{- end }}
+            {{- if and $gw.exporters.otlphttp.enabled $gw.exporters.otlphttp.authorizationSecret.name }}
+            - name: OTLPHTTP_AUTHORIZATION
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gw.exporters.otlphttp.authorizationSecret.name }}
+                  key: {{ $gw.exporters.otlphttp.authorizationSecret.key }}
+            {{- end }}
+            {{- if and $gw.exporters.otlp.enabled $gw.exporters.otlp.authorizationSecret.name }}
+            - name: OTLP_AUTHORIZATION
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gw.exporters.otlp.authorizationSecret.name }}
+                  key: {{ $gw.exporters.otlp.authorizationSecret.key }}
+            {{- end }}
+            {{- with $gw.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml $gw.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $gw.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "splunk-enterprise.otelGateway.name" . }}
+            items:
+              - key: relay.yaml
+                path: relay.yaml
+{{- end }}
