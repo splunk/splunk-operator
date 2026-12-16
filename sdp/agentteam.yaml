@@ -1,0 +1,10 @@
+apiVersion: sdp.splunk.io/v1alpha1
+kind: AgentTeam
+metadata:
+  name: sok-mgmt-agents
+  namespace: agent-hosting-sok-mgmt-agents
+spec:
+  lifecycle: production
+  owner: "group:sg-cloud-sok-developer-platform"
+  backstageGroupRefs:
+    - "sg-cloud-sok-developer-platform"
