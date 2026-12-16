@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // ApplyService creates or updates a Kubernetes Service
@@ -62,6 +63,19 @@ func ApplyService(ctx context.Context, client splcommon.ControllerClient, revise
 	// all is good!
 	scopedLog.InfoContext(ctx, "no update to existing Service")
 	return nil
+}
+
+// PatchServiceSelector sets one selector entry using the observed Service's resource version.
+func PatchServiceSelector(ctx context.Context, c splcommon.ControllerClient, service *corev1.Service, key, value string) error {
+	if current, found := service.Spec.Selector[key]; found && current == value {
+		return nil
+	}
+	before := service.DeepCopy()
+	if service.Spec.Selector == nil {
+		service.Spec.Selector = make(map[string]string)
+	}
+	service.Spec.Selector[key] = value
+	return c.Patch(ctx, service, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
 // MergeServiceSpecUpdates merges the current and revised spec of the service object

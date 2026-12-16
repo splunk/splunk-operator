@@ -28,6 +28,7 @@ import (
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -91,11 +92,15 @@ func (mgr *PodManager) clearCaptainTransferWindow(memberName string) {
 
 // PodManager is used to manage the pods within a search head cluster.
 type PodManager struct {
-	Client          splcommon.ControllerClient
-	CR              *enterpriseApi.SearchHeadCluster
-	Secrets         *corev1.Secret
-	NewSplunkClient func(managementURI, username, password string) *splclient.SplunkClient
-	Operations      *Operations
+	Client                   splcommon.ControllerClient
+	CR                       *enterpriseApi.SearchHeadCluster
+	Secrets                  *corev1.Secret
+	NewSplunkClient          func(managementURI, username, password string) *splclient.SplunkClient
+	Operations               *Operations
+	ClientRouting            *ClientRouting
+	clientRoutingStatefulSet *appsv1.StatefulSet
+	clientRoutingPodUID      map[string]types.UID
+	clientWithdrawnMember    string
 }
 
 // NewPodManager creates a pod manager. The variable is retained as a test seam.
@@ -137,9 +142,14 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 	if ops.ApplyStatefulSet == nil || ops.CheckPodsForTerminalFailures == nil || ops.HandleStalePodOrTerminalFailure == nil || ops.UpdateStatefulSetPods == nil {
 		return enterpriseApi.PhaseError, fmt.Errorf("SHC StatefulSet operations are not configured")
 	}
-	_, err := ops.ApplyStatefulSet(ctx, mgr.Client, statefulSet)
+	applyPhase, err := ops.ApplyStatefulSet(ctx, mgr.Client, statefulSet)
 	if err != nil {
 		return enterpriseApi.PhaseError, err
+	}
+	if applyPhase == enterpriseApi.PhaseUpdating && mgr.ClientRouting != nil {
+		// The StatefulSet cache and controller status can still describe the
+		// old template immediately after the write. Act on the next reconcile.
+		return enterpriseApi.PhaseUpdating, nil
 	}
 
 	// for now pass the targetPodName as empty since we are going to fill it in ApplyShcSecret
@@ -153,10 +163,21 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 
 	// update CR status with SHC information
 	err = mgr.UpdateStatus(ctx, statefulSet)
+	routingReady := true
+	if err == nil && mgr.ClientRouting != nil {
+		ready, routingErr := mgr.reconcileClientRouting(ctx, statefulSet)
+		if routingErr != nil {
+			return enterpriseApi.PhaseError, fmt.Errorf("reconcile search-head client routing: %w", routingErr)
+		}
+		routingReady = ready
+	}
 	captainElected := mgr.CR.Status.Captain != "" && mgr.CR.Status.CaptainReady
-	if err != nil || mgr.CR.Status.ReadyReplicas == 0 || !mgr.CR.Status.Initialized || !captainElected || !mgr.CR.Status.MinPeersJoined {
+	if !routingReady || err != nil || mgr.CR.Status.ReadyReplicas == 0 || !mgr.CR.Status.Initialized || !captainElected || !mgr.CR.Status.MinPeersJoined {
 		if phase, termErr, handled := ops.HandleStalePodOrTerminalFailure(ctx, c, statefulSet); handled {
 			return phase, termErr
+		}
+		if !routingReady {
+			return enterpriseApi.PhasePending, nil
 		}
 		logger.InfoContext(ctx, "SearchHeadCluster is not ready", "error", err)
 		// A scale up/down can already be underway even while captain election
@@ -200,6 +221,17 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 // PrepareScaleDown for PodManager prepares search head pod to be removed via scale down event; it returns true when ready
 func (mgr *PodManager) PrepareScaleDown(ctx context.Context, n int32) (bool, error) {
 	logger := logging.FromContext(ctx).With("func", "PrepareScaleDown")
+	memberName := splutil.GetSplunkStatefulsetPodName(splcommon.SplunkSearchHead, mgr.CR.GetName(), n)
+	if withdrawn := mgr.clientWithdrawnMember; withdrawn != "" && withdrawn != memberName {
+		for i, member := range mgr.CR.Status.Members {
+			if member.Name == withdrawn {
+				// Scaling takes precedence over recycling. Release the prior
+				// member before withdrawing a different Pod for scale-in.
+				_, err := mgr.FinishRecycle(ctx, int32(i))
+				return false, err
+			}
+		}
+	}
 	// start by quarantining the pod
 	result, err := mgr.PrepareRecycle(ctx, n)
 	if err != nil || !result {
@@ -207,7 +239,6 @@ func (mgr *PodManager) PrepareScaleDown(ctx context.Context, n int32) (bool, err
 	}
 
 	// pod is quarantined; decommission it
-	memberName := splutil.GetSplunkStatefulsetPodName(splcommon.SplunkSearchHead, mgr.CR.GetName(), n)
 	logger.WarnContext(ctx, "member leaving SearchHeadCluster",
 		"member", memberName,
 		"remaining_count", len(mgr.CR.Status.Members)-1)
@@ -237,9 +268,12 @@ func (mgr *PodManager) DeferRecycle(ctx context.Context, n int32, updateRevision
 		return false, nil
 	}
 	member := mgr.CR.Status.Members[n]
+	if mgr.clientWithdrawnMember != "" {
+		return member.Name != mgr.clientWithdrawnMember, nil
+	}
 	isCaptain := isCaptainMember(mgr.CR.Status.Captain, member.Name)
-	alreadyStartedOwnRecycle := member.Status == "ManualDetention"
-
+	alreadyStartedOwnRecycle := member.Status == "ManualDetention" ||
+		(mgr.ClientRouting != nil && member.CurrentOperation == enterpriseApi.MemberOperationDetaining)
 	others := 0
 	for i, other := range mgr.CR.Status.Members {
 		if int32(i) == n {
@@ -271,11 +305,12 @@ func (mgr *PodManager) PrepareRecycle(ctx context.Context, n int32) (bool, error
 		return false, nil
 	}
 
+	status := mgr.CR.Status.Members[n].Status
 	// Transfer before upgrade initialization or detention, including on scale-down.
 	// Recheck the observed captain each reconcile; after the timeout, accept the
 	// direct-recycle fallback and its involuntary-election risk.
 	// Detained members must finish draining without rearming the transfer window.
-	if mgr.CR.Status.Members[n].Status == "Up" && isCaptainMember(mgr.CR.Status.Captain, memberName) {
+	if status == "Up" && isCaptainMember(mgr.CR.Status.Captain, memberName) {
 		window := nextCaptainTransferWindow(mgr.CR.Status.CaptainTransfer, memberName, time.Now())
 		if time.Now().Unix()-*window.StartTimestamp < captainTransferTimeoutSeconds {
 			mgr.CR.Status.CaptainTransfer = window
@@ -309,18 +344,37 @@ func (mgr *PodManager) PrepareRecycle(ctx context.Context, n int32) (bool, error
 		}
 	}
 
-	switch mgr.CR.Status.Members[n].Status {
-	case "Up":
+	if status == "Up" {
 		// Clear any stale timer from a prior recycle episode before starting a new one.
 		// This handles the case where a timeout-forced recycle left a non-zero timestamp
 		// that was never cleared by FinishRecycle (e.g. a new revision arrived before
 		// the pod returned to Up and FinishRecycle was skipped).
 		mgr.clearDetentionTimer(memberName)
+		mgr.CR.Status.Members[n].CurrentOperation = enterpriseApi.MemberOperationDetaining
+		mgr.CR.Status.Members[n].OperationStartTimestamp = time.Now().Unix()
+	}
+	if mgr.ClientRouting != nil && (status == "Up" || status == "ManualDetention") {
+		pod, err := mgr.clientRoutingPod(ctx, memberName)
+		if err != nil || pod == nil {
+			return false, err
+		}
+		// Routing reconciliation enrolls new members and withdraws members
+		// already in detention. Wait for its write to reach the Pod cache.
+		serving := pod.Labels[ClientServingLabel]
+		if serving == "" || (status == "ManualDetention" && serving != clientWithdrawn) {
+			return false, nil
+		}
+		withdrawn, err := mgr.withdrawClientEndpoint(ctx, pod)
+		if err != nil || !withdrawn {
+			return false, err
+		}
+	}
+
+	switch status {
+	case "Up":
 		// Do not restore preferred_captain before removal: the member could reclaim captaincy.
 		// Restart configuration owns any later preference assignment.
 		c := mgr.getClient(ctx, n)
-		mgr.CR.Status.Members[n].CurrentOperation = enterpriseApi.MemberOperationDetaining
-		mgr.CR.Status.Members[n].OperationStartTimestamp = time.Now().Unix()
 		// Detain search head
 		logger.InfoContext(ctx, "detaining SearchHeadCluster member", "memberName", memberName)
 
@@ -445,6 +499,19 @@ func (mgr *PodManager) FinishRecycle(ctx context.Context, n int32) (bool, error)
 		// not in detention; clear any stale timer fields left by a timeout-forced recycle
 		mgr.clearDetentionTimer(memberName)
 		mgr.clearCaptainTransferWindow(memberName)
+		if mgr.ClientRouting != nil {
+			pod, err := mgr.clientRoutingPod(ctx, memberName)
+			if err != nil || pod == nil || !podReady(pod) {
+				return false, err
+			}
+			if pod.Labels[ClientServingLabel] == "" {
+				// A newly Up Pod is enrolled by routing reconciliation.
+				return false, nil
+			}
+			if err := mgr.setClientServing(ctx, pod, clientServing); err != nil {
+				return false, err
+			}
+		}
 		return true, nil
 
 	case "ManualDetention":
@@ -539,6 +606,10 @@ var GetSearchHeadCaptainInfo = func(ctx context.Context, mgr *PodManager, n int3
 
 // updateStatus for PodManager uses the REST API to update the status for a SearcHead custom resource
 func (mgr *PodManager) UpdateStatus(ctx context.Context, statefulSet *appsv1.StatefulSet) error {
+	if mgr.ClientRouting != nil {
+		mgr.clientRoutingStatefulSet = statefulSet
+		mgr.clientRoutingPodUID = make(map[string]types.UID)
+	}
 	// populate members status using REST API to get search head cluster member info
 	previousCaptain := mgr.CR.Status.Captain
 	previousCaptainReady := mgr.CR.Status.CaptainReady
@@ -576,6 +647,12 @@ func (mgr *PodManager) UpdateStatus(ctx context.Context, statefulSet *appsv1.Sta
 	for n := int32(0); n < statefulSet.Status.Replicas; n++ {
 		memberName := splutil.GetSplunkStatefulsetPodName(splcommon.SplunkSearchHead, mgr.CR.GetName(), n)
 		memberStatus := enterpriseApi.SearchHeadClusterMemberStatus{Name: memberName}
+		var pod corev1.Pod
+		podKey := client.ObjectKey{Namespace: mgr.CR.GetNamespace(), Name: memberName}
+		podErr := mgr.Client.Get(ctx, podKey, &pod)
+		if mgr.ClientRouting != nil && podErr == nil {
+			mgr.clientRoutingPodUID[memberName] = pod.UID
+		}
 		memberInfo, err := GetSearchHeadClusterMemberInfo(ctx, mgr, n)
 		if err == nil {
 			memberStatus.Status = memberInfo.Status
@@ -591,9 +668,7 @@ func (mgr *PodManager) UpdateStatus(ctx context.Context, statefulSet *appsv1.Sta
 		// can detect when a replacement pod enters ManualDetention with a new revision.
 		// Preserve the last known non-empty revision when the pod read fails or the label is
 		// transiently absent; a transient miss must not reset the detention timer.
-		var pod corev1.Pod
-		podKey := client.ObjectKey{Namespace: mgr.CR.GetNamespace(), Name: memberName}
-		if podErr := mgr.Client.Get(ctx, podKey, &pod); podErr == nil {
+		if podErr == nil {
 			if rev := pod.GetLabels()["controller-revision-hash"]; rev != "" {
 				memberStatus.PodRevision = rev
 				if previous := previousPodRevisions[memberName]; previous != "" && previous != rev {

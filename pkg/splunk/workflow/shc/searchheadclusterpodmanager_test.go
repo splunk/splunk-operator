@@ -2251,3 +2251,61 @@ func TestUpdateStatus_TotalOutageClearsCaptainWithoutTouchingMembers(t *testing.
 		t.Errorf("expected last-known Members preserved through a transient outage, got %+v, want %+v", cr.Status.Members, members)
 	}
 }
+
+func TestUpdateChecksPodFailuresWhileAdoptingClientService(t *testing.T) {
+	tests := []struct {
+		reason string
+		phase  enterpriseApi.Phase
+	}{
+		{reason: "ImagePullBackOff", phase: enterpriseApi.PhaseError},
+		{reason: "ContainerCreating", phase: enterpriseApi.PhasePending},
+	}
+	for _, tc := range tests {
+		t.Run(tc.reason, func(t *testing.T) {
+			ctx := context.Background()
+			cr := newTestSHCCR("", 0, 0)
+			labels := map[string]string{"app": "test-shc"}
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "splunk-test-shc-search-head", Namespace: cr.Namespace},
+				Spec: appsv1.StatefulSetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+				},
+			}
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "splunk-test-shc-search-head-service", Namespace: cr.Namespace},
+				Spec:       corev1.ServiceSpec{Selector: labels},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: sts.Name + "-0", Namespace: cr.Namespace, Labels: labels},
+				Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "splunk",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: tc.reason}},
+				}}},
+			}
+			scheme := pkgruntime.NewScheme()
+			utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+			c := newFakeClientBuilder(scheme).WithObjects(service, pod).Build()
+			ops := defaultOperations
+			ops.ApplyStatefulSet = func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet) (enterpriseApi.Phase, error) {
+				return enterpriseApi.PhaseReady, nil
+			}
+			mgr := &PodManager{
+				Client:        c,
+				CR:            cr,
+				Operations:    &ops,
+				ClientRouting: &ClientRouting{Service: service},
+			}
+			phase, err := mgr.Update(ctx, c, sts, 3)
+			if phase != tc.phase {
+				t.Fatalf("got phase %q and error %v, want %q", phase, err, tc.phase)
+			}
+			if tc.phase == enterpriseApi.PhaseError {
+				if err == nil || !strings.Contains(err.Error(), tc.reason) {
+					t.Errorf("expected terminal error containing %q, got %v", tc.reason, err)
+				}
+			} else if err != nil {
+				t.Errorf("expected normal pending reconciliation, got %v", err)
+			}
+		})
+	}
+}

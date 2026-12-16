@@ -507,7 +507,6 @@ spec:
           - ""
           resources:
           - configmaps
-          - endpoints
           - events
           - persistentvolumeclaims
           - pods
@@ -605,6 +604,14 @@ spec:
           resources:
           - clusterissuers
           - issuers
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - discovery.k8s.io
+          resources:
+          - endpointslices
           verbs:
           - get
           - list
@@ -951,12 +958,8 @@ spec:
           - leases
           verbs:
           - get
-          - list
-          - watch
           - create
           - update
-          - patch
-          - delete
         - apiGroups:
           - ""
           resources:

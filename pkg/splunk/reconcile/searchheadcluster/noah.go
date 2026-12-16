@@ -23,6 +23,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -179,17 +180,9 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 
 	noahSpec := runtime.Spec()
 
-	services := []struct {
-		instanceType splcommon.InstanceType
-		headless     bool
-	}{
-		{instanceType: splcommon.SplunkSearchHead, headless: true},
-		{instanceType: splcommon.SplunkSearchHead, headless: false},
-	}
-	for _, service := range services {
-		if err := k8sops.ApplyService(ctx, client, resources.GetSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, service.instanceType, service.headless)); err != nil {
-			return enterpriseApi.PhaseError, deployerPhase, nil, fmt.Errorf("apply Noah %s service (headless=%t): %w", service.instanceType, service.headless, err)
-		}
+	headlessService := resources.GetSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, splcommon.SplunkSearchHead, true)
+	if err := k8sops.ApplyService(ctx, client, headlessService); err != nil {
+		return enterpriseApi.PhaseError, deployerPhase, nil, fmt.Errorf("apply Noah search-head headless Service: %w", err)
 	}
 	namespaceScopedSecret, err := k8sops.ApplySplunkConfig(ctx, client, cr, cr.Spec.CommonSplunkSpec, splcommon.SplunkSearchHead)
 	if err != nil {
@@ -225,6 +218,7 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 	if err != nil {
 		return enterpriseApi.PhaseError, deployerPhase, nil, fmt.Errorf("build Noah search-head StatefulSet: %w", err)
 	}
+	delete(searchHeadStatefulSet.Spec.Template.Labels, shcworkflow.ClientServingLabel)
 	// getSearchHeadEnv unconditionally points SPLUNK_DEPLOYER_URL at the
 	// deployer's Service, which doesn't exist for Noah (no deployer). Drop
 	// it entirely instead of pointing it anywhere: splunk-ansible no longer
@@ -267,6 +261,19 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 		UpdateStatefulSetPods:           k8sops.UpdateStatefulSetPods,
 		ApplySecret:                     k8sops.ApplySecret,
 	})
+	clientService := resources.GetSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, splcommon.SplunkSearchHead, false)
+	if clientService.Spec.Type == corev1.ServiceTypeExternalName {
+		if err := k8sops.ApplyService(ctx, client, clientService); err != nil {
+			return enterpriseApi.PhaseError, deployerPhase, nil, fmt.Errorf("apply Noah search-head ExternalName Service: %w", err)
+		}
+	} else {
+		searchHeadManager.ClientRouting = &shcworkflow.ClientRouting{
+			Service:              clientService,
+			ApplyService:         k8sops.ApplyService,
+			PatchPodLabel:        k8sops.PatchPodLabel,
+			PatchServiceSelector: k8sops.PatchServiceSelector,
+		}
+	}
 	searchHeadPhase, err := searchHeadManager.Update(ctx, client, searchHeadStatefulSet, cr.Spec.Replicas)
 	if err != nil {
 		return enterpriseApi.PhaseError, deployerPhase, searchHeadStatefulSet, fmt.Errorf("apply Noah search-head StatefulSet: %w", err)

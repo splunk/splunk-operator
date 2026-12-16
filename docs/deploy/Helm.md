@@ -105,15 +105,17 @@ helm upgrade -f new_values.yaml <RELEASE_NAME> splunk/splunk-operator -n <RELEAS
 
 ### PostgreSQL backend controllers
 
-The pinned CNPG controller is **installed by default**. Barman remains opt-in
-because it requires cert-manager. Their switches are independent of shared
+The pinned CNPG controller is **opt-in** while its controller resource budget
+is being validated. Barman is also opt-in and requires cert-manager.
+Their switches are independent of shared
 PostgreSQL/KVService provisioning, which stays off by default. To enable SOK's
-PostgreSQL controller and bundle Barman:
+PostgreSQL controller and bundle CNPG and Barman:
 
 ```yaml
 splunkOperator:
   featureGates:
     PostgresController: true
+cloudnative-pg: {enabled: true}
 plugin-barman-cloud: {enabled: true}
 ```
 
@@ -169,6 +171,9 @@ Explicit `false` values remain opt-outs on upgrade. `--reuse-values` can retain 
 defaults; `--reset-then-reuse-values` applies new defaults then prior user values,
 preserving explicit opt-outs. Review `helm get values` and pass intended switches
 without resetting unrelated settings. Missing boolean switches fail with a hint.
+Existing installations using bundled CNPG must explicitly retain
+`cloudnative-pg.enabled=true` when upgrading to these opt-in defaults. Disabling
+the controller requires a deliberate management handoff as described below.
 
 Dependency opt-outs remove controllers while retaining CRDs through
 `helm.sh/resource-policy: keep`, shared PostgreSQL/KVService and database data.
