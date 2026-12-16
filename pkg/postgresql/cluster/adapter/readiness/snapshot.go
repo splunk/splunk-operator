@@ -39,8 +39,9 @@ type readinessSnapshotClient struct {
 	client.Client
 	reader       client.Reader
 	parentKey    client.ObjectKey
-	checks       []func(context.Context) bool
+	checks       []func(context.Context) (bool, error)
 	dependencies map[string]bool
+	onDependency func(string)
 }
 
 func newReadinessSnapshotClient(c client.Client, reader client.Reader) *readinessSnapshotClient {
@@ -51,20 +52,23 @@ func readinessDependency(obj client.Object) string {
 }
 
 func (c *readinessSnapshotClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	err := c.reader.Get(ctx, key, obj, opts...)
 	dependency := fmt.Sprintf("%T/%s/%s", obj, key.Namespace, key.Name)
-	c.dependencies[dependency] = true
+	c.trackDependency(dependency)
+	err := c.reader.Get(ctx, key, obj, opts...)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	expected := readinessDependencyInputs(obj)
-	c.checks = append(c.checks, func(ctx context.Context) bool {
+	c.checks = append(c.checks, func(ctx context.Context) (bool, error) {
 		fresh := expected.DeepCopyObject().(client.Object)
 		observedErr := c.reader.Get(ctx, key, fresh, opts...)
-		if apierrors.IsNotFound(err) {
-			return apierrors.IsNotFound(observedErr)
+		if observedErr != nil && !apierrors.IsNotFound(observedErr) {
+			return false, observedErr
 		}
-		return observedErr == nil && equality.Semantic.DeepEqual(expected, readinessDependencyInputs(fresh))
+		if apierrors.IsNotFound(err) {
+			return apierrors.IsNotFound(observedErr), nil
+		}
+		return observedErr == nil && equality.Semantic.DeepEqual(expected, readinessDependencyInputs(fresh)), nil
 	})
 	return err
 }
@@ -73,28 +77,35 @@ func (c *readinessSnapshotClient) List(ctx context.Context, list client.ObjectLi
 		return err
 	}
 	expected := list.DeepCopyObject().(client.ObjectList)
-	c.checks = append(c.checks, func(ctx context.Context) bool {
+	c.checks = append(c.checks, func(ctx context.Context) (bool, error) {
 		fresh := expected.DeepCopyObject().(client.ObjectList)
 		if err := c.reader.List(ctx, fresh, opts...); err != nil {
-			return false
+			return false, err
 		}
 		before, err := c.listInputs(expected)
 		if err != nil {
-			return false
+			return false, err
 		}
 		after, err := c.listInputs(fresh)
 		if err != nil {
-			return false
+			return false, err
 		}
-		return equality.Semantic.DeepEqual(before, after)
+		return equality.Semantic.DeepEqual(before, after), nil
 	})
 	items, _ := meta.ExtractList(list)
 	for _, item := range items {
 		if obj, ok := item.(client.Object); ok {
-			c.dependencies[readinessDependency(obj)] = true
+			c.trackDependency(readinessDependency(obj))
 		}
 	}
 	return nil
+}
+
+func (c *readinessSnapshotClient) trackDependency(dependency string) {
+	c.dependencies[dependency] = true
+	if c.onDependency != nil {
+		c.onDependency(dependency)
+	}
 }
 
 // Lists are sets; collection resource versions and unrelated database parents
@@ -118,24 +129,30 @@ func (c *readinessSnapshotClient) listInputs(list client.ObjectList) (map[string
 	return result, nil
 }
 
-func (c *readinessSnapshotClient) current(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		return false
+func (c *readinessSnapshotClient) current(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	for _, check := range c.checks {
-		if !check(ctx) {
-			return false
+		current, err := check(ctx)
+		if err != nil || !current {
+			return current, err
 		}
 	}
-	return ctx.Err() == nil
+	return ctx.Err() == nil, ctx.Err()
 }
 
-// parentReadinessInputs excludes only this controller's status ownership.
+// parentReadinessInputs retains configuration, operational eligibility, source
+// identity and lifecycle ownership, excluding scheduling/status bookkeeping.
 func parentReadinessInputs(parent *platformv1alpha1.PostgresCluster) *platformv1alpha1.PostgresCluster {
 	result := parent.DeepCopy()
-	result.Status.BlueGreenReadiness = nil
-	result.ResourceVersion = ""
-	result.ManagedFields = nil
+	result.TypeMeta = metav1.TypeMeta{}
+	result.ObjectMeta = metav1.ObjectMeta{Name: parent.Name, Namespace: parent.Namespace, UID: parent.UID, Generation: parent.Generation, DeletionTimestamp: parent.DeletionTimestamp.DeepCopy()}
+	status := result.Status
+	result.Status = platformv1alpha1.PostgresClusterStatus{Phase: status.Phase, ObservedGeneration: status.ObservedGeneration, ProvisionerRef: status.ProvisionerRef, PostgresMajorUpgradeStatus: status.PostgresMajorUpgradeStatus}
+	if condition := meta.FindStatusCondition(status.Conditions, "Ready"); condition != nil {
+		result.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: condition.Status, ObservedGeneration: condition.ObservedGeneration}}
+	}
 	return result
 }
 
@@ -144,6 +161,9 @@ func parentReadinessInputs(parent *platformv1alpha1.PostgresCluster) *platformv1
 func readinessDependencyInputs(obj client.Object) client.Object {
 	if obj == nil {
 		return nil
+	}
+	if parent, ok := obj.(*platformv1alpha1.PostgresCluster); ok {
+		return parentReadinessInputs(parent)
 	}
 	normalized := obj.DeepCopyObject().(client.Object)
 	normalized.SetResourceVersion("")

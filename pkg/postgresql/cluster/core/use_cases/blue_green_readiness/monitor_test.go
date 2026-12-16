@@ -22,6 +22,8 @@ import (
 	"time"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -128,4 +130,96 @@ func TestMonitorDeletionSkipsInspectionAndMissingInspectorIsCompletedUnknown(t *
 	if result.State != "Unknown" || result.LastCheckedAt == nil || result.ValidUntil == nil || delay != Interval {
 		t.Error("unavailable attempt was not timestamped and scheduled")
 	}
+}
+
+func TestSuspendedMonitorPreservesExpiredObservationAcrossClockAdvance(t *testing.T) {
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	expired := metav1.NewTime(now.Add(-time.Minute))
+	checked := metav1.NewTime(now.Add(-2 * time.Minute))
+	parent := &platformv1alpha1.PostgresCluster{Status: platformv1alpha1.PostgresClusterStatus{
+		PostgresMajorUpgradeStatus: []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}},
+		BlueGreenReadiness:         &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Unknown", Reason: "UpgradeInProgress", Message: "Upgrade, recovery or cleanup work owns this environment.", LastCheckedAt: &checked, ValidUntil: &expired},
+	}}
+	inspector := &countInspector{}
+	monitor := NewMonitor(inspector, func() time.Time { return now })
+	first, _ := monitor.Observe(t.Context(), parent)
+	if !first.ValidUntil.Equal(&expired) {
+		t.Error("suspension extended an already-expired observation")
+	}
+	parent.Status.BlueGreenReadiness = first
+	now = now.Add(time.Minute)
+	second, _ := monitor.Observe(t.Context(), parent)
+	if !first.ValidUntil.Equal(second.ValidUntil) || !second.LastCheckedAt.Equal(&checked) || inspector.calls != 0 {
+		t.Error("unchanged suspension moved expiry/completion or repeated SQL")
+	}
+}
+
+func TestInvalidationPreservesCompletedMetadataAndNeverExtendsExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	for _, offset := range []time.Duration{-time.Minute, 0, time.Minute} {
+		t.Run(offset.String(), func(t *testing.T) {
+			previous := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18", LastCheckedAt: new(metav1.NewTime(now.Add(-time.Minute))), ValidUntil: new(metav1.NewTime(now.Add(offset)))}
+			original := previous.DeepCopy()
+			result := Invalidate(previous, now, "InputsChanged", "Fixture inputs changed.")
+			assert.Equal(t, original, previous, "invalidation must not mutate immutable observation evidence")
+			assert.Equal(t, original.LastCheckedAt, result.LastCheckedAt)
+			assert.Equal(t, original.SourceVersion, result.SourceVersion)
+			assert.Equal(t, original.TargetVersion, result.TargetVersion)
+			assert.True(t, result.ValidUntil.Time.Equal(minTime(original.ValidUntil.Time, now)))
+			assert.Equal(t, result, Invalidate(result, now.Add(time.Minute), result.Reason, result.Message))
+		})
+	}
+	result := Invalidate(nil, now, "InputsChanged", "Fixture inputs changed.")
+	assert.Nil(t, result.LastCheckedAt)
+	assert.True(t, result.ValidUntil.Time.Equal(now))
+}
+
+func TestNewestCompletedStatusWinsOverSuspensionOnlyMetadata(t *testing.T) {
+	completed := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18", LastCheckedAt: new(metav1.NewTime(time.Now()))}
+	suspended := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Unknown", Reason: "UpgradeInProgress"}
+	for _, previous := range []*platformv1alpha1.PostgresBlueGreenReadinessStatus{nil, suspended} {
+		for _, reversed := range []bool{false, true} {
+			a, b := previous, completed
+			if reversed {
+				a, b = b, a
+			}
+			result := MostRecentStatus(a, b)
+			require.NotNil(t, result)
+			assert.Equal(t, completed, result)
+			assert.NotSame(t, completed, result)
+		}
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func TestSameCompletionPreservesWithdrawalAndPrecisionButNewCompletionReplacesIt(t *testing.T) {
+	checked := time.Date(2026, 12, 16, 0, 0, 0, 250000000, time.UTC)
+	ready := &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18", LastCheckedAt: new(metav1.NewTime(checked)), ValidUntil: new(metav1.NewTime(checked.Add(Interval)))}
+	withdrawn := ready.DeepCopy()
+	withdrawn.State, withdrawn.Reason = "Unknown", "InputsChanged"
+	withdrawn.LastCheckedAt = new(metav1.NewTime(checked.Truncate(time.Second)))
+	withdrawn.ValidUntil = new(metav1.NewTime(checked.Truncate(time.Second)))
+	for _, reversed := range []bool{false, true} {
+		a, b := ready, withdrawn
+		if reversed {
+			a, b = b, a
+		}
+		merged := MostRecentStatus(a, b)
+		assert.Equal(t, "Unknown", merged.State)
+		assert.Equal(t, withdrawn.ValidUntil, merged.ValidUntil)
+		assert.Equal(t, ready.LastCheckedAt, merged.LastCheckedAt, "retain the same completion's in-memory precision for cadence")
+		newCheck := ready.DeepCopy()
+		newCheck.SourceVersion, newCheck.TargetVersion = "18", "19"
+		newCheck.LastCheckedAt = new(metav1.NewTime(checked.Add(Interval)))
+		newCheck.ValidUntil = new(metav1.NewTime(checked.Add(2 * Interval)))
+		assert.Equal(t, newCheck, MostRecentStatus(merged, newCheck), "a genuinely newer check replaces all old observation metadata")
+	}
+	assert.Equal(t, "Ready", ready.State, "merging must not mutate immutable receipts")
+	assert.Equal(t, checked.Truncate(time.Second), withdrawn.LastCheckedAt.Time)
 }

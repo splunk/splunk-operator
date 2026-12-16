@@ -117,6 +117,8 @@ func (p *BlueGreenPreparer) inspectReadOnlySource(ctx context.Context, intent mv
 	return source, databases, checks, err
 }
 
+var errSourceTerminating = errors.New("source CNPG Cluster is terminating")
+
 func (p *BlueGreenPreparer) readySource(ctx context.Context, intent mvutypes.Intent) (*cnpgv1.Cluster, error) {
 	if err := p.validateLogicalSlotSupport(intent); err != nil {
 		return nil, err
@@ -131,6 +133,9 @@ func (p *BlueGreenPreparer) readySource(ctx context.Context, intent mvutypes.Int
 	}
 	if expectedUID != "" && cluster.UID != expectedUID {
 		return nil, fmt.Errorf("%w: source CNPG Cluster %s/%s has UID %q, expected %q", mvutypes.ErrUpgradeFlowFailed, cluster.Namespace, cluster.Name, cluster.UID, expectedUID)
+	}
+	if !cluster.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("%w: %w", mvutypes.ErrUpgradeFlowPending, errSourceTerminating)
 	}
 	if !clusterCnpg.PrimaryReady(cluster) {
 		return nil, fmt.Errorf("%w: source CNPG Cluster is not ready", mvutypes.ErrUpgradeFlowPending)

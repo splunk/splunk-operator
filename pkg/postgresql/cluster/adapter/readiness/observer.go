@@ -18,6 +18,7 @@ package readiness
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -29,7 +30,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -55,6 +55,40 @@ type Observer struct {
 	handled      map[observationIdentity]uint64
 	dependencies map[types.NamespacedName]dependencyReceipt
 	pending      map[types.NamespacedName]*pendingReadinessObservation
+	active       *activeObservation
+}
+
+type activeObservation struct {
+	identity observationIdentity
+	cancel   context.CancelCauseFunc
+}
+
+// observationContext belongs only to the serial advisory worker. Watch callbacks
+// can cancel it without cancelling the poller's manager/deadline control context.
+func (r *Observer) observationContext(ctx context.Context, parent *platformv1alpha1.PostgresCluster) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	active := &activeObservation{identity: identity(parent), cancel: cancel}
+	r.mu.Lock()
+	r.active = active
+	r.mu.Unlock()
+	return ctx, func() {
+		r.mu.Lock()
+		if r.active == active {
+			r.active = nil
+		}
+		r.mu.Unlock()
+		cancel(nil)
+	}
+}
+
+func (r *Observer) cancelOwnedObservation(parent *platformv1alpha1.PostgresCluster) {
+	r.mu.Lock()
+	active := r.active
+	r.mu.Unlock()
+	if active != nil && active.identity == identity(parent) &&
+		(!parent.DeletionTimestamp.IsZero() || mvutypes.ReadinessSuspended(parent)) {
+		active.cancel(readinesscore.ErrObservationSuspended)
+	}
 }
 
 type observationIdentity struct {
@@ -105,7 +139,7 @@ func (r *Observer) retainObservation(pending *pendingReadinessObservation) {
 	r.sequence++
 	pending.id = r.sequence
 	r.pending[key] = pending
-	r.dependencies[key] = dependencyReceipt{uid: pending.parent.UID, inputs: pending.snapshot.dependencies}
+	r.dependencies[key] = dependencyReceipt{uid: pending.parent.UID, inputs: maps.Clone(pending.snapshot.dependencies)}
 }
 
 func (r *Observer) acknowledge(pending *pendingReadinessObservation) {
@@ -132,6 +166,9 @@ func (r *Observer) forget(key types.NamespacedName, uid types.UID) {
 		delete(r.dependencies, key)
 	}
 	id := observationIdentity{key: key, uid: uid}
+	if r.active != nil && r.active.identity == id {
+		r.active.cancel(readinesscore.ErrObservationSuspended)
+	}
 	delete(r.revisions, id)
 	delete(r.handled, id)
 }
@@ -155,6 +192,10 @@ func (r *Observer) revision(parent *platformv1alpha1.PostgresCluster) uint64 {
 func (r *Observer) registerParent(parent *platformv1alpha1.PostgresCluster) uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.registerParentLocked(parent)
+}
+
+func (r *Observer) registerParentLocked(parent *platformv1alpha1.PostgresCluster) uint64 {
 	if r.revisions == nil {
 		r.revisions = make(map[observationIdentity]uint64)
 	}
@@ -168,6 +209,32 @@ func (r *Observer) registerParent(parent *platformv1alpha1.PostgresCluster) uint
 	}
 	r.revisions[id] = revision
 	return revision
+}
+
+// beginObservation retains the preceding input set until this scan completes.
+// It runs only when Monitor invokes the inspector, never for a skipped check.
+func (r *Observer) beginObservation(parent *platformv1alpha1.PostgresCluster) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	revision := r.registerParentLocked(parent)
+	if r.dependencies == nil {
+		r.dependencies = make(map[types.NamespacedName]dependencyReceipt)
+	}
+	key := client.ObjectKeyFromObject(parent)
+	inputs := make(map[string]bool)
+	if previous, ok := r.dependencies[key]; ok && previous.uid == parent.UID {
+		maps.Copy(inputs, previous.inputs)
+	}
+	r.dependencies[key] = dependencyReceipt{uid: parent.UID, inputs: inputs}
+	return revision
+}
+
+func (r *Observer) registerDependency(parent *platformv1alpha1.PostgresCluster, dependency string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if observed, ok := r.dependencies[client.ObjectKeyFromObject(parent)]; ok && observed.uid == parent.UID {
+		observed.inputs[dependency] = true
+	}
 }
 
 func (r *Observer) markInvalid(parent *platformv1alpha1.PostgresCluster) {
@@ -238,7 +305,7 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 		}
 		pending = &pendingReadinessObservation{
 			parent:   parent,
-			result:   invalidatedReadiness(parent.Status.BlueGreenReadiness, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."),
+			result:   readinesscore.Invalidate(parent.Status.BlueGreenReadiness, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."),
 			snapshot: newReadinessSnapshotClient(r.Client, reader), revision: revision,
 		}
 	}
@@ -266,18 +333,6 @@ func advisoryInputsInvalid(parent *platformv1alpha1.PostgresCluster) bool {
 	return status.TargetVersion != "" && mvutypes.NextSupportedMajor(status.SourceVersion) != status.TargetVersion
 }
 
-func invalidatedReadiness(previous *platformv1alpha1.PostgresBlueGreenReadinessStatus, now time.Time, reason, message string) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
-	result := &platformv1alpha1.PostgresBlueGreenReadinessStatus{}
-	if previous != nil {
-		copy := *previous
-		result = &copy
-	}
-	result.State, result.Reason, result.Message = "Unknown", reason, message
-	expiry := metav1.NewTime(now)
-	result.ValidUntil = &expiry
-	return result
-}
-
 func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *pendingReadinessObservation) error {
 	parent, result, snapshot := pending.parent, pending.result, pending.snapshot
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -288,11 +343,12 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		if !fresh.DeletionTimestamp.IsZero() || fresh.UID != parent.UID {
 			return nil
 		}
-		next := result
 		latest := fresh.Status.BlueGreenReadiness
-		newer := latest != nil && latest.LastCheckedAt != nil && result.LastCheckedAt != nil && latest.LastCheckedAt.After(result.LastCheckedAt.Time)
+		newest := readinesscore.MostRecentStatus(result, latest)
+		next := newest
+		newer := readinesscore.NewerCompletion(latest, result)
 		if mvutypes.ReadinessSuspended(fresh) {
-			next = invalidatedReadiness(latest, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
+			next = readinesscore.Invalidate(newest, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
 		} else if newer {
 			// An obsolete mailbox must neither replace newer status nor swallow
 			// a pending invalidation of that newer status.
@@ -300,10 +356,30 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 			if !invalid && !advisoryInputsInvalid(fresh) {
 				return nil
 			}
-			next = invalidatedReadiness(latest, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites.")
-		} else if r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh)) || !snapshot.current(ctx) {
-			next = invalidatedReadiness(result, r.now(), "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established.")
+			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites.")
+		} else if result.State == "Unknown" && result.Reason == "UpgradeInProgress" {
+			// A cancelled observation stays inapplicable after ownership ends.
+			next = readinesscore.Invalidate(newest, r.now(), result.Reason, result.Message)
+		} else {
+			changed := r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh))
+			if !changed {
+				current, err := snapshot.current(ctx)
+				if err != nil {
+					return err
+				}
+				changed = !current
+			}
+			if changed {
+				next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established.")
+			}
 		}
+		if next.State == "Ready" && r.revision(parent) != pending.revision {
+			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established.")
+		}
+		if next.State == "Ready" && (next.ValidUntil == nil || !r.now().Before(next.ValidUntil.Truncate(time.Second))) {
+			next = readinesscore.Invalidate(next, r.now(), "ObservationExpired", "Read-only prerequisite observation expired; the next regular observation will recheck prerequisites.")
+		}
+		next = publicationStatus(next)
 		if equality.Semantic.DeepEqual(fresh.Status.BlueGreenReadiness, next) {
 			return nil
 		}
@@ -315,11 +391,25 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 	})
 }
 
+// publicationStatus compares and sends timestamps at metav1.Time's wire
+// precision. Keep the immutable mailbox's finer completion clock unchanged.
+func publicationStatus(status *platformv1alpha1.PostgresBlueGreenReadinessStatus) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	result := status.DeepCopy()
+	if result.LastCheckedAt != nil {
+		result.LastCheckedAt.Time = result.LastCheckedAt.UTC().Truncate(time.Second)
+	}
+	if result.ValidUntil != nil {
+		result.ValidUntil.Time = result.ValidUntil.UTC().Truncate(time.Second)
+	}
+	return result
+}
+
 // ParentPredicate ignores advisory-only updates to prevent a status feedback loop.
 func (r *Observer) ParentPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			if parent, ok := e.Object.(*platformv1alpha1.PostgresCluster); ok {
+				r.cancelOwnedObservation(parent)
 				r.registerParent(parent)
 				r.schedule(client.ObjectKeyFromObject(parent))
 			}
@@ -342,6 +432,7 @@ func (r *Observer) ParentPredicate() predicate.Predicate {
 			if !ok {
 				return false
 			}
+			r.cancelOwnedObservation(after)
 			changed := !equality.Semantic.DeepEqual(parentReadinessInputs(before), parentReadinessInputs(after))
 			if changed {
 				r.markInvalid(after)
@@ -388,7 +479,7 @@ func (r *Observer) MapDependency(ctx context.Context, obj client.Object) []recon
 		default:
 			r.mu.Lock()
 			known, observed := r.dependencies[key]
-			relevant = !observed || known.inputs[readinessDependency(obj)]
+			relevant = !observed || known.uid != parent.UID || known.inputs[readinessDependency(obj)]
 			r.mu.Unlock()
 		}
 		if relevant {

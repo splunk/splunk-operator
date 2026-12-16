@@ -229,7 +229,7 @@ var _ = Describe("Blue/green readiness independent queue", Label("postgres"), fu
 		parent := &platformv1alpha1.PostgresCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parents[0]), parent)).To(Succeed())
 		checked := parent.Status.BlueGreenReadiness.LastCheckedAt.DeepCopy()
-		parent.Annotations = map[string]string{"test.splunk.com/input": "changed"}
+		parent.Spec.Instances = new(int32(2))
 		Expect(k8sClient.Update(ctx, parent)).To(Succeed())
 		Eventually(func() string {
 			current := &platformv1alpha1.PostgresCluster{}
@@ -261,7 +261,7 @@ var _ = Describe("Blue/green readiness independent queue", Label("postgres"), fu
 		Eventually(stalled, 5*time.Second).Should(BeClosed())
 		invalidated := &platformv1alpha1.PostgresCluster{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(parents[0]), invalidated)).To(Succeed())
-		invalidated.Annotations = map[string]string{"test.splunk.com/while-sql-stalled": "changed"}
+		invalidated.Spec.Instances = new(int32(3))
 		Expect(k8sClient.Update(ctx, invalidated)).To(Succeed())
 		Eventually(func() string {
 			current := &platformv1alpha1.PostgresCluster{}
@@ -274,8 +274,18 @@ var _ = Describe("Blue/green readiness independent queue", Label("postgres"), fu
 		create("recovery", nil)
 		Eventually(recovered, 5*time.Second).Should(Receive(), "ordinary recovery worker must progress while monitor worker is stalled")
 		Expect(count("recovery")).To(BeZero(), "single advisory worker remains occupied until the scan ends")
-		unblock()
-		Eventually(func() int { return count("recovery") }, 5*time.Second).Should(Equal(1))
+		slow := &platformv1alpha1.PostgresCluster{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "slow"}, slow)).To(Succeed())
+		slow.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}}
+		Expect(k8sClient.Status().Update(ctx, slow)).To(Succeed())
+		Eventually(func() int { return count("recovery") }, 5*time.Second).Should(Equal(1), "the actual parent watch cancels owned SQL and frees its worker")
+		Eventually(func() string {
+			current := &platformv1alpha1.PostgresCluster{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(slow), current); err != nil || current.Status.BlueGreenReadiness == nil {
+				return ""
+			}
+			return current.Status.BlueGreenReadiness.Reason
+		}, 5*time.Second).Should(Equal("UpgradeInProgress"))
 
 		writer.fail.Store(true)
 		publication := create("publication", nil)

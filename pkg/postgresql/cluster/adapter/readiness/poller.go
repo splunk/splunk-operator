@@ -47,14 +47,15 @@ type PollerOptions struct {
 // Poller owns a single SQL worker and delivers metadata-only wakeups to the
 // publication controller. All cadence state is private to its serial worker.
 type Poller struct {
-	observer    *Observer
-	options     PollerOptions
-	queue       workqueue.TypedRateLimitingInterface[reconcile.Request]
-	queueMu     sync.Mutex
-	beforeStart map[types.NamespacedName]bool
-	events      chan event.GenericEvent
-	completed   map[types.NamespacedName]completedObservation
-	notified    map[types.NamespacedName]uint64
+	observer     *Observer
+	options      PollerOptions
+	queue        workqueue.TypedRateLimitingInterface[reconcile.Request]
+	queueMu      sync.Mutex
+	beforeStart  map[types.NamespacedName]bool
+	events       chan event.GenericEvent
+	completed    map[types.NamespacedName]completedObservation
+	notified     map[types.NamespacedName]uint64
+	newInspector func(client.Client) readinesscore.Inspector
 }
 
 type completedObservation struct {
@@ -69,7 +70,9 @@ func NewPoller(observer *Observer, options PollerOptions) *Poller {
 	if options.Reader == nil {
 		options.Reader = observer.Client
 	}
-	return &Poller{observer: observer, options: options, events: make(chan event.GenericEvent, 1), completed: make(map[types.NamespacedName]completedObservation), notified: make(map[types.NamespacedName]uint64), beforeStart: make(map[types.NamespacedName]bool)}
+	return &Poller{observer: observer, options: options, events: make(chan event.GenericEvent, 1), completed: make(map[types.NamespacedName]completedObservation), notified: make(map[types.NamespacedName]uint64), beforeStart: make(map[types.NamespacedName]bool), newInspector: func(c client.Client) readinesscore.Inspector {
+		return majorupgradeadapter.NewBlueGreenReadinessInspector(c, observer.IdentityResolver)
+	}}
 }
 
 func (*Poller) NeedLeaderElection() bool { return true }
@@ -220,17 +223,18 @@ func (p *Poller) observe(ctx context.Context, key types.NamespacedName) (time.Du
 		known = false
 	}
 	expected := parent.DeepCopy()
-	if known && previous.status != nil && previous.status.LastCheckedAt != nil && (parent.Status.BlueGreenReadiness == nil || parent.Status.BlueGreenReadiness.LastCheckedAt == nil || previous.status.LastCheckedAt.After(parent.Status.BlueGreenReadiness.LastCheckedAt.Time)) {
-		parent.Status.BlueGreenReadiness = previous.status.DeepCopy()
+	if known {
+		parent.Status.BlueGreenReadiness = readinesscore.MostRecentStatus(parent.Status.BlueGreenReadiness, previous.status)
 	}
 	revision := p.observer.registerParent(expected)
 	snapshot := newReadinessSnapshotClient(p.observer.Client, reader)
 	snapshot.parentKey = key
+	snapshot.onDependency = func(dependency string) { p.observer.registerDependency(expected, dependency) }
 	inspector := p.observer.Inspector
 	if inspector == nil {
-		inspector = majorupgradeadapter.NewBlueGreenReadinessInspector(snapshot, p.observer.IdentityResolver)
+		inspector = p.newInspector(snapshot)
 	}
-	inspector = receiptInspector{Inspector: inspector, snapshot: snapshot}
+	inspector = receiptInspector{Inspector: inspector, snapshot: snapshot, observer: p.observer, onStart: func() { revision = p.observer.beginObservation(expected) }}
 	result, delay := readinesscore.NewMonitor(inspector, p.observer.now).Observe(ctx, parent)
 	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return 0, ctx.Err()
@@ -248,13 +252,32 @@ func (p *Poller) observe(ctx context.Context, key types.NamespacedName) (time.Du
 type receiptInspector struct {
 	readinesscore.Inspector
 	snapshot *readinessSnapshotClient
+	observer *Observer
+	onStart  func()
 }
 
 func (i receiptInspector) Inspect(ctx context.Context, parent *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
-	result := i.Inspector.Inspect(ctx, parent)
-	if !i.snapshot.current(ctx) {
-		result.State, result.Reason, result.Message = "Unknown", "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established."
+	if i.observer != nil {
+		var finish func()
+		ctx, finish = i.observer.observationContext(ctx, parent)
+		defer finish()
 	}
-	// Monitor owns timeout classification and stamps completion after receipts.
+	if i.onStart != nil {
+		i.onStart()
+	}
+	result := i.Inspector.Inspect(ctx, parent)
+	if ctx.Err() == nil && !(result.State == "Unknown" && result.Reason == "UpgradeInProgress") {
+		current, err := i.snapshot.current(ctx)
+		if err != nil {
+			result.State, result.Reason, result.Message = "Unknown", "ObservationUnavailable", "Read-only prerequisite observation could not be completely validated."
+		} else if !current {
+			result.State, result.Reason, result.Message = "Unknown", "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established."
+		}
+	}
+	if errors.Is(context.Cause(ctx), readinesscore.ErrObservationSuspended) {
+		result.State, result.Reason, result.Message = "Unknown", "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment."
+	}
+	// Monitor retains its outer budget context, so a true deadline overrides
+	// child-only ownership cancellation before completion is stamped.
 	return result
 }

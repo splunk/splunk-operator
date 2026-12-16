@@ -41,6 +41,7 @@ func (f readinessInspectFunc) Inspect(ctx context.Context, parent *platformv1alp
 type readinessPatchRaceClient struct {
 	client.Client
 	beforePatch func()
+	afterPatch  func(error) error
 	conflicts   int
 }
 
@@ -61,6 +62,9 @@ func (w *readinessPatchRaceWriter) Patch(ctx context.Context, obj client.Object,
 	err := w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 	if apierrors.IsConflict(err) {
 		w.owner.conflicts++
+	}
+	if w.owner.afterPatch != nil {
+		return w.owner.afterPatch(err)
 	}
 	return err
 }
@@ -165,6 +169,72 @@ var _ = Describe("Blue/green readiness concurrent status publication", Label("po
 		Expect(current.Spec.Instances).To(Equal(new(int32(2))))
 		Expect(current.Status.BlueGreenReadiness.State).To(Equal("Unknown"))
 		Expect(current.Status.BlueGreenReadiness.Reason).To(Equal("InputsChanged"))
+	})
+
+	It("withdraws a completed positive observation that expires during a real conflict retry", func() {
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		completed := r.pendingObservation(key).result.DeepCopy()
+		race := &readinessPatchRaceClient{Client: k8sClient}
+		race.beforePatch = func() {
+			// Only advisory status changes, so the retry must detect expiry
+			// independently of the parent-input invalidation guard.
+			now = completed.ValidUntil.Add(time.Second)
+			ordinary := read()
+			ordinary.Status.BlueGreenReadiness = &platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Unknown", Reason: "ObservationUnavailable"}
+			Expect(k8sClient.Status().Update(ctx, ordinary)).To(Succeed())
+		}
+		r.Client = race
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(race.conflicts).To(Equal(1), "the API server must reject the first stale patch")
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.Reason).To(Equal("ObservationExpired"))
+		Expect(current.LastCheckedAt.Equal(completed.LastCheckedAt)).To(BeTrue())
+		Expect(current.ValidUntil.Equal(completed.ValidUntil)).To(BeTrue())
+	})
+
+	It("preserves API-persisted withdrawal after a committed patch loses its response and ownership ends", func() {
+		now = now.Add(250 * time.Millisecond)
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		pending := r.pendingObservation(key)
+		owned := read()
+		owned.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}}
+		Expect(k8sClient.Status().Update(ctx, owned)).To(Succeed())
+		patches := 0
+		writer := &readinessPatchRaceClient{Client: k8sClient, afterPatch: func(err error) error {
+			if err != nil {
+				return err
+			}
+			patches++
+			if patches == 1 {
+				return apierrors.NewServiceUnavailable("fixture lost response after committed API patch")
+			}
+			return nil
+		}}
+		r.Client = writer
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(r.pendingObservation(key)).To(BeIdenticalTo(pending))
+		withdrawn := read()
+		Expect(withdrawn.Status.BlueGreenReadiness.State).To(Equal("Unknown"))
+		expiry := withdrawn.Status.BlueGreenReadiness.ValidUntil.DeepCopy()
+		// No watch is delivered; persisted withdrawal alone must prevent revival.
+		now = now.Add(time.Minute)
+		withdrawn.Status.PostgresMajorUpgradeStatus = nil
+		Expect(k8sClient.Status().Update(ctx, withdrawn)).To(Succeed())
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.ValidUntil.Equal(expiry)).To(BeTrue())
+		Expect(patches).To(Equal(1), "the committed withdrawal must not be rewritten or revived")
 	})
 
 	It("suspends publication when an upgrade starts during inspection", func() {

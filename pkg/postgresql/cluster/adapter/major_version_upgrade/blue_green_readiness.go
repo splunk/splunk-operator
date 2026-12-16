@@ -27,6 +27,7 @@ import (
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
+	readinesscore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/blue_green_readiness"
 	clusterk8s "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/k8s"
 	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
 	databasecore "github.com/splunk/splunk-operator/pkg/postgresql/database/core"
@@ -102,18 +103,23 @@ func (i *BlueGreenReadinessInspector) Inspect(ctx context.Context, parent *platf
 		result.Reason, result.Message = "TargetImageUnavailable", "Configure a pinned image mapping for the reported next supported target major."
 		return result
 	}
-	p.plan = BlueGreenPreflightPlan{TargetConfiguration: merged.Spec.DeepCopy(), TargetImage: image, WALArchiveConfigured: merged.CNPG != nil && merged.CNPG.Backup != nil && merged.CNPG.Backup.BarmanObjectStore != nil}
+	p.plan = BlueGreenPreflightPlan{TargetConfiguration: merged.Spec.DeepCopy(), TargetImage: image, WALArchiveConfigured: clustercore.WALArchivingConfigured(merged)}
 	if i.newPreflight == nil {
 		return result
 	}
-	p.preflight = i.newPreflight(i.client, parent)
+	p.preflight = readinessSourcePreflight{sourcePreflight: i.newPreflight(i.client, parent), client: i.client, parent: parent}
 	// No imaginary attempt ID or persisted baseline is supplied to inspection.
 	_, databases, _, err := p.inspectReadOnlySource(ctx, mvutypes.Intent{SourcePgVersion: result.SourceVersion, TargetPgVersion: result.TargetVersion}, nil)
 	if err == nil {
 		err = p.baseline().observeApplicationCredentials(ctx, databases)
 	}
 	if err != nil {
-		if detail, ok := errors.AsType[*mvutypes.ActionableFailure](err); ok && detail.Reason == mvutypes.ReasonSourcePrerequisiteFailed {
+		if errors.Is(err, readinesscore.ErrObservationSuspended) {
+			result.Reason, result.Message = "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment."
+			return result
+		} else if errors.Is(err, errSourceTerminating) {
+			return result
+		} else if detail, ok := errors.AsType[*mvutypes.ActionableFailure](err); ok && detail.Reason == mvutypes.ReasonSourcePrerequisiteFailed {
 			result.State, result.Reason, result.Message = "NotReady", detail.Reason, safeReadinessMessage(detail.Message)
 		} else if detail, ok := errors.AsType[*verifiedPrerequisiteError](err); ok {
 			result.State, result.Reason, result.Message = "NotReady", mvutypes.ReasonSourcePrerequisiteFailed, safeReadinessMessage(detail.message)
@@ -126,6 +132,34 @@ func (i *BlueGreenReadinessInspector) Inspect(ctx context.Context, parent *platf
 	}
 	result.State, result.Reason, result.Message = "Ready", "PrerequisitesPassed", "Shared current read-only prerequisites passed for the reported source and target majors; a live upgrade rechecks them."
 	return result
+}
+
+// readinessSourcePreflight checks ownership after plan/network/inventory reads,
+// immediately before the advisory enters the shared SQL capability.
+type readinessSourcePreflight struct {
+	sourcePreflight
+	client client.Client
+	parent *platformv1alpha1.PostgresCluster
+}
+
+func (p readinessSourcePreflight) Inspect(ctx context.Context, source *cnpgv1.Cluster, databases []declaredDatabase, attempt string) ([]databasePreflight, error) {
+	current := &platformv1alpha1.PostgresCluster{}
+	if err := p.client.Get(ctx, client.ObjectKeyFromObject(p.parent), current); err != nil {
+		return nil, err
+	}
+	if current.UID != p.parent.UID || !current.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("observation parent identity is no longer current")
+	}
+	if mvutypes.ReadinessSuspended(current) {
+		return nil, readinesscore.ErrObservationSuspended
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.sourcePreflight == nil {
+		return nil, fmt.Errorf("source inspection is unavailable")
+	}
+	return p.sourcePreflight.Inspect(ctx, source, databases, attempt)
 }
 
 func safeReadinessMessage(message string) string {

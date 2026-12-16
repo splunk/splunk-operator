@@ -18,6 +18,7 @@ package readiness
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -27,6 +28,9 @@ import (
 
 const Interval = 15 * time.Minute
 const ObservationTimeout = 30 * time.Second
+
+// ErrObservationSuspended cancels advisory work when lifecycle work takes ownership.
+var ErrObservationSuspended = errors.New("lifecycle work owns the observation environment")
 
 type Inspector interface {
 	Inspect(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus
@@ -51,17 +55,7 @@ func (m *Monitor) Observe(ctx context.Context, parent *platformv1alpha1.Postgres
 		return nil, 0
 	}
 	if mvutypes.ReadinessSuspended(parent) {
-		result := parent.Status.BlueGreenReadiness
-		if result == nil {
-			result = &platformv1alpha1.PostgresBlueGreenReadinessStatus{}
-		} else {
-			copy := *result
-			result = &copy
-		}
-		result.State, result.Reason, result.Message = "Unknown", "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment."
-		now := metav1.NewTime(m.now())
-		result.ValidUntil = &now
-		return result, Interval
+		return Invalidate(parent.Status.BlueGreenReadiness, m.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment."), Interval
 	}
 	if delay := Delay(parent, m.now()); delay > 0 {
 		return nil, delay
@@ -80,6 +74,52 @@ func (m *Monitor) Observe(ctx context.Context, parent *platformv1alpha1.Postgres
 	result.LastCheckedAt, result.ValidUntil = &checked, &expiry
 	result.ObservedGeneration = new(parent.Generation)
 	return &result, Interval
+}
+
+// Invalidate withdraws applicability without moving completion or extending expiry.
+func Invalidate(previous *platformv1alpha1.PostgresBlueGreenReadinessStatus, now time.Time, reason, message string) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	result := previous.DeepCopy()
+	if result == nil {
+		result = &platformv1alpha1.PostgresBlueGreenReadinessStatus{}
+	}
+	result.State, result.Reason, result.Message = "Unknown", reason, message
+	if result.ValidUntil == nil || result.ValidUntil.After(now) {
+		result.ValidUntil = new(metav1.NewTime(now))
+	}
+	return result
+}
+
+// NewerCompletion compares persisted completion identities. metav1.Time stores
+// whole seconds; the regular cadence prevents distinct same-second checks.
+func NewerCompletion(candidate, previous *platformv1alpha1.PostgresBlueGreenReadinessStatus) bool {
+	return candidate != nil && candidate.LastCheckedAt != nil && (previous == nil || previous.LastCheckedAt == nil || candidate.LastCheckedAt.Truncate(time.Second).After(previous.LastCheckedAt.Truncate(time.Second)))
+}
+
+// MostRecentStatus retains the newest check's metadata. Copies of the same
+// completion preserve withdrawal and the earliest expiry, even after a lost
+// API response leaves a positive receipt pending in memory.
+func MostRecentStatus(previous, candidate *platformv1alpha1.PostgresBlueGreenReadinessStatus) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	if previous == nil || NewerCompletion(candidate, previous) {
+		return candidate.DeepCopy()
+	}
+	if candidate == nil || NewerCompletion(previous, candidate) || previous.LastCheckedAt == nil || candidate.LastCheckedAt == nil {
+		return previous.DeepCopy()
+	}
+	result := previous.DeepCopy()
+	if candidate.State == "Unknown" || result.State == "Ready" && candidate.State != "Ready" {
+		result = candidate.DeepCopy()
+	}
+	for _, observed := range []*platformv1alpha1.PostgresBlueGreenReadinessStatus{previous, candidate} {
+		// Keep subsecond completion precision for the in-process cadence; only
+		// publication rounds it to the API's representation.
+		if observed.LastCheckedAt.After(result.LastCheckedAt.Time) {
+			result.LastCheckedAt = observed.LastCheckedAt.DeepCopy()
+		}
+		if observed.ValidUntil != nil && (result.ValidUntil == nil || observed.ValidUntil.Before(result.ValidUntil)) {
+			result.ValidUntil = observed.ValidUntil.DeepCopy()
+		}
+	}
+	return result
 }
 
 func Delay(parent *platformv1alpha1.PostgresCluster, now time.Time) time.Duration {

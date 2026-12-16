@@ -69,7 +69,7 @@ func readinessInspectorFixture(t *testing.T) (*platformv1alpha1.PostgresCluster,
 	require.NoError(t, networkingv1.AddToScheme(scheme))
 	parent := &platformv1alpha1.PostgresCluster{Name: "orders", Namespace: "default", UID: "parent", Generation: 7, Spec: platformv1alpha1.PostgresClusterSpec{Class: "class", Images: pgfixture.Images()}, Status: platformv1alpha1.PostgresClusterStatus{Phase: new("Ready"), ObservedGeneration: new(int64(7)), Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 7}}, ProvisionerRef: &corev1.ObjectReference{Name: "current-green", UID: "current"}}}
 	source := &cnpgv1.Cluster{Name: "current-green", Namespace: "default", UID: "current", Spec: cnpgv1.ClusterSpec{Instances: 3, SuperuserSecret: &cnpgv1.LocalObjectReference{Name: "superuser"}, StorageConfiguration: cnpgv1.StorageConfiguration{Size: "10Gi"}}, Status: cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy, Instances: 3, ReadyInstances: 3, CurrentPrimary: "green-1", InstancesStatus: map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {"green-1", "green-2", "green-3"}}, PGDataImageInfo: &cnpgv1.ImageInfo{MajorVersion: 17}, Certificates: cnpgv1.CertificatesStatus{ServerCASecret: "server-ca"}}}
-	class := &platformv1alpha1.PostgresClusterClass{Name: "class", Spec: platformv1alpha1.PostgresClusterClassSpec{Config: &platformv1alpha1.PostgresClusterClassConfig{Storage: new(resource.MustParse("10Gi")), Instances: new(int32(3))}, CNPG: &platformv1alpha1.CNPGConfig{Backup: &platformv1alpha1.CNPGBackupConfig{BarmanObjectStore: &platformv1alpha1.CNPGBarmanObjectStoreConfig{}}}}}
+	class := &platformv1alpha1.PostgresClusterClass{Name: "class", Spec: platformv1alpha1.PostgresClusterClassSpec{Config: &platformv1alpha1.PostgresClusterClassConfig{Storage: new(resource.MustParse("10Gi")), Instances: new(int32(3)), Backup: &platformv1alpha1.BackupConfig{Enabled: new(true)}}, CNPG: &platformv1alpha1.CNPGConfig{Backup: &platformv1alpha1.CNPGBackupConfig{BarmanObjectStore: &platformv1alpha1.CNPGBarmanObjectStoreConfig{}}}}}
 	database := &platformv1alpha1.PostgresDatabase{Name: "db", Namespace: "default", UID: "db-owner", Spec: platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: "orders"}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "app"}}}, Status: platformv1alpha1.PostgresDatabaseStatus{Databases: []platformv1alpha1.DatabaseInfo{{Name: "app", AdminUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "app-admin"}, Key: "password"}, RWUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "app-rw"}, Key: "password"}}}}}
 	objects := []client.Object{parent, source, class, database, &corev1.Pod{Name: "green-1", Namespace: "default", Labels: map[string]string{"cnpg.io/cluster": "current-green"}}}
 	for _, name := range []string{"superuser", "server-ca", "app-admin", "app-rw"} {
@@ -118,23 +118,25 @@ func TestReadinessInspectorUsesAuthorityAndCompleteSharedChecksWithoutAnAttempt(
 }
 
 func TestReadinessInspectorRejectsTerminatingSource(t *testing.T) {
-	for _, terminating := range []bool{false, true} {
-		t.Run(fmt.Sprintf("terminating=%t", terminating), func(t *testing.T) {
+	for _, terminatingRead := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("terminatingRead=%d", terminatingRead), func(t *testing.T) {
 			parent, c, inspector, preflight := readinessInspectorFixture(t)
+			reads := 0
 			inspector.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
 				if source, ok := obj.(*cnpgv1.Cluster); ok {
+					reads++
 					source.Finalizers = []string{"test.splunk.com/hold"}
-					if terminating {
+					if terminatingRead > 0 && reads >= terminatingRead {
 						source.DeletionTimestamp = new(metav1.Now())
 					}
 				}
 				return nil
 			}})
 			result := inspector.Inspect(t.Context(), parent)
-			if terminating {
+			if terminatingRead > 0 {
 				require.Equal(t, "Unknown", result.State)
 				require.Equal(t, "ObservationUnavailable", result.Reason)
 				require.Zero(t, preflight.calls, "a terminating source must be rejected before SQL inspection")
@@ -144,6 +146,23 @@ func TestReadinessInspectorRejectsTerminatingSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedSourcePreflightWaitsForTerminatingProvider(t *testing.T) {
+	parent, c, _, _ := readinessInspectorFixture(t)
+	reader := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if source, ok := obj.(*cnpgv1.Cluster); ok {
+			source.DeletionTimestamp = new(metav1.Now())
+		}
+		return nil
+	}})
+	preparer := NewBlueGreenPreparer(reader, client.ObjectKeyFromObject(parent), parent, identityadapter.NewIdentityResolver(), BlueGreenPreflightPlan{})
+	_, err := preparer.readySource(t.Context(), mvutypes.Intent{SourcePgVersion: "17", TargetPgVersion: "18"})
+	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowPending)
+	require.NotErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
 }
 
 func TestReadinessInspectorDistinguishesVerifiedBlockersFromUnavailableObservations(t *testing.T) {

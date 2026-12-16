@@ -316,7 +316,7 @@ func nativeReadinessFixture(t *testing.T) (*platformv1alpha1.PostgresCluster, *B
 			Certificates:    cnpgv1.CertificatesStatus{ServerCASecret: "orders-ca"}},
 	}
 	class := &platformv1alpha1.PostgresClusterClass{Name: "readiness", Spec: platformv1alpha1.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io",
-		Config: &platformv1alpha1.PostgresClusterClassConfig{Instances: new(int32(1)), Storage: new(resource.MustParse("10Gi")), PostgresVersion: new("17")},
+		Config: &platformv1alpha1.PostgresClusterClassConfig{Instances: new(int32(1)), Storage: new(resource.MustParse("10Gi")), PostgresVersion: new("17"), Backup: &platformv1alpha1.BackupConfig{Enabled: new(true)}},
 		CNPG:   &platformv1alpha1.CNPGConfig{Backup: &platformv1alpha1.CNPGBackupConfig{BarmanObjectStore: &platformv1alpha1.CNPGBarmanObjectStoreConfig{DestinationPath: "s3://fixture"}}}},
 	}
 	database := &platformv1alpha1.PostgresDatabase{Name: "orders-db", Namespace: parent.Namespace, UID: "database",

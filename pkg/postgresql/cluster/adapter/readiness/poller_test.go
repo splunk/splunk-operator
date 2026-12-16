@@ -65,7 +65,7 @@ func TestPublishedReceiptCoversInputRevisionAfterEarlierRead(t *testing.T) {
 	// Force the handoff window: an event and a complete new observation arrive
 	// after Apply has read invalidation state, before it borrows the receipt.
 	before := parent.DeepCopy()
-	parent.Annotations["input"] = "B"
+	parent.Spec.Instances = new(int32(2))
 	require.NoError(t, c.Update(t.Context(), parent))
 	require.True(t, r.ParentPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: parent}))
 	_, err := p.observe(t.Context(), key)
@@ -206,11 +206,11 @@ func TestObservationReceiptValidationSharesMonitorBudget(t *testing.T) {
 		t.Run(map[bool]string{false: "complete", true: "cancelled final receipt"}[cancelDuringReceipt], func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			snapshot := &readinessSnapshotClient{checks: []func(context.Context) bool{func(context.Context) bool {
+			snapshot := &readinessSnapshotClient{checks: []func(context.Context) (bool, error){func(context.Context) (bool, error) {
 				if cancelDuringReceipt {
 					cancel()
 				}
-				return true
+				return true, nil
 			}}}
 			inspector := receiptInspector{snapshot: snapshot, Inspector: readinessInspectFunc(func(context.Context, *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
 				return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready"}

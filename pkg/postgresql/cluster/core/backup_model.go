@@ -213,6 +213,11 @@ func activeBarmanObjectStoreCfg(cfg *MergedConfig) *platformv1alpha1.CNPGBarmanO
 	return barmanObjectStoreCfg(cfg)
 }
 
+// WALArchivingConfigured reports whether the effective target enables Barman WAL archiving.
+func WALArchivingConfigured(cfg *MergedConfig) bool {
+	return activeBarmanObjectStoreCfg(cfg) != nil
+}
+
 // Returns the provider that any on-demand usecase can use in order to create a CNPG Backup
 func EffectiveBackupProvider(cfg *MergedConfig) (backuptypes.BackupMethod, string, bool) {
 	if !backupIsEnabled(cfg) || cfg.CNPG == nil || cfg.CNPG.Backup == nil {
