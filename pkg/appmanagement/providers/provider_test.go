@@ -64,8 +64,9 @@ func TestDefaultFactoryNewValidation(t *testing.T) {
 		want string
 	}{
 		{name: "nil source", want: "AppSource must not be nil"},
-		{name: "unsupported type", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "git"}}, want: `unsupported AppSource type "git"`},
+		{name: "unsupported type", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "unknown"}}, want: `unsupported AppSource type "unknown"`},
 		{name: "missing S3 config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "s3"}}, want: "S3 configuration is missing"},
+		{name: "missing Git config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "git"}}, want: "git configuration is missing"},
 		{name: "missing GCS config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "gcs"}}, want: "GCS configuration is missing"},
 		{name: "missing Azure config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "azureBlob"}}, want: "azure Blob configuration is missing"},
 	}
@@ -75,5 +76,28 @@ func TestDefaultFactoryNewValidation(t *testing.T) {
 				t.Errorf("New() error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestDefaultFactoryNewGitProvider(t *testing.T) {
+	repoURL, ref := initLocalGitRepo(t, "app.conf", "version = 1.0.0\n")
+	source := &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{
+		Type: "git",
+		Git:  &appsv1alpha1.AppSourceGitSpec{Repo: repoURL, Ref: ref.String()},
+	}}
+
+	provider, err := (DefaultFactory{}).New(context.Background(), source, nil)
+	if err != nil {
+		t.Fatalf("DefaultFactory.New() returned error: %v", err)
+	}
+	gitProvider, ok := provider.(*GitProvider)
+	if !ok {
+		t.Fatalf("DefaultFactory.New() returned %T, want *GitProvider", provider)
+	}
+	if err := gitProvider.Check(context.Background()); err != nil {
+		t.Errorf("GitProvider.Check() returned error: %v", err)
+	}
+	if err := gitProvider.Close(); err != nil {
+		t.Errorf("GitProvider.Close() returned error: %v", err)
 	}
 }
