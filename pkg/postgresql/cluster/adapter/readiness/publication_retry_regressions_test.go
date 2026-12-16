@@ -111,9 +111,17 @@ func TestPublicationRetryPreservesWithdrawnCompletionAfterLostResponse(t *testin
 				_, err = r.Apply(t.Context(), key)
 				require.NoError(t, err)
 				require.NoError(t, c.Get(t.Context(), key, parent))
-				assert.Equal(t, 1, patches, "a lost response must not extend expiry or repeat the committed status write")
+				wantPatches := 1
+				if ownership && restored {
+					wantPatches = 2 // Explain ownership release without renewing evidence.
+					assert.Equal(t, "InputsChanged", parent.Status.BlueGreenReadiness.Reason)
+				}
+				assert.Equal(t, wantPatches, patches, "only ownership release needs an explanation-only update after the committed withdrawal")
 				assert.Equal(t, "Unknown", parent.Status.BlueGreenReadiness.State)
 				assert.True(t, withdrawn.ValidUntil.Equal(parent.Status.BlueGreenReadiness.ValidUntil))
+				_, err = r.Apply(t.Context(), key)
+				require.NoError(t, err)
+				assert.Equal(t, wantPatches, patches, "identical retries must not repeat the update")
 				delay, err := p.observe(t.Context(), key)
 				require.NoError(t, err)
 				if restored {

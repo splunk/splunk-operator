@@ -109,6 +109,39 @@ type pendingReadinessObservation struct {
 	snapshot *readinessSnapshotClient
 	revision uint64
 	id       uint64
+	scan     *scanPublicationState
+}
+
+// scanPublicationState survives suspension-only mailbox replacements for the
+// same completed scan. All access, including pointer binding, uses Observer.mu.
+type scanPublicationState struct {
+	withdrawn *platformv1alpha1.PostgresBlueGreenReadinessStatus
+}
+
+func sameCompletedScan(a, b *pendingReadinessObservation) bool {
+	return identity(a.parent) == identity(b.parent) && !readinesscore.NewerCompletion(a.result, b.result) && !readinesscore.NewerCompletion(b.result, a.result)
+}
+
+func (r *Observer) resultForPublication(pending *pendingReadinessObservation) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if pending.scan == nil {
+		return pending.result.DeepCopy()
+	}
+	return readinesscore.MostRecentStatus(pending.result, pending.scan.withdrawn)
+}
+
+func (r *Observer) rememberWithdrawal(pending *pendingReadinessObservation, status *platformv1alpha1.PostgresBlueGreenReadinessStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rememberWithdrawalLocked(pending, status)
+}
+
+func (r *Observer) rememberWithdrawalLocked(pending *pendingReadinessObservation, status *platformv1alpha1.PostgresBlueGreenReadinessStatus) {
+	if pending.scan == nil {
+		pending.scan = &scanPublicationState{}
+	}
+	pending.scan.withdrawn = readinesscore.MostRecentStatus(pending.scan.withdrawn, status)
 }
 
 func identity(parent *platformv1alpha1.PostgresCluster) observationIdentity {
@@ -130,16 +163,52 @@ func (r *Observer) retainObservation(pending *pendingReadinessObservation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	key := client.ObjectKeyFromObject(pending.parent)
-	if r.pending == nil {
-		r.pending = make(map[types.NamespacedName]*pendingReadinessObservation)
-	}
 	if r.dependencies == nil {
 		r.dependencies = make(map[types.NamespacedName]dependencyReceipt)
 	}
+	if previous := r.pending[key]; previous != nil && sameCompletedScan(previous, pending) {
+		if previous.scan == nil {
+			previous.scan = &scanPublicationState{}
+		}
+		pending.scan = previous.scan
+	}
+	if pending.scan == nil {
+		pending.scan = &scanPublicationState{}
+	}
+	if pending.result.State == "Unknown" {
+		r.rememberWithdrawalLocked(pending, pending.result)
+	}
+	r.storePendingLocked(pending)
+	r.dependencies[key] = dependencyReceipt{uid: pending.parent.UID, inputs: maps.Clone(pending.snapshot.dependencies)}
+}
+
+func (r *Observer) storePendingLocked(pending *pendingReadinessObservation) {
+	if r.pending == nil {
+		r.pending = make(map[types.NamespacedName]*pendingReadinessObservation)
+	}
 	r.sequence++
 	pending.id = r.sequence
-	r.pending[key] = pending
-	r.dependencies[key] = dependencyReceipt{uid: pending.parent.UID, inputs: maps.Clone(pending.snapshot.dependencies)}
+	r.pending[client.ObjectKeyFromObject(pending.parent)] = pending
+}
+
+// retainInvalidation preserves a withdrawal reconstructed from API status before
+// any publication read/write can fail. It never replaces a newer scan/UID or
+// resets the dependency index with the synthetic receipt's empty snapshot.
+func (r *Observer) retainInvalidation(pending *pendingReadinessObservation) *pendingReadinessObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if current := r.pending[client.ObjectKeyFromObject(pending.parent)]; current != nil {
+		if identity(current.parent) != identity(pending.parent) || readinesscore.NewerCompletion(current.result, pending.result) {
+			return nil
+		}
+		if sameCompletedScan(current, pending) {
+			r.rememberWithdrawalLocked(current, pending.result)
+			return current
+		}
+	}
+	r.rememberWithdrawalLocked(pending, pending.result)
+	r.storePendingLocked(pending)
+	return pending
 }
 
 func (r *Observer) acknowledge(pending *pendingReadinessObservation) {
@@ -308,6 +377,10 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 			result:   readinesscore.Invalidate(parent.Status.BlueGreenReadiness, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."),
 			snapshot: newReadinessSnapshotClient(r.Client, reader), revision: revision,
 		}
+		pending = r.retainInvalidation(pending)
+		if pending == nil {
+			return ctrl.Result{}, nil // A concurrent newer scan/UID owns the mailbox.
+		}
 	}
 	if err := r.publish(ctx, reader, pending); err != nil {
 		return ctrl.Result{}, err
@@ -334,8 +407,9 @@ func advisoryInputsInvalid(parent *platformv1alpha1.PostgresCluster) bool {
 }
 
 func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *pendingReadinessObservation) error {
-	parent, result, snapshot := pending.parent, pending.result, pending.snapshot
+	parent, snapshot := pending.parent, pending.snapshot
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		result := r.resultForPublication(pending)
 		fresh := &platformv1alpha1.PostgresCluster{}
 		if err := reader.Get(ctx, client.ObjectKeyFromObject(parent), fresh); err != nil {
 			return client.IgnoreNotFound(err)
@@ -345,10 +419,13 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		}
 		latest := fresh.Status.BlueGreenReadiness
 		newest := readinesscore.MostRecentStatus(result, latest)
-		next := newest
+		var next *platformv1alpha1.PostgresBlueGreenReadinessStatus
 		newer := readinesscore.NewerCompletion(latest, result)
-		if mvutypes.ReadinessSuspended(fresh) {
-			next = readinesscore.Invalidate(newest, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
+		owned := mvutypes.ReadinessSuspended(fresh)
+		if owned || newest.State == "Unknown" && newest.Reason == "UpgradeInProgress" {
+			// Lifecycle work already makes the scan inapplicable. Derive its
+			// current explanation after merging concurrent withdrawal evidence.
+			next = newest
 		} else if newer {
 			// An obsolete mailbox must neither replace newer status nor swallow
 			// a pending invalidation of that newer status.
@@ -357,10 +434,8 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 				return nil
 			}
 			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites.")
-		} else if result.State == "Unknown" && result.Reason == "UpgradeInProgress" {
-			// A cancelled observation stays inapplicable after ownership ends.
-			next = readinesscore.Invalidate(newest, r.now(), result.Reason, result.Message)
 		} else {
+			next = newest
 			changed := r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh))
 			if !changed {
 				current, err := snapshot.current(ctx)
@@ -376,10 +451,23 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		if next.State == "Ready" && r.revision(parent) != pending.revision {
 			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Observation inputs changed while checking prerequisites; readiness could not be established.")
 		}
+		// The producer can retain a suspension-only derivative while receipts
+		// are being read. Preserve that same scan's newest withdrawal too.
+		next = readinesscore.MostRecentStatus(r.resultForPublication(pending), next)
+		if owned {
+			next = readinesscore.Invalidate(next, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
+		} else if next.State == "Unknown" && next.Reason == "UpgradeInProgress" {
+			next = readinesscore.Invalidate(next, r.now(), "InputsChanged", "Lifecycle work has released ownership; the next regular observation will recheck prerequisites.")
+		}
 		if next.State == "Ready" && (next.ValidUntil == nil || !r.now().Before(next.ValidUntil.Truncate(time.Second))) {
 			next = readinesscore.Invalidate(next, r.now(), "ObservationExpired", "Read-only prerequisite observation expired; the next regular observation will recheck prerequisites.")
 		}
 		next = publicationStatus(next)
+		if next.State == "Unknown" {
+			// Remember before the API call: rejected writes and lost responses
+			// cannot make a scan we already know is stale eligible again.
+			r.rememberWithdrawal(pending, next)
+		}
 		if equality.Semantic.DeepEqual(fresh.Status.BlueGreenReadiness, next) {
 			return nil
 		}

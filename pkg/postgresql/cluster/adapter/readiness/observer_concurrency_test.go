@@ -40,9 +40,10 @@ func (f readinessInspectFunc) Inspect(ctx context.Context, parent *platformv1alp
 
 type readinessPatchRaceClient struct {
 	client.Client
-	beforePatch func()
-	afterPatch  func(error) error
-	conflicts   int
+	beforePatch      func()
+	beforePatchError error
+	afterPatch       func(error) error
+	conflicts        int
 }
 
 func (c *readinessPatchRaceClient) Status() client.SubResourceWriter {
@@ -58,6 +59,10 @@ func (w *readinessPatchRaceWriter) Patch(ctx context.Context, obj client.Object,
 	if hook := w.owner.beforePatch; hook != nil {
 		w.owner.beforePatch = nil
 		hook()
+	}
+	if err := w.owner.beforePatchError; err != nil {
+		w.owner.beforePatchError = nil
+		return err
 	}
 	err := w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 	if apierrors.IsConflict(err) {
@@ -234,7 +239,73 @@ var _ = Describe("Blue/green readiness concurrent status publication", Label("po
 		current := read().Status.BlueGreenReadiness
 		Expect(current.State).To(Equal("Unknown"))
 		Expect(current.ValidUntil.Equal(expiry)).To(BeTrue())
-		Expect(patches).To(Equal(1), "the committed withdrawal must not be rewritten or revived")
+		Expect(current.Reason).To(Equal("InputsChanged"))
+		Expect(patches).To(Equal(2), "ownership release updates only the explanation of the committed withdrawal")
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(patches).To(Equal(2), "identical release reconciliation must not patch again")
+	})
+
+	It("remembers withdrawal when the API rejects the write and restored inputs win the conflict race", func() {
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		pending := r.pendingObservation(key)
+		changed := read()
+		changed.Status.Phase = new("Provisioning")
+		Expect(k8sClient.Status().Update(ctx, changed)).To(Succeed())
+		race := &readinessPatchRaceClient{Client: k8sClient}
+		race.beforePatch = func() {
+			Expect(r.resultForPublication(pending).State).To(Equal("Unknown"), "remember before any API write succeeds")
+			restored := read()
+			restored.Status.Phase = new("Ready")
+			Expect(k8sClient.Status().Update(ctx, restored)).To(Succeed())
+		}
+		r.Client = race
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(race.conflicts).To(Equal(1), "the real API rejects the first optimistic withdrawal before commit")
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.Reason).To(Equal("InputsChanged"))
+		Expect(current.LastCheckedAt.Equal(pending.result.LastCheckedAt)).To(BeTrue())
+		Expect(current.ValidUntil.Time.After(now)).To(BeFalse())
+		Expect(pending.result.State).To(Equal("Ready"), "the completed scan result remains immutable")
+	})
+
+	It("retries a synthetic withdrawal after a rejected write even when provider identity is restored without a watch", func() {
+		parent.Status.ProvisionerRef = &corev1.ObjectReference{Name: parent.Name, UID: "fixture-provider"}
+		Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.pendingObservation(key)).To(BeNil())
+		changed := read()
+		Expect(advisoryInputsInvalid(changed)).To(BeFalse())
+		now = now.Add(time.Second)
+		changed.Status.ProvisionerRef.UID = "provider-new"
+		Expect(k8sClient.Status().Update(ctx, changed)).To(Succeed())
+		r.Client = &readinessPatchRaceClient{Client: k8sClient, beforePatchError: apierrors.NewServiceUnavailable("fixture rejected withdrawal before write")}
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Ready"), "the first withdrawal did not commit")
+		pending := r.pendingObservation(key)
+		Expect(pending).NotTo(BeNil())
+		firstExpiry := pending.result.ValidUntil.DeepCopy()
+		now = now.Add(time.Minute)
+		restored := read()
+		restored.Status.ProvisionerRef.UID = "fixture-provider"
+		Expect(k8sClient.Status().Update(ctx, restored)).To(Succeed())
+		Expect(advisoryInputsInvalid(read())).To(BeFalse())
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.ValidUntil.Equal(firstExpiry)).To(BeTrue())
 	})
 
 	It("suspends publication when an upgrade starts during inspection", func() {
