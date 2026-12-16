@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,12 +32,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestEnsureReplicationRoleQuotesPassword(t *testing.T) {
+func TestEnsureReplicationRoleHashesPasswordAndQuotesRole(t *testing.T) {
 	conn := &preflightSQLTestConn{}
 	require.NoError(t, ensureReplicationRole(t.Context(), conn, `role"name`, `pa'ss\word`))
 	require.Len(t, conn.execs, 2)
-	assert.Equal(t, `CREATE ROLE "role""name" LOGIN REPLICATION PASSWORD E'pa''ss\\word'`, conn.execs[0])
-	assert.Equal(t, `ALTER ROLE "role""name" LOGIN REPLICATION PASSWORD E'pa''ss\\word'`, conn.execs[1])
+	assertUpgradePasswordStatements(t, conn.execs, `pa'ss\word`)
+	assert.True(t, strings.HasPrefix(conn.execs[0], `CREATE ROLE "role""name" LOGIN REPLICATION PASSWORD `))
+	assert.True(t, strings.HasPrefix(conn.execs[1], `ALTER ROLE "role""name" LOGIN REPLICATION PASSWORD `))
 }
 
 func TestCheckUnloggedTablesReadsActualRows(t *testing.T) {

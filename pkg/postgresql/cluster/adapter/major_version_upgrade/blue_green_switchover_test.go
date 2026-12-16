@@ -152,7 +152,7 @@ func newCutoverFixture(t *testing.T) *cutoverFixture {
 		&corev1.Secret{Name: "green-superuser", Namespace: parent.Namespace, UID: "green-secret", Data: map[string][]byte{"password": []byte("target")}},
 		&corev1.Secret{Name: replicationSecretName(parent.Name, status.AttemptID), Namespace: parent.Namespace, UID: "replication-secret", Data: map[string][]byte{"password": []byte("replication")}},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(parent).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+	c := fake.NewClientBuilder().WithReturnManagedFields().WithScheme(scheme).WithStatusSubresource(parent).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if event, ok := obj.(*corev1.Event); ok && event.UID == "" {
 				event.UID = "publication-event"

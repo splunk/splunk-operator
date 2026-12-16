@@ -464,20 +464,22 @@ func grantSchemaAccess(ctx context.Context, conn pginfra.Conn, databaseName, sch
 }
 
 func ensureReplicationRole(ctx context.Context, conn pginfra.Conn, role, password string) error {
-	return withSCRAMPasswordEncoding(ctx, conn, func() error {
-		quotedRole := pginfra.QuoteIdentifier(role)
-		passwordLiteral := quoteSQLStringLiteral(password)
-		if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN REPLICATION PASSWORD %s", quotedRole, passwordLiteral)); err != nil {
-			// ALTER below makes retry safe. SQLSTATE 42710 is duplicate_object.
-			if !isDuplicateRole(err) {
-				return fmt.Errorf("creating attempt replication role: %w", err)
-			}
+	passwordLiteral, err := upgradePasswordLiteral(password)
+	if err != nil {
+		return err
+	}
+
+	quotedRole := pginfra.QuoteIdentifier(role)
+	if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN REPLICATION PASSWORD %s", quotedRole, passwordLiteral)); err != nil {
+		// ALTER below makes retry safe. SQLSTATE 42710 is duplicate_object.
+		if !isDuplicateRole(err) {
+			return fmt.Errorf("creating attempt replication role: %w", err)
 		}
-		if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER ROLE %s LOGIN REPLICATION PASSWORD %s", quotedRole, passwordLiteral)); err != nil {
-			return fmt.Errorf("updating attempt replication role: %w", err)
-		}
-		return nil
-	})
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("ALTER ROLE %s LOGIN REPLICATION PASSWORD %s", quotedRole, passwordLiteral)); err != nil {
+		return fmt.Errorf("updating attempt replication role: %w", err)
+	}
+	return nil
 }
 
 // Role options do not accept bind parameters. Use an escape string literal so

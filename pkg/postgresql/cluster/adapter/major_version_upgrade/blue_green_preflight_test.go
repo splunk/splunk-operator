@@ -276,8 +276,7 @@ func TestEnsureReplicationRoleGrantsDeclaredDatabaseAccess(t *testing.T) {
 	preflight, source := newSourcePreflightForTest(t, sourceConn, databaseConn)
 	require.NoError(t, preflight.EnsureReplicationRole(t.Context(), source, []declaredDatabase{{name: "orders"}}, "replica", "secret"))
 	require.Len(t, sourceConn.execs, 3)
-	assert.Equal(t, `CREATE ROLE "replica" LOGIN REPLICATION PASSWORD E'secret'`, sourceConn.execs[0])
-	assert.Equal(t, `ALTER ROLE "replica" LOGIN REPLICATION PASSWORD E'secret'`, sourceConn.execs[1])
+	assertUpgradePasswordStatements(t, sourceConn.execs[:2], "secret")
 	assert.Equal(t, `GRANT CONNECT ON DATABASE "orders" TO "replica"`, sourceConn.execs[2])
 	assert.Equal(t, []string{
 		`GRANT USAGE ON SCHEMA "public" TO "replica"`,
