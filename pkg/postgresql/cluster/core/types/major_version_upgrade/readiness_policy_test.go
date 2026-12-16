@@ -39,7 +39,7 @@ func TestSharedUpgradePairPolicy(t *testing.T) {
 			policy.AllowDirectMultiMajorJump = tc.allowJump
 			err := ValidateUpgradePair(tc.source, tc.target, policy)
 			if tc.invalid != errors.Is(err, ErrInvalidUpgradeIntent) || !tc.invalid && err != nil {
-				t.Fatalf("ValidateUpgradePair(%q, %q) = %v; invalid=%t", tc.source, tc.target, err, tc.invalid)
+				t.Errorf("ValidateUpgradePair(%q, %q) = %v; invalid=%t", tc.source, tc.target, err, tc.invalid)
 			}
 		})
 	}
