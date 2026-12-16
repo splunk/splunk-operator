@@ -64,7 +64,7 @@ func (i *BlueGreenReadinessInspector) Inspect(ctx context.Context, parent *platf
 		return result
 	}
 	source := &cnpgv1.Cluster{}
-	if err := i.client.Get(ctx, sourceKey, source); err != nil || source.UID == "" || uid != "" && source.UID != uid {
+	if err := i.client.Get(ctx, sourceKey, source); err != nil || !source.DeletionTimestamp.IsZero() || source.UID == "" || uid != "" && source.UID != uid {
 		return result
 	}
 	result.ObservedProvisionerUID = string(source.UID)
@@ -108,12 +108,9 @@ func (i *BlueGreenReadinessInspector) Inspect(ctx context.Context, parent *platf
 	}
 	p.preflight = i.newPreflight(i.client, parent)
 	// No imaginary attempt ID or persisted baseline is supplied to inspection.
-	observed, databases, _, err := p.inspectReadOnlySource(ctx, mvutypes.Intent{SourcePgVersion: result.SourceVersion, TargetPgVersion: result.TargetVersion}, nil)
+	_, databases, _, err := p.inspectReadOnlySource(ctx, mvutypes.Intent{SourcePgVersion: result.SourceVersion, TargetPgVersion: result.TargetVersion}, nil)
 	if err == nil {
 		err = p.baseline().observeApplicationCredentials(ctx, databases)
-	}
-	if err == nil {
-		_, err = p.credentialFingerprints(ctx, observed, databases, "")
 	}
 	if err != nil {
 		if detail, ok := errors.AsType[*mvutypes.ActionableFailure](err); ok && detail.Reason == mvutypes.ReasonSourcePrerequisiteFailed {

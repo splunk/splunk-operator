@@ -117,6 +117,35 @@ func TestReadinessInspectorUsesAuthorityAndCompleteSharedChecksWithoutAnAttempt(
 	require.Equal(t, before, parent)
 }
 
+func TestReadinessInspectorRejectsTerminatingSource(t *testing.T) {
+	for _, terminating := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminating=%t", terminating), func(t *testing.T) {
+			parent, c, inspector, preflight := readinessInspectorFixture(t)
+			inspector.client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if source, ok := obj.(*cnpgv1.Cluster); ok {
+					source.Finalizers = []string{"test.splunk.com/hold"}
+					if terminating {
+						source.DeletionTimestamp = new(metav1.Now())
+					}
+				}
+				return nil
+			}})
+			result := inspector.Inspect(t.Context(), parent)
+			if terminating {
+				require.Equal(t, "Unknown", result.State)
+				require.Equal(t, "ObservationUnavailable", result.Reason)
+				require.Zero(t, preflight.calls, "a terminating source must be rejected before SQL inspection")
+			} else {
+				require.Equal(t, "Ready", result.State, "matched healthy source control")
+				require.Equal(t, 1, preflight.calls)
+			}
+		})
+	}
+}
+
 func TestReadinessInspectorDistinguishesVerifiedBlockersFromUnavailableObservations(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
