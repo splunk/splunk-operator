@@ -56,6 +56,13 @@ func ClusterReady(cluster *cnpgv1.Cluster) bool {
 		cluster.Status.CurrentPrimary != ""
 }
 
+// SourceReadyForFailover requires every desired instance and the primary to be healthy.
+func SourceReadyForFailover(source *cnpgv1.Cluster) bool {
+	return ClusterReady(source) && source.Status.Instances == source.Spec.Instances &&
+		len(source.Status.InstancesStatus[cnpgv1.PodHealthy]) == source.Spec.Instances &&
+		slices.Contains(source.Status.InstancesStatus[cnpgv1.PodHealthy], source.Status.CurrentPrimary)
+}
+
 // PrimaryReady reports whether CNPG has a healthy primary that can serve the
 // upgraded cluster. Replica recovery remains part of normal cluster readiness.
 func PrimaryReady(cluster *cnpgv1.Cluster) bool {

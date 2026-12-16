@@ -22,6 +22,8 @@ import (
 	"encoding/json/v2"
 	"fmt"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -70,7 +72,7 @@ func (s *postgresSwitchoverSQL) VerifyOpen(ctx context.Context, cluster *cnpgv1.
 func (s *postgresSwitchoverSQL) VerifyRestoredBlue(ctx context.Context, cluster *cnpgv1.Cluster, id cutoverIdentity, originalRoles []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error) {
 	var open bool
 	var err error
-	if sourceReadyForFailover(cluster) {
+	if clusterCnpg.SourceReadyForFailover(cluster) {
 		open, err = s.VerifyOpen(ctx, cluster, id, originalRoles)
 	} else {
 		primary, hostErr := s.restoringPrimaryHost(ctx, cluster)

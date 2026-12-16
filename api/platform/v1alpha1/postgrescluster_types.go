@@ -373,6 +373,11 @@ type PostgresClusterFinalizationStatus struct {
 
 // PostgresClusterStatus defines the observed state of PostgresCluster.
 type PostgresClusterStatus struct {
+	// BlueGreenReadiness is an expiring advisory observation for the next supported major.
+	// It does not authorize an upgrade or change operational readiness.
+	// +optional
+	BlueGreenReadiness *PostgresBlueGreenReadinessStatus `json:"blueGreenReadiness,omitempty"`
+
 	// Finalization contains protected inventory and deletion checkpoints.
 	// +optional
 	Finalization *PostgresClusterFinalizationStatus `json:"finalization,omitempty"`

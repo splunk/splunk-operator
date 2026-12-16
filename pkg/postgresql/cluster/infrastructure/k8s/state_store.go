@@ -20,12 +20,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -74,9 +75,7 @@ func (s *ClusterStateStore) GetReadyToStart(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if cluster.Status.Phase == nil || *cluster.Status.Phase != "Ready" ||
-		cluster.Status.ObservedGeneration == nil || *cluster.Status.ObservedGeneration != cluster.Generation ||
-		!meta.IsStatusConditionTrue(cluster.Status.Conditions, "Ready") {
+	if !parentReadyToStart(cluster) {
 		return false, nil
 	}
 	key := s.key
@@ -93,11 +92,32 @@ func (s *ClusterStateStore) GetReadyToStart(ctx context.Context) (bool, error) {
 	if cluster.Status.ProvisionerRef != nil && cluster.Status.ProvisionerRef.UID != "" && source.UID != cluster.Status.ProvisionerRef.UID {
 		return false, nil
 	}
-	return source.Status.Phase == cnpgv1.PhaseHealthy && source.Spec.Instances > 0 &&
-		source.Status.Instances == source.Spec.Instances && source.Status.ReadyInstances == source.Spec.Instances &&
-		source.Status.CurrentPrimary != "" &&
-		len(source.Status.InstancesStatus[cnpgv1.PodHealthy]) == source.Spec.Instances &&
-		slices.Contains(source.Status.InstancesStatus[cnpgv1.PodHealthy], source.Status.CurrentPrimary), nil
+	return ReadyToStart(cluster, source), nil
+}
+
+// ReadyToStart is the shared initial live/advisory policy. Already-started live
+// Prepare retries deliberately retain their narrower primary-readiness check.
+func ReadyToStart(cluster *platformv1alpha1.PostgresCluster, source *cnpgv1.Cluster) bool {
+	return parentReadyToStart(cluster) && clusterCnpg.SourceReadyForFailover(source)
+}
+
+func parentReadyToStart(cluster *platformv1alpha1.PostgresCluster) bool {
+	return parentReadinessCurrent(cluster) && *cluster.Status.Phase == "Ready" && meta.IsStatusConditionTrue(cluster.Status.Conditions, "Ready")
+}
+
+func parentReadinessCurrent(cluster *platformv1alpha1.PostgresCluster) bool {
+	return cluster != nil && cluster.Status.Phase != nil && *cluster.Status.Phase != "" && cluster.Status.ObservedGeneration != nil && *cluster.Status.ObservedGeneration == cluster.Generation
+}
+
+// ParentReadinessObserved distinguishes a current negative prerequisite from
+// unavailable/stale evidence for advisory classification. The live boolean
+// start gate deliberately retains its existing behavior.
+func ParentReadinessObserved(cluster *platformv1alpha1.PostgresCluster) bool {
+	if !parentReadinessCurrent(cluster) {
+		return false
+	}
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, "Ready")
+	return condition != nil && condition.ObservedGeneration == cluster.Generation && (condition.Status == metav1.ConditionTrue || condition.Status == metav1.ConditionFalse)
 }
 
 func (s *ClusterStateStore) SetAnnotations(ctx context.Context, annotations map[string]string) error {
