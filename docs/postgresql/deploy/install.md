@@ -120,6 +120,47 @@ sharedKVService:
   enabled: false
 ```
 
+#### Size the bundled CNPG controller
+
+CNPG caches Kubernetes resources in its watched namespaces. Memory consumption
+depends on the number and size of Pods and Jobs there, including workloads
+unrelated to PostgreSQL. CPU demand increases with object updates and database
+reconciliation, especially during startup, rollouts, and failovers.
+
+The chart sets these controller defaults when CNPG is enabled:
+
+| Resource | Request | Limit |
+| --- | --- | --- |
+| CPU | `250m` | `500m` |
+| Memory | `1536Mi` | `2Gi` |
+
+Treat these as a starting allocation. Measure usage with your watched inventory
+and expected workload peaks, and allow headroom for growth. Ensure that nodes can
+accommodate the requests. To increase the allocation, merge overrides such as
+these into the Helm values file above:
+
+```yaml
+cloudnative-pg:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 1000m
+      memory: 3Gi
+```
+
+Override only the fields you need; the others retain their chart defaults. With
+the Enterprise chart, nest these values under `splunk-operator`. For an existing
+CNPG installation, configure resources through the release that owns it. These
+settings apply to the controller, not PostgreSQL instances.
+
+After deployment, monitor controller memory usage against its limit, OOM kills
+and restart counts, CPU usage and throttling, reconciliation latency, and webhook
+availability. Include startup and periods of high object churn in your checks.
+Increase memory requests and limits before peaks approach the limit. Review CPU
+requests and limits if throttling or slow reconciliation persists.
+
 If you do not already run CNPG, continue to [apply the Helm configuration](#apply-the-helm-configuration). If you do, make the change below before you install.
 
 ### Use an existing CNPG installation

@@ -92,13 +92,30 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
-  - it: enables CNPG independently
+  - it: enables CNPG independently with base controller resources
     template: charts/cloudnative-pg/templates/deployment.yaml
     set:
       cloudnative-pg.enabled: true
     asserts:
       - hasDocuments:
           count: 1
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests: {cpu: 250m, memory: 1536Mi}
+            limits: {cpu: 500m, memory: 2Gi}
+  - it: honors partial CNPG resource overrides while retaining other defaults
+    template: charts/cloudnative-pg/templates/deployment.yaml
+    set:
+      cloudnative-pg.enabled: true
+      cloudnative-pg.resources.requests.cpu: 500m
+      cloudnative-pg.resources.limits.memory: 3Gi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests: {cpu: 500m, memory: 1536Mi}
+            limits: {cpu: 500m, memory: 3Gi}
   - it: enables Barman independently
     template: charts/plugin-barman-cloud/templates/deployment.yaml
     set:
