@@ -294,6 +294,34 @@ func (c *SplunkClient) GetSearchHeadCaptainMembers() (map[string]SearchHeadCapta
 	return members, nil
 }
 
+// SearchHeadClusterConsensusInfo represents the latest Search Head Cluster
+// membership configuration maintained by the RAFT consensus protocol.
+type SearchHeadClusterConsensusInfo struct {
+	// ServersList contains the comma-separated management URIs of members in
+	// the latest consensus configuration.
+	ServersList string `json:"servers_list"`
+}
+
+// GetSearchHeadClusterConsensusInfo queries the latest Search Head Cluster
+// membership configuration. The endpoint can be queried on the current
+// captain to verify whether a member has been removed from consensus.
+func (c *SplunkClient) GetSearchHeadClusterConsensusInfo() (*SearchHeadClusterConsensusInfo, error) {
+	apiResponse := struct {
+		Entry []struct {
+			Content SearchHeadClusterConsensusInfo `json:"content"`
+		} `json:"entry"`
+	}{}
+	path := "/services/shcluster/member/consensus"
+	if err := c.Get(path, &apiResponse); err != nil {
+		return nil, err
+	}
+	if len(apiResponse.Entry) < 1 {
+		return nil, fmt.Errorf("invalid response from %s%s", c.ManagementURI, path)
+	}
+
+	return &apiResponse.Entry[0].Content, nil
+}
+
 // SearchHeadClusterMemberInfo represents the status of a search head cluster member.
 // See https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTcluster#shcluster.2Fmember.2Finfo
 type SearchHeadClusterMemberInfo struct {

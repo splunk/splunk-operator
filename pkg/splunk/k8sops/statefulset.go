@@ -343,9 +343,21 @@ func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, st
 			return enterpriseApi.PhaseError, err
 		}
 
-		// delete PVCs used by the pod so that a future scale up will have clean state
-		if err := DeleteStatefulSetPodPVCs(ctx, c, statefulSet, podName); err != nil {
-			return enterpriseApi.PhaseError, err
+		// Delete PVCs used by the pod so a future scale up will have clean state.
+		// A lifecycle-aware manager can persist an explicit disposition before
+		// this point; managers without that interface retain the legacy delete
+		// behavior.
+		deletePVCs := true
+		if disposition, ok := mgr.(splcommon.StatefulSetScaleDownPVCDisposition); ok {
+			deletePVCs, err = disposition.DeletePVCsOnScaleDown(ctx, n, podName)
+			if err != nil {
+				return enterpriseApi.PhaseError, err
+			}
+		}
+		if deletePVCs {
+			if err := DeleteStatefulSetPodPVCs(ctx, c, statefulSet, podName); err != nil {
+				return enterpriseApi.PhaseError, err
+			}
 		}
 
 		return enterpriseApi.PhaseScalingDown, nil

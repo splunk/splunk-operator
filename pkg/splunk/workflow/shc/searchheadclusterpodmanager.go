@@ -16,7 +16,9 @@ package shc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -28,6 +30,8 @@ import (
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -37,6 +41,16 @@ const defaultSearchHeadDetentionTimeoutSeconds = 3600
 // captainTransferTimeoutSeconds bounds transfer retries before falling back
 // to detaining and recycling the captain directly.
 const captainTransferTimeoutSeconds = 60
+
+type scaleInSourcePodIdentityError struct {
+	podName  string
+	expected types.UID
+	actual   types.UID
+}
+
+func (err *scaleInSourcePodIdentityError) Error() string {
+	return fmt.Sprintf("scale-in source Pod %s changed UID from %s to %s", err.podName, err.expected, err.actual)
+}
 
 // NewSplunkClientFunc is the factory signature used by the SearchHeadCluster pod manager.
 type NewSplunkClientFunc func(managementURI, username, password string) *splclient.SplunkClient
@@ -63,6 +77,7 @@ type Operations struct {
 	HandleStalePodOrTerminalFailure func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet) (enterpriseApi.Phase, error, bool)
 	UpdateStatefulSetPods           func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet, splcommon.StatefulSetPodManager, int32) (enterpriseApi.Phase, error)
 	ApplySecret                     func(context.Context, splcommon.ControllerClient, *corev1.Secret) (*corev1.Secret, error)
+	DeleteStatefulSetPodPVCs        func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet, string) error
 }
 
 var defaultOperations Operations
@@ -101,6 +116,7 @@ type PodManager struct {
 	clientRoutingStatefulSet *appsv1.StatefulSet
 	clientRoutingPodUID      map[string]types.UID
 	clientWithdrawnMember    string
+	StatefulSet              *appsv1.StatefulSet
 }
 
 // NewPodManager creates a pod manager. The variable is retained as a test seam.
@@ -129,6 +145,13 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 	// Assign client
 	if mgr.Client == nil {
 		mgr.Client = c
+	}
+	mgr.StatefulSet = statefulSet
+
+	// Finish the currently persisted operation before honoring newer desired
+	// replicas. This keeps a spec change from retargeting an in-flight scale-in.
+	if lifecycle := mgr.CR.Status.Lifecycle; lifecycle != nil && lifecycle.Kind == enterpriseApi.SearchHeadClusterLifecycleScaleIn {
+		desiredReplicas = lifecycle.Target.TargetReplicas
 	}
 
 	// Get event publisher from context
@@ -218,8 +241,17 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 	return phase, nil
 }
 
-// PrepareScaleDown for PodManager prepares search head pod to be removed via scale down event; it returns true when ready
+// PrepareScaleDown prepares a search-head member for scale-down. Noah mode
+// persists the exact operation and target before performing member-removal or
+// StatefulSet actions; classic mode keeps its existing path.
 func (mgr *PodManager) PrepareScaleDown(ctx context.Context, n int32) (bool, error) {
+	if mgr.CR.Spec.NoahEnabled() {
+		return mgr.prepareNoahScaleDown(ctx, n)
+	}
+	return mgr.prepareClassicScaleDown(ctx, n)
+}
+
+func (mgr *PodManager) prepareClassicScaleDown(ctx context.Context, n int32) (bool, error) {
 	logger := logging.FromContext(ctx).With("func", "PrepareScaleDown")
 	memberName := splutil.GetSplunkStatefulsetPodName(splcommon.SplunkSearchHead, mgr.CR.GetName(), n)
 	if withdrawn := mgr.clientWithdrawnMember; withdrawn != "" && withdrawn != memberName {
@@ -259,6 +291,339 @@ func (mgr *PodManager) PrepareScaleDown(ctx context.Context, n int32) (bool, err
 
 	// all done -> ok to scale down the statefulset
 	return true, nil
+}
+
+func (mgr *PodManager) prepareNoahScaleDown(ctx context.Context, n int32) (bool, error) {
+	lifecycle := mgr.CR.Status.Lifecycle
+	if lifecycle == nil {
+		created, err := mgr.newScaleInLifecycle(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		mgr.CR.Status.Lifecycle = created
+		return false, nil
+	}
+
+	if err := mgr.validateScaleInLifecycle(n); err != nil {
+		return false, mgr.blockScaleInLifecycle(err)
+	}
+	if lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecyclePreparing || lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleActionPending {
+		if err := mgr.validateScaleInSourcePod(ctx); err != nil {
+			var identityErr *scaleInSourcePodIdentityError
+			if errors.As(err, &identityErr) {
+				return false, mgr.blockScaleInLifecycle(err)
+			}
+			return false, err
+		}
+	}
+
+	switch lifecycle.Checkpoint {
+	case enterpriseApi.SearchHeadClusterLifecyclePreparing:
+		ready, err := mgr.PrepareRecycle(ctx, n)
+		if err != nil || !ready {
+			return false, err
+		}
+		mgr.setScaleInLifecycleAction(enterpriseApi.SearchHeadClusterLifecycleRemoveMember)
+		return false, nil
+
+	case enterpriseApi.SearchHeadClusterLifecycleActionPending:
+		if lifecycle.PendingAction == nil {
+			return false, mgr.blockScaleInLifecycle(fmt.Errorf("scale-in lifecycle has no pending action"))
+		}
+		switch lifecycle.PendingAction.Type {
+		case enterpriseApi.SearchHeadClusterLifecycleRemoveMember:
+			removed, err := mgr.scaleInMemberRemovalObserved(ctx, n)
+			if err != nil {
+				return false, err
+			}
+			if removed {
+				mgr.setScaleInLifecycleAction(enterpriseApi.SearchHeadClusterLifecycleSetReplicas)
+				return false, nil
+			}
+			member := &mgr.CR.Status.Members[n]
+			member.CurrentOperation = enterpriseApi.MemberOperationRemoving
+			if member.OperationStartTimestamp == 0 {
+				member.OperationStartTimestamp = time.Now().Unix()
+			}
+			if err := mgr.getClient(ctx, n).RemoveSearchHeadClusterMember(); err != nil {
+				return false, err
+			}
+			mgr.setScaleInLifecycleAction(enterpriseApi.SearchHeadClusterLifecycleWaitForMemberRemoval)
+			return false, nil
+
+		case enterpriseApi.SearchHeadClusterLifecycleWaitForMemberRemoval:
+			removed, err := mgr.scaleInMemberRemovalObserved(ctx, n)
+			if err != nil {
+				return false, err
+			}
+			if removed {
+				mgr.setScaleInLifecycleAction(enterpriseApi.SearchHeadClusterLifecycleSetReplicas)
+			}
+			return false, nil
+
+		case enterpriseApi.SearchHeadClusterLifecycleSetReplicas:
+			return true, nil
+
+		default:
+			return false, mgr.blockScaleInLifecycle(fmt.Errorf("unsupported scale-in action %q", lifecycle.PendingAction.Type))
+		}
+
+	case enterpriseApi.SearchHeadClusterLifecycleScaleDownPending:
+		return true, nil
+
+	case enterpriseApi.SearchHeadClusterLifecycleCompleted:
+		mgr.CR.Status.Lifecycle = nil
+		return false, nil
+
+	case enterpriseApi.SearchHeadClusterLifecycleBlocked:
+		return false, fmt.Errorf("SHC scale-in lifecycle is blocked: %s", lifecycle.Message)
+
+	default:
+		return false, mgr.blockScaleInLifecycle(fmt.Errorf("unsupported scale-in checkpoint %q", lifecycle.Checkpoint))
+	}
+}
+
+func (mgr *PodManager) newScaleInLifecycle(ctx context.Context, n int32) (*enterpriseApi.SearchHeadClusterLifecycleStatus, error) {
+	if mgr.StatefulSet == nil || mgr.StatefulSet.UID == "" {
+		return nil, fmt.Errorf("cannot start SHC scale-in without a StatefulSet UID")
+	}
+	if n < 0 || n >= int32(len(mgr.CR.Status.Members)) {
+		return nil, fmt.Errorf("scale-in ordinal %d is outside the observed SHC members", n)
+	}
+	if mgr.StatefulSet.Status.Replicas != n+1 {
+		return nil, fmt.Errorf("cannot start SHC scale-in for ordinal %d: observed replicas=%d", n, mgr.StatefulSet.Status.Replicas)
+	}
+	memberName := mgr.CR.Status.Members[n].Name
+	if memberName == "" {
+		return nil, fmt.Errorf("cannot start SHC scale-in for ordinal %d without an observed member name", n)
+	}
+	podName := fmt.Sprintf("%s-%d", mgr.StatefulSet.Name, n)
+	pod := &corev1.Pod{}
+	if err := mgr.Client.Get(ctx, types.NamespacedName{Namespace: mgr.StatefulSet.Namespace, Name: podName}, pod); err != nil {
+		return nil, fmt.Errorf("get scale-in source Pod %s: %w", podName, err)
+	}
+	if pod.UID == "" {
+		return nil, fmt.Errorf("cannot start SHC scale-in for Pod %s without a Pod UID", podName)
+	}
+	now := metav1.Now()
+	return &enterpriseApi.SearchHeadClusterLifecycleStatus{
+		Kind:       enterpriseApi.SearchHeadClusterLifecycleScaleIn,
+		Checkpoint: enterpriseApi.SearchHeadClusterLifecyclePreparing,
+		Generation: mgr.CR.Generation,
+		Target: enterpriseApi.SearchHeadClusterLifecycleTarget{
+			StatefulSetUID:    mgr.StatefulSet.UID,
+			SourceReplicas:    n + 1,
+			TargetReplicas:    n,
+			RequestedReplicas: mgr.CR.Spec.Replicas,
+			MemberName:        memberName,
+			PodName:           podName,
+			SourcePodUID:      pod.UID,
+			PVCDisposition:    enterpriseApi.SearchHeadClusterLifecyclePVCRetain,
+		},
+		StartedAt:          now,
+		LastTransitionTime: now,
+	}, nil
+}
+
+func (mgr *PodManager) validateScaleInLifecycle(n int32) error {
+	lifecycle := mgr.CR.Status.Lifecycle
+	if lifecycle.Kind != enterpriseApi.SearchHeadClusterLifecycleScaleIn {
+		return fmt.Errorf("unsupported SHC lifecycle operation %q", lifecycle.Kind)
+	}
+	if mgr.StatefulSet == nil || lifecycle.Target.StatefulSetUID == "" || mgr.StatefulSet.UID != lifecycle.Target.StatefulSetUID {
+		return fmt.Errorf("scale-in StatefulSet identity changed while the operation was active")
+	}
+	if lifecycle.Target.TargetReplicas != n || lifecycle.Target.SourceReplicas != n+1 {
+		return fmt.Errorf("scale-in target changed while the operation was active")
+	}
+	if n >= int32(len(mgr.CR.Status.Members)) || mgr.CR.Status.Members[n].Name != lifecycle.Target.MemberName {
+		return fmt.Errorf("scale-in member identity changed while the operation was active")
+	}
+	if lifecycle.Target.PodName == "" || lifecycle.Target.MemberName == "" || lifecycle.Target.SourcePodUID == "" {
+		return fmt.Errorf("scale-in lifecycle has an incomplete member identity")
+	}
+	if lifecycle.Target.PVCDisposition != enterpriseApi.SearchHeadClusterLifecyclePVCDelete && lifecycle.Target.PVCDisposition != enterpriseApi.SearchHeadClusterLifecyclePVCRetain {
+		return fmt.Errorf("scale-in lifecycle has unsupported PVC disposition %q", lifecycle.Target.PVCDisposition)
+	}
+	return nil
+}
+
+func (mgr *PodManager) validateScaleInSourcePod(ctx context.Context) error {
+	lifecycle := mgr.CR.Status.Lifecycle
+	pod := &corev1.Pod{}
+	err := mgr.Client.Get(ctx, types.NamespacedName{Namespace: mgr.StatefulSet.Namespace, Name: lifecycle.Target.PodName}, pod)
+	if err != nil {
+		return fmt.Errorf("get scale-in source Pod %s: %w", lifecycle.Target.PodName, err)
+	}
+	if pod.UID != lifecycle.Target.SourcePodUID {
+		return &scaleInSourcePodIdentityError{
+			podName:  lifecycle.Target.PodName,
+			expected: lifecycle.Target.SourcePodUID,
+			actual:   pod.UID,
+		}
+	}
+	return nil
+}
+
+func (mgr *PodManager) scaleInMemberRemovalObserved(ctx context.Context, targetOrdinal int32) (bool, error) {
+	var captainOrdinal int32 = -1
+	for ordinal, member := range mgr.CR.Status.Members {
+		if isCaptainMember(mgr.CR.Status.Captain, member.Name) {
+			captainOrdinal = int32(ordinal)
+			break
+		}
+	}
+	if captainOrdinal < 0 {
+		return false, fmt.Errorf("current captain %q is not present in SearchHeadCluster member status", mgr.CR.Status.Captain)
+	}
+
+	consensus, err := mgr.getClient(ctx, captainOrdinal).GetSearchHeadClusterConsensusInfo()
+	if err != nil {
+		return false, err
+	}
+	servers := strings.Split(consensus.ServersList, ",")
+	targetURI := mgr.managementURI(targetOrdinal)
+	for _, server := range servers {
+		server = strings.TrimSpace(server)
+		if server == "" {
+			return false, fmt.Errorf("captain %q returned an empty member in SHC consensus servers_list", mgr.CR.Status.Captain)
+		}
+		if server == targetURI {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (mgr *PodManager) setScaleInLifecycleAction(action enterpriseApi.SearchHeadClusterLifecycleActionType) {
+	lifecycle := mgr.CR.Status.Lifecycle
+	lifecycle.Checkpoint = enterpriseApi.SearchHeadClusterLifecycleActionPending
+	lifecycle.PendingAction = &enterpriseApi.SearchHeadClusterLifecyclePendingAction{Type: action}
+	lifecycle.LastTransitionTime = metav1.Now()
+}
+
+func (mgr *PodManager) blockScaleInLifecycle(err error) error {
+	lifecycle := mgr.CR.Status.Lifecycle
+	lifecycle.Checkpoint = enterpriseApi.SearchHeadClusterLifecycleBlocked
+	lifecycle.PendingAction = nil
+	lifecycle.Message = err.Error()
+	lifecycle.LastTransitionTime = metav1.Now()
+	return err
+}
+
+// DeletePVCsOnScaleDown returns the PVC disposition captured by the active
+// Noah scale-in. Classic SHCs retain the shared StatefulSet path's legacy
+// delete behavior.
+func (mgr *PodManager) DeletePVCsOnScaleDown(_ context.Context, n int32, podName string) (bool, error) {
+	if !mgr.CR.Spec.NoahEnabled() {
+		return true, nil
+	}
+	if err := mgr.validateScaleInLifecycle(n); err != nil {
+		return false, mgr.blockScaleInLifecycle(err)
+	}
+	target := mgr.CR.Status.Lifecycle.Target
+	if target.PodName != podName {
+		return false, mgr.blockScaleInLifecycle(fmt.Errorf("PVC disposition target %q does not match scale-down Pod %q", target.PodName, podName))
+	}
+	return target.PVCDisposition == enterpriseApi.SearchHeadClusterLifecyclePVCDelete, nil
+}
+
+// FinishScaleDown completes the durable Noah scale-in after Kubernetes has
+// removed the source Pod and the captured PVC disposition has been applied.
+func (mgr *PodManager) FinishScaleDown(ctx context.Context, ordinal int32) (bool, error) {
+	lifecycle := mgr.CR.Status.Lifecycle
+	if lifecycle == nil {
+		return true, nil
+	}
+	if lifecycle.Kind != enterpriseApi.SearchHeadClusterLifecycleScaleIn {
+		return false, fmt.Errorf("unsupported SHC lifecycle operation %q", lifecycle.Kind)
+	}
+	if lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleBlocked {
+		return false, fmt.Errorf("SHC scale-in lifecycle is blocked: %s", lifecycle.Message)
+	}
+	if lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleCompleted {
+		mgr.CR.Status.Lifecycle = nil
+		return false, nil
+	}
+	if mgr.StatefulSet == nil || mgr.StatefulSet.UID != lifecycle.Target.StatefulSetUID {
+		return false, mgr.blockScaleInLifecycle(fmt.Errorf("scale-in StatefulSet identity changed before completion"))
+	}
+	if lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecyclePreparing ||
+		(lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleActionPending && lifecycle.PendingAction != nil &&
+			(lifecycle.PendingAction.Type == enterpriseApi.SearchHeadClusterLifecycleRemoveMember || lifecycle.PendingAction.Type == enterpriseApi.SearchHeadClusterLifecycleWaitForMemberRemoval)) {
+		return true, nil
+	}
+	setReplicasPendingAtSourceCount := lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleActionPending &&
+		lifecycle.PendingAction != nil && lifecycle.PendingAction.Type == enterpriseApi.SearchHeadClusterLifecycleSetReplicas &&
+		ordinal == lifecycle.Target.SourceReplicas
+	if ordinal != lifecycle.Target.TargetReplicas && !setReplicasPendingAtSourceCount {
+		return false, mgr.blockScaleInLifecycle(fmt.Errorf("scale-in finisher ordinal %d does not match target %d", ordinal, lifecycle.Target.TargetReplicas))
+	}
+	if lifecycle.Checkpoint == enterpriseApi.SearchHeadClusterLifecycleActionPending && lifecycle.PendingAction != nil && lifecycle.PendingAction.Type == enterpriseApi.SearchHeadClusterLifecycleSetReplicas {
+		if mgr.StatefulSet.Spec.Replicas == nil || *mgr.StatefulSet.Spec.Replicas != lifecycle.Target.TargetReplicas {
+			return true, nil
+		}
+		now := metav1.Now()
+		lifecycle.Checkpoint = enterpriseApi.SearchHeadClusterLifecycleScaleDownPending
+		lifecycle.PendingAction = nil
+		lifecycle.LastTransitionTime = now
+		return false, nil
+	}
+	if lifecycle.Checkpoint != enterpriseApi.SearchHeadClusterLifecycleScaleDownPending {
+		return false, fmt.Errorf("unsupported scale-in checkpoint %q", lifecycle.Checkpoint)
+	}
+	pod := &corev1.Pod{}
+	err := mgr.Client.Get(ctx, types.NamespacedName{Namespace: mgr.StatefulSet.Namespace, Name: lifecycle.Target.PodName}, pod)
+	if err == nil {
+		if pod.UID != lifecycle.Target.SourcePodUID {
+			return false, mgr.blockScaleInLifecycle(fmt.Errorf("scale-in source Pod %s was replaced with UID %s", lifecycle.Target.PodName, pod.UID))
+		}
+		return false, nil
+	}
+	if !k8serrors.IsNotFound(err) {
+		return false, fmt.Errorf("get scale-in source Pod %s: %w", lifecycle.Target.PodName, err)
+	}
+
+	if lifecycle.Target.PVCDisposition == enterpriseApi.SearchHeadClusterLifecyclePVCDelete {
+		ops := mgr.operationSet()
+		if ops.DeleteStatefulSetPodPVCs == nil {
+			return false, fmt.Errorf("SHC StatefulSet PVC deletion is not configured")
+		}
+		if err := ops.DeleteStatefulSetPodPVCs(ctx, mgr.Client, mgr.StatefulSet, lifecycle.Target.PodName); err != nil {
+			return false, err
+		}
+		remaining, err := mgr.scaleInPVCsRemain(ctx, lifecycle.Target.PodName)
+		if err != nil {
+			return false, err
+		}
+		if remaining {
+			return false, nil
+		}
+	} else if lifecycle.Target.PVCDisposition != enterpriseApi.SearchHeadClusterLifecyclePVCRetain {
+		return false, mgr.blockScaleInLifecycle(fmt.Errorf("unsupported PVC disposition %q", lifecycle.Target.PVCDisposition))
+	}
+
+	now := metav1.Now()
+	lifecycle.Checkpoint = enterpriseApi.SearchHeadClusterLifecycleCompleted
+	lifecycle.PendingAction = nil
+	lifecycle.CompletedAt = &now
+	lifecycle.LastTransitionTime = now
+	return false, nil
+}
+
+func (mgr *PodManager) scaleInPVCsRemain(ctx context.Context, podName string) (bool, error) {
+	for _, claimTemplate := range mgr.StatefulSet.Spec.VolumeClaimTemplates {
+		pvcName := fmt.Sprintf("%s-%s", claimTemplate.Name, podName)
+		pvc := &corev1.PersistentVolumeClaim{}
+		err := mgr.Client.Get(ctx, types.NamespacedName{Namespace: mgr.StatefulSet.Namespace, Name: pvcName}, pvc)
+		if err == nil {
+			return true, nil
+		}
+		if !k8serrors.IsNotFound(err) {
+			return false, fmt.Errorf("get scale-in PVC %s: %w", pvcName, err)
+		}
+	}
+	return false, nil
 }
 
 // DeferRecycle defers the current captain until other members have rolled

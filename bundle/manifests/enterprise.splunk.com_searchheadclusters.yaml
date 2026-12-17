@@ -1900,6 +1900,14 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              runtimeClassName:
+                description: |-
+                  RuntimeClassName refers to a RuntimeClass object in the node.k8s.io group, which is
+                  used to run the pods created for this resource. If no RuntimeClass resource matches the
+                  named class, the pods will not run. If left unset, the cluster's default runtime handler
+                  is used.
+                  More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
+                type: string
               schedulerName:
                 description: Name of Scheduler to use for pod placement (defaults
                   to “default-scheduler”)
@@ -7295,12 +7303,18 @@ spec:
                     enable a sidecar, or configure Splunk to use PostgreSQL.
                   properties:
                     database:
-                      description: Database selects one entry in PostgresDatabase.spec.databases
-                        by name.
+                      description: |-
+                        Database selects one entry in PostgresDatabase.spec.databases by name.
+                        Internal hyphens, including repeated hyphens, are preserved.
+                        The -bg-<10 lowercase hex digits>- form is reserved for blue/green resources.
                       maxLength: 30
                       minLength: 1
-                      pattern: ^[a-z][a-z0-9]*$
+                      pattern: ^[a-z]([a-z0-9-]*[a-z0-9])?$
                       type: string
+                      x-kubernetes-validations:
+                      - message: the -bg-<10 lowercase hex digits>- name form is reserved
+                          for blue/green resources
+                        rule: '!self.matches(''-bg-[0-9a-f]{10}-'')'
                     includeAdmin:
                       default: false
                       description: |-
@@ -7308,8 +7322,10 @@ spec:
                         Disabled by default; ordinary consumers receive only the RW password.
                       type: boolean
                     name:
-                      description: Name identifies this entry. Files use the database
-                        name, not this name.
+                      description: |-
+                        Name identifies this entry and names the directory that holds its files,
+                        $SPLUNK_HOME/var/run/supervisor/postgresok/<name>. Give each consumer
+                        its own entry. Several entries can reference the same database.
                       maxLength: 60
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -7445,6 +7461,14 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              runtimeClassName:
+                description: |-
+                  RuntimeClassName refers to a RuntimeClass object in the node.k8s.io group, which is
+                  used to run the pods created for this resource. If no RuntimeClass resource matches the
+                  named class, the pods will not run. If left unset, the cluster's default runtime handler
+                  is used.
+                  More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
+                type: string
               schedulerName:
                 description: Name of Scheduler to use for pod placement (defaults
                   to “default-scheduler”)
@@ -10762,6 +10786,124 @@ spec:
               initialized:
                 description: true if the search head cluster has finished initialization
                 type: boolean
+              lifecycle:
+                description: |-
+                  Lifecycle stores the active or recently completed Noah SHC scale-in.
+                  It is absent when no lifecycle operation is retained.
+                properties:
+                  checkpoint:
+                    description: Checkpoint is the durable progress point reached
+                      by the operation.
+                    enum:
+                    - Preparing
+                    - ActionPending
+                    - ScaleDownPending
+                    - Completed
+                    - Blocked
+                    type: string
+                  completedAt:
+                    description: CompletedAt records when all scale-in postconditions
+                      became true.
+                    format: date-time
+                    type: string
+                  generation:
+                    description: Generation is the SearchHeadCluster generation that
+                      initiated the operation.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  kind:
+                    description: Kind identifies the lifecycle operation.
+                    enum:
+                    - ScaleIn
+                    type: string
+                  lastTransitionTime:
+                    description: LastTransitionTime records the last checkpoint change.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message explains why the operation is blocked, when
+                      applicable.
+                    type: string
+                  pendingAction:
+                    description: PendingAction is durably recorded before the controller
+                      performs the action.
+                    properties:
+                      type:
+                        description: Type of the operation the controller is allowed
+                          to perform next.
+                        enum:
+                        - RemoveMember
+                        - WaitForMemberRemoval
+                        - SetReplicas
+                        type: string
+                    required:
+                    - type
+                    type: object
+                  startedAt:
+                    description: StartedAt records when the operation was created.
+                    format: date-time
+                    type: string
+                  target:
+                    description: Target identifies the exact StatefulSet and member
+                      affected by the operation.
+                    properties:
+                      memberName:
+                        description: Name of the search-head cluster member being
+                          removed.
+                        type: string
+                      podName:
+                        description: Name of the Pod incarnation being removed.
+                        type: string
+                      pvcDisposition:
+                        description: PVC outcome captured for this scale-in operation.
+                        enum:
+                        - Delete
+                        - Retain
+                        type: string
+                      requestedReplicas:
+                        description: User-requested replica count when the lifecycle
+                          operation started.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      sourcePodUID:
+                        description: UID of the Pod incarnation being removed.
+                        type: string
+                      sourceReplicas:
+                        description: Replica count before this one-member scale-in
+                          step.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      statefulSetUID:
+                        description: UID of the StatefulSet incarnation whose member
+                          is being removed.
+                        type: string
+                      targetReplicas:
+                        description: Replica count after this one-member scale-in
+                          step.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                    required:
+                    - memberName
+                    - podName
+                    - pvcDisposition
+                    - requestedReplicas
+                    - sourcePodUID
+                    - sourceReplicas
+                    - statefulSetUID
+                    - targetReplicas
+                    type: object
+                required:
+                - checkpoint
+                - generation
+                - kind
+                - lastTransitionTime
+                - startedAt
+                - target
+                type: object
               maintenanceMode:
                 description: true if the search head cluster is in maintenance mode
                 type: boolean
