@@ -149,7 +149,7 @@ func TestApplyClusterMaster(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.CommonSplunkSpec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyClusterMaster(ctx, c, cr.(*enterpriseApiV3.ClusterMaster))
+		_, err := ApplyClusterMaster(ctx, c, cr.(*enterpriseApiV3.ClusterMaster), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -160,7 +160,7 @@ func TestApplyClusterMaster(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyClusterMaster(ctx, c, cr.(*enterpriseApiV3.ClusterMaster))
+		_, err := ApplyClusterMaster(ctx, c, cr.(*enterpriseApiV3.ClusterMaster), nil)
 		return true, err
 	}
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
@@ -257,7 +257,7 @@ func TestClusterMasterSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 
 	// Attempt to apply the cluster master spec
-	_, err := ApplyClusterMaster(ctx, c, &cm)
+	_, err := ApplyClusterMaster(ctx, c, &cm, nil)
 
 	// Assert that an error is returned
 	if err == nil {
@@ -406,7 +406,7 @@ func TestApplyClusterMasterWithSmartstore(t *testing.T) {
 
 	// Without S3 keys, ApplyClusterManager should fail
 	current.Kind = "ClusterMaster"
-	_, err := ApplyClusterMaster(ctx, client, &current)
+	_, err := ApplyClusterMaster(ctx, client, &current, nil)
 	if err == nil {
 		t.Errorf("ApplyClusterMaster should fail without S3 secrets configured")
 	}
@@ -435,7 +435,7 @@ func TestApplyClusterMasterWithSmartstore(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.CommonSplunkSpec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyClusterMaster(context.Background(), c, cr.(*enterpriseApiV3.ClusterMaster))
+		_, err := ApplyClusterMaster(context.Background(), c, cr.(*enterpriseApiV3.ClusterMaster), nil)
 		return err
 	}
 
@@ -466,12 +466,12 @@ func TestApplyClusterMasterWithSmartstore(t *testing.T) {
 
 	current.Kind = "ClusterMaster"
 	current.Status.BundlePushTracker.NeedToPushMasterApps = true
-	if _, err = ApplyClusterMaster(context.Background(), client, &current); err != nil {
+	if _, err = ApplyClusterMaster(context.Background(), client, &current, nil); err != nil {
 		t.Errorf("ApplyClusterMaster() should not have returned error")
 	}
 
 	current.Spec.CommonSplunkSpec.EtcVolumeStorageConfig.StorageCapacity = "-abcd"
-	if _, err := ApplyClusterMaster(context.Background(), client, &current); err == nil {
+	if _, err := ApplyClusterMaster(context.Background(), client, &current, nil); err == nil {
 		t.Errorf("ApplyClusterMaster() should have returned error")
 	}
 
@@ -481,7 +481,7 @@ func TestApplyClusterMasterWithSmartstore(t *testing.T) {
 	ss.Spec.Replicas = &replicas
 	ss.Spec.Template.Spec.Containers[0].Image = "splunk/splunk"
 	client.AddObject(ss)
-	if result, err := ApplyClusterMaster(context.Background(), client, &current); err == nil && !result.Requeue {
+	if result, err := ApplyClusterMaster(context.Background(), client, &current, nil); err == nil && !result.Requeue {
 		t.Errorf("ApplyClusterMaster() should have returned error or result.requeue should have been false")
 	}
 
@@ -491,7 +491,7 @@ func TestApplyClusterMasterWithSmartstore(t *testing.T) {
 	client.AddObjects(objects)
 	current.Spec.CommonSplunkSpec.Mock = false
 
-	if _, err := ApplyClusterMaster(context.Background(), client, &current); err == nil {
+	if _, err := ApplyClusterMaster(context.Background(), client, &current, nil); err == nil {
 		t.Errorf("ApplyClusterMaster() should have returned error")
 	}
 }
@@ -568,7 +568,7 @@ func TestAppFrameworkApplyClusterMasterShouldNotFail(t *testing.T) {
 	}
 
 	cm.Kind = "ClusterMaster"
-	_, err = ApplyClusterMaster(context.Background(), client, &cm)
+	_, err = ApplyClusterMaster(context.Background(), client, &cm, nil)
 	if err != nil {
 		t.Errorf("ApplyClusterMaster should not have returned error here.")
 	}
@@ -670,7 +670,7 @@ func TestApplyCLusterMasterDeletion(t *testing.T) {
 	}
 
 	cm.Kind = "ClusterMaster"
-	_, err = ApplyClusterMaster(ctx, c, &cm)
+	_, err = ApplyClusterMaster(ctx, c, &cm, nil)
 	if err != nil {
 		t.Errorf("ApplyClusterMaster should not have returned error here.")
 	}
@@ -1173,7 +1173,7 @@ func TestClusterMasterWitReadyState(t *testing.T) {
 	// simulate create clustermaster instance before reconciliation
 	c.Create(ctx, clustermaster)
 
-	_, err := ApplyClusterMaster(ctx, c, clustermaster)
+	_, err := ApplyClusterMaster(ctx, c, clustermaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for clustermaster with app framework  %v", err)
 		debug.PrintStack()
@@ -1213,7 +1213,7 @@ func TestClusterMasterWitReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyClusterMaster(ctx, c, clustermaster)
+	_, err = ApplyClusterMaster(ctx, c, clustermaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster master with app framework  %v", err)
 		debug.PrintStack()
@@ -1333,7 +1333,7 @@ func TestClusterMasterWitReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyClusterMaster(ctx, c, clustermaster)
+	_, err = ApplyClusterMaster(ctx, c, clustermaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"time"
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
@@ -45,6 +46,7 @@ import (
 
 // ClusterMasterReconciler reconciles a ClusterMaster object
 type ClusterMasterReconciler struct {
+	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
@@ -77,7 +79,7 @@ type ClusterMasterReconciler struct {
 func (r *ClusterMasterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "ClusterMaster")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "ClusterMaster")
-	return clustermaster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
+	return clustermaster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -1336,7 +1336,7 @@ func TestApplyNoahIndexerResourcesCreatesIdentityAwareStatefulSet(t *testing.T) 
 		Data:       map[string][]byte{configworkflow.NoahAuthSecretKey: []byte("unit-test-noah-key")},
 	}))
 
-	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr))
+	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr), nil)
 	require.NoError(t, err)
 	assert.Equal(t, enterpriseApi.PhasePending, phase)
 
@@ -1455,7 +1455,7 @@ func TestApplyNoahIndexerResourcesLabelsSingleVolumeClaim(t *testing.T) {
 		Data:       map[string][]byte{configworkflow.NoahAuthSecretKey: []byte("unit-test-noah-key")},
 	}))
 
-	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr))
+	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr), nil)
 	require.NoError(t, err)
 	assert.Equal(t, enterpriseApi.PhasePending, phase)
 	created := &appsv1.StatefulSet{}
@@ -1535,7 +1535,7 @@ func TestApplyNoahIndexerResourcesDefersBeforeDefaultsGarbageCollection(t *testi
 	require.NoError(t, client.Create(ctx, staleConfigMap))
 	require.NoError(t, client.Create(ctx, staleSecret))
 
-	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr))
+	statefulSet, phase, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr), nil)
 	require.NoError(t, err)
 	assert.Equal(t, enterpriseApi.PhasePending, phase)
 	assert.Equal(t, currentStatefulSet.Name, statefulSet.Name)
@@ -1549,7 +1549,7 @@ func TestApplyNoahIndexerClusterReportsMissingDependency(t *testing.T) {
 	cr := newNoahIndexerDependencyTestCR(7, "missing-noah")
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 
-	_, err := applyNoahIndexerCluster(t.Context(), client, cr)
+	_, err := applyNoahIndexerCluster(t.Context(), client, cr, nil)
 	require.NoError(t, err, "a missing dependency is retryable, not terminal")
 
 	condition := splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionNoahDependencyResolved)
@@ -1570,7 +1570,7 @@ func TestApplyNoahIndexerClusterDeletionDoesNotRequireNoahDependency(t *testing.
 	now := metav1.Now()
 	fixture.cr.DeletionTimestamp = &now
 
-	result, err := applyNoahIndexerCluster(t.Context(), fixture.client, fixture.cr)
+	result, err := applyNoahIndexerCluster(t.Context(), fixture.client, fixture.cr, nil)
 	require.NoError(t, err)
 	assert.Zero(t, result.RequeueAfter)
 	assert.Equal(t, enterpriseApi.PhaseTerminating, fixture.cr.Status.Phase)
@@ -1593,7 +1593,7 @@ func TestApplyNoahIndexerClusterPreservesPeerStatusOnUnknownDependencyReadFailur
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 	client.InduceErrorKind[splcommon.MockClientInduceErrorGet] = assert.AnError
 
-	_, err := applyNoahIndexerCluster(t.Context(), client, cr)
+	_, err := applyNoahIndexerCluster(t.Context(), client, cr, nil)
 	require.Error(t, err)
 
 	condition := splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionNoahDependencyResolved)
@@ -1630,7 +1630,7 @@ func TestApplyNoahIndexerClusterReportsResolvedDependency(t *testing.T) {
 	cr := newNoahIndexerDependencyTestCR(5, "noah")
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 
-	result, err := applyNoahIndexerCluster(t.Context(), client, cr)
+	result, err := applyNoahIndexerCluster(t.Context(), client, cr, nil)
 	require.NoError(t, err)
 	assert.NotZero(t, result.RequeueAfter)
 
@@ -1649,7 +1649,7 @@ func TestApplyNoahIndexerClusterDependencyLossClearsStalePeersReady(t *testing.T
 		metav1.ConditionTrue, enterpriseApi.ReasonNoahPeersReady, "All expected Noah peers are up"))
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 
-	_, err := applyNoahIndexerCluster(t.Context(), client, cr)
+	_, err := applyNoahIndexerCluster(t.Context(), client, cr, nil)
 	require.NoError(t, err, "a missing dependency is retryable, not terminal")
 
 	peers := splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionNoahPeersReady)
@@ -2728,10 +2728,10 @@ func TestNoahIndexerResourcesRecoverAfterDependencyRecreation(t *testing.T) {
 	require.NoError(t, client.Create(ctx, authSecret))
 
 	// Both workloads resolve their dependency and build a StatefulSet.
-	firstSet, _, err := applyNoahIndexerResources(ctx, client, first, newNoahIndexerPodManagerForTest(t, client, first))
+	firstSet, _, err := applyNoahIndexerResources(ctx, client, first, newNoahIndexerPodManagerForTest(t, client, first), nil)
 	require.NoError(t, err)
 	require.NotNil(t, firstSet)
-	secondSet, _, err := applyNoahIndexerResources(ctx, client, second, newNoahIndexerPodManagerForTest(t, client, second))
+	secondSet, _, err := applyNoahIndexerResources(ctx, client, second, newNoahIndexerPodManagerForTest(t, client, second), nil)
 	require.NoError(t, err)
 	require.NotNil(t, secondSet)
 
@@ -2774,7 +2774,7 @@ func TestNoahIndexerResourcesRecoverAfterDependencyRecreation(t *testing.T) {
 	require.NoError(t, client.Create(ctx, recreatedSecret))
 
 	for _, cr := range []*enterpriseApi.IndexerCluster{first, second} {
-		statefulSet, _, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr))
+		statefulSet, _, err := applyNoahIndexerResources(ctx, client, cr, newNoahIndexerPodManagerForTest(t, client, cr), nil)
 		require.NoError(t, err)
 		require.NotNil(t, statefulSet)
 	}

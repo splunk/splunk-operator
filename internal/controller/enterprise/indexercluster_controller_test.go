@@ -62,7 +62,7 @@ var _ = Describe("IndexerCluster Controller", Label("integration"), func() {
 
 		It("Get IndexerCluster custom resource should failed", func() {
 			namespace := "ns-splunk-ic-1"
-			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -75,7 +75,7 @@ var _ = Describe("IndexerCluster Controller", Label("integration"), func() {
 
 		It("Create IndexerCluster custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-ic-2"
-			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -95,7 +95,7 @@ var _ = Describe("IndexerCluster Controller", Label("integration"), func() {
 
 		It("Create IndexerCluster custom resource should succeeded", func() {
 			namespace := "ns-splunk-ic-3"
-			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			indexercluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -108,7 +108,7 @@ var _ = Describe("IndexerCluster Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-ic-4"
-			indexercluster.ApplyIndexerCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster) (reconcile.Result, error) {
+			indexercluster.ApplyIndexerCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -174,7 +174,7 @@ var _ = Describe("IndexerCluster Controller", Label("integration"), func() {
 			ssSpec := testutils.NewIndexerCluster("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			indexercluster.ApplyIndexerCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster) (reconcile.Result, error) {
+			indexercluster.ApplyIndexerCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("missing ClusterManagerRef"))
 			}
 

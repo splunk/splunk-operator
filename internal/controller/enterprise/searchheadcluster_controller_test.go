@@ -57,7 +57,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Get SearchHeadCluster custom resource should failed", func() {
 			namespace := "ns-splunk-shc-1"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -70,7 +70,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Create SearchHeadCluster custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-shc-2"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -90,7 +90,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Create SearchHeadCluster custom resource should succeeded", func() {
 			namespace := "ns-splunk-shc-3"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -103,7 +103,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-shc-4"
-			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster) (reconcile.Result, error) {
+			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -169,7 +169,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 			ssSpec := testutils.NewSearchHeadCluster("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster) (reconcile.Result, error) {
+			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

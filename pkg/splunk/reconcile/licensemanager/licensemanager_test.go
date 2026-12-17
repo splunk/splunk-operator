@@ -132,7 +132,7 @@ func TestApplyLicenseManager(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcileFn := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyLicenseManager(context.Background(), c, cr.(*enterpriseApi.LicenseManager))
+		_, err := ApplyLicenseManager(context.Background(), c, cr.(*enterpriseApi.LicenseManager), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -143,7 +143,7 @@ func TestApplyLicenseManager(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyLicenseManager(context.Background(), c, cr.(*enterpriseApi.LicenseManager))
+		_, err := ApplyLicenseManager(context.Background(), c, cr.(*enterpriseApi.LicenseManager), nil)
 		return true, err
 	}
 	splunkDeletionTester(t, revised, deleteFunc)
@@ -152,7 +152,7 @@ func TestApplyLicenseManager(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 	ctx := context.TODO()
 	current.Spec.LivenessInitialDelaySeconds = -1
-	_, err := ApplyLicenseManager(ctx, c, &current)
+	_, err := ApplyLicenseManager(ctx, c, &current, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -160,7 +160,7 @@ func TestApplyLicenseManager(t *testing.T) {
 	rerr := errors.New(splcommon.Rerr)
 	current.Spec.LivenessInitialDelaySeconds = 5
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
-	_, err = ApplyLicenseManager(ctx, c, &current)
+	_, err = ApplyLicenseManager(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -172,7 +172,7 @@ func TestApplyLicenseManager(t *testing.T) {
 	}
 	c.Create(ctx, nsSec)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorCreate] = rerr
-	_, err = ApplyLicenseManager(ctx, c, &current)
+	_, err = ApplyLicenseManager(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -260,7 +260,7 @@ func TestLicenseManagerSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the license manager spec
-	_, err := ApplyLicenseManager(ctx, c, &lm)
+	_, err := ApplyLicenseManager(ctx, c, &lm, nil)
 
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
@@ -323,7 +323,7 @@ func TestAppFrameworkApplyLicenseManagerShouldNotFail(t *testing.T) {
 	configmap := spltest.GetMockPerCRConfigMap("splunk-license-manager-stack1-configmap")
 	client.AddObject(&configmap)
 
-	_, err = ApplyLicenseManager(ctx, client, &cr)
+	_, err = ApplyLicenseManager(ctx, client, &cr, nil)
 
 	if err != nil {
 		t.Errorf("ApplyLicenseManager should be successful")
@@ -748,7 +748,7 @@ func TestApplyLicenseManagerDeletion(t *testing.T) {
 	}
 	c.ListObj = &pvclist
 
-	_, err = ApplyLicenseManager(ctx, c, &lm)
+	_, err = ApplyLicenseManager(ctx, c, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager should not have returned error here: %v", err)
 	}
@@ -1013,7 +1013,7 @@ func TestLicenseManagerWithReadyState(t *testing.T) {
 		debug.PrintStack()
 	}
 
-	_, err = ApplyLicenseManager(ctx, c, licensemanager)
+	_, err = ApplyLicenseManager(ctx, c, licensemanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for indexer cluster %v", err)
 		debug.PrintStack()
@@ -1054,7 +1054,7 @@ func TestLicenseManagerWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyLicenseManager(ctx, c, licensemanager)
+	_, err = ApplyLicenseManager(ctx, c, licensemanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()
@@ -1130,7 +1130,7 @@ func TestLicenseManagerWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyLicenseManager(ctx, c, licensemanager)
+	_, err = ApplyLicenseManager(ctx, c, licensemanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()
@@ -1349,7 +1349,7 @@ func TestLicenseManagerWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyLicenseManager(ctx, c, licensemanager)
+	_, err = ApplyLicenseManager(ctx, c, licensemanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for license manager with app framework  %v", err)
 		debug.PrintStack()

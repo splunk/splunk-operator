@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"time"
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
@@ -45,6 +46,7 @@ import (
 
 // IndexerClusterReconciler reconciles a IndexerCluster object
 type IndexerClusterReconciler struct {
+	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
@@ -78,7 +80,7 @@ type IndexerClusterReconciler struct {
 func (r *IndexerClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "IndexerCluster")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "IndexerCluster")
-	return indexercluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
+	return indexercluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
 }
 
 // mapNoahClusterToIndexerClusters maps a NoahCluster event to the

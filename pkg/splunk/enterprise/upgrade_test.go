@@ -276,32 +276,32 @@ func TestUpgradePathValidation(t *testing.T) {
 		t.Errorf("create should not have returned error; err=%v", err)
 	}
 
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	// license manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
 
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	// license manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplyIndexerClusterManagershould not have returned error; err=%v", err)
 	}
 
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	// license manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("applyMonitoringConsole should not have returned error; err=%v", err)
 	}
 
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	// license manager statefulset is not created
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}
 
 	// create license manager statefulset
-	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm)
+	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager should not have returned error; err=%v", err)
 	}
@@ -311,25 +311,25 @@ func TestUpgradePathValidation(t *testing.T) {
 	spltest.UpdateStatefulSetsInTest(t, ctx, client, 1, fmt.Sprintf("splunk-%s-license-manager", lm.Name), lm.Namespace)
 	lm.Status.TelAppInstalled = true
 	// create license manager statefulset
-	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm)
+	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager should not have returned error; err=%v", err)
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	// cluster manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
 
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	// cluster manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplyIndexerClusterManagershould not have returned error; err=%v", err)
 	}
 
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	// cluster manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("applyMonitoringConsole should not have returned error; err=%v", err)
@@ -348,7 +348,7 @@ func TestUpgradePathValidation(t *testing.T) {
 		t.Errorf("lm is not in ready state")
 	}
 
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	// lm statefulset should have been created by now, this should pass
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
@@ -359,7 +359,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	spltest.UpdateStatefulSetsInTest(t, ctx, client, 1, fmt.Sprintf("splunk-%s-cluster-manager", cm.Name), cm.Namespace)
 	cm.Status.TelAppInstalled = true
 	// cluster manager is found  and creat
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	// lm statefulset should have been created by now, this should pass
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
@@ -375,13 +375,13 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	// monitoring console statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
 
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	// monitoring console statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplyIndexerClusterManager should not have returned error; err=%v", err)
@@ -389,7 +389,7 @@ func TestUpgradePathValidation(t *testing.T) {
 
 	// Monitoring console is ready now, now this should crete statefulset but statefulset is not in ready phase
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
@@ -422,7 +422,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 	// Now SearchheadCluster should move to READY state
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
@@ -437,7 +437,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	// search head cluster is ready, this should create statefulset but they are not ready
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplyIndexerClusterManager should not have returned error; err=%v", err)
 	}
@@ -462,7 +462,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	// search head cluster is not ready, so wait for search head cluster
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplyIndexerClusterManager should not have returned error; err=%v", err)
 	}
@@ -477,7 +477,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	// mointoring console statefulset is created here
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("applyMonitoringConsole should not have returned error; err=%v", err)
 	}
@@ -485,7 +485,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	spltest.CreatePods(t, ctx, client, "monitoring-console", fmt.Sprintf("splunk-%s-monitoring-console-0", lm.Name), lm.Namespace, lm.Spec.Image)
 	spltest.UpdateStatefulSetsInTest(t, ctx, client, 1, fmt.Sprintf("splunk-%s-monitoring-console", lm.Name), lm.Namespace)
 	// mointoring console statefulset is created here
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("applyMonitoringConsole should not have returned error; err=%v", err)
 	}
@@ -570,33 +570,33 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	lm.Status.TelAppInstalled = true
-	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm)
+	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager after update should not have returned error; err=%v", err)
 	}
 
 	lm.Status.TelAppInstalled = true
-	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm)
+	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager after update should not have returned error; err=%v", err)
 	}
 
 	cm.Status.TelAppInstalled = true
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager after update should not have returned error; err=%v", err)
 	}
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	if err != nil {
 		t.Errorf("applyMonitoringConsole after update should not have returned error; err=%v", err)
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	if err != nil {
 		t.Errorf("ApplyIndexerClusterManager after update should not have returned error; err=%v", err)
 	}
@@ -629,46 +629,46 @@ func TestUpgradePathValidation(t *testing.T) {
 	shc.Status.TelAppInstalled = true
 
 	lm.Status.TelAppInstalled = true
-	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm)
+	_, err = reconcile.ApplyLicenseManager(ctx, client, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseManager after update should not have returned error; err=%v", err)
 	}
 
 	cm.Status.TelAppInstalled = true
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager after update should not have returned error; err=%v", err)
 	}
 
 	cm.Status.TelAppInstalled = true
-	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = clustermanager.ApplyClusterManager(ctx, client, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager after update should not have returned error; err=%v", err)
 	}
 
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	if err != nil {
 		t.Errorf("applyMonitoringConsole after update should not have returned error; err=%v", err)
 	}
 
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, &mc, nil)
 	if err != nil {
 		t.Errorf("applyMonitoringConsole after update should not have returned error; err=%v", err)
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}
 
-	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx)
+	_, err = indexercluster.ApplyIndexerClusterManager(ctx, client, &idx, nil)
 	if err != nil {
 		t.Errorf("ApplyIndexerClusterManager after update should not have returned error; err=%v", err)
 	}

@@ -51,7 +51,7 @@ import (
 )
 
 // apply owns the request-level IndexerCluster reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "IndexerCluster", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -96,11 +96,11 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	var result reconcile.Result
 	var err error
 	if instance.Spec.NoahEnabled() {
-		result, err = applyNoahIndexerCluster(ctx, client, instance)
+		result, err = applyNoahIndexerCluster(ctx, client, instance, policy)
 	} else if instance.Spec.ClusterManagerRef.Name != "" {
-		result, err = ApplyIndexerClusterManager(ctx, client, instance)
+		result, err = ApplyIndexerClusterManager(ctx, client, instance, policy)
 	} else {
-		result, err = ApplyIndexerCluster(ctx, client, instance)
+		result, err = ApplyIndexerCluster(ctx, client, instance, policy)
 	}
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
@@ -146,7 +146,7 @@ var ApplyIndexerClusterManager = applyIndexerClusterManager
 var ApplyIndexerCluster = applyIndexerCluster
 
 // applyIndexerClusterManager reconciles an IndexerCluster using the ClusterManager API.
-func applyIndexerClusterManager(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster) (reconcile.Result, error) {
+func applyIndexerClusterManager(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -300,6 +300,16 @@ func applyIndexerClusterManager(ctx context.Context, client splcommon.Controller
 		eventPublisher.Warning(ctx, "GetIndexerStatefulSetFailed", "Get Indexer stateful set failed. Check operator logs for details.")
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Failed to create or update StatefulSet")
 		return result, err
+	}
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
 	}
 
 	// Note:
@@ -496,7 +506,7 @@ func applyIndexerClusterManager(ctx context.Context, client splcommon.Controller
 }
 
 // applyIndexerCluster reconciles an IndexerCluster using the legacy ClusterMaster API.
-func applyIndexerCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster) (reconcile.Result, error) {
+func applyIndexerCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -645,6 +655,16 @@ func applyIndexerCluster(ctx context.Context, client splcommon.ControllerClient,
 		eventPublisher.Warning(ctx, "GetIndexerStatefulSetFailed", "Get Indexer stateful set failed. Check operator logs for details.")
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Failed to create or update StatefulSet")
 		return result, err
+	}
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
 	}
 
 	// Note:

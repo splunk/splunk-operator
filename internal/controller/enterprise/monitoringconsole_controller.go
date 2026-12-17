@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"time"
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
@@ -44,6 +45,7 @@ import (
 
 // MonitoringConsoleReconciler reconciles a MonitoringConsole object
 type MonitoringConsoleReconciler struct {
+	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
@@ -76,7 +78,7 @@ type MonitoringConsoleReconciler struct {
 func (r *MonitoringConsoleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "MonitoringConsole")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "MonitoringConsole")
-	return monitoringconsole.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
+	return monitoringconsole.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
 }
 
 // SetupWithManager sets up the controller with the Manager.

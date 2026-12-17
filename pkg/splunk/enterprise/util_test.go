@@ -2940,7 +2940,7 @@ func TestGetCurrentImage(t *testing.T) {
 		WithStatusSubresource(&enterpriseApi.IngestorCluster{})
 	client := builder.Build()
 	client.Create(ctx, &current)
-	_, err := clustermanager.ApplyClusterManager(ctx, client, &current, nil)
+	_, err := clustermanager.ApplyClusterManager(ctx, client, &current, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}

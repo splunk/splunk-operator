@@ -126,7 +126,7 @@ func TestApplyLicenseMaster(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyLicenseMaster(context.Background(), c, cr.(*enterpriseApiV3.LicenseMaster))
+		_, err := ApplyLicenseMaster(context.Background(), c, cr.(*enterpriseApiV3.LicenseMaster), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -137,7 +137,7 @@ func TestApplyLicenseMaster(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyLicenseMaster(context.Background(), c, cr.(*enterpriseApiV3.LicenseMaster))
+		_, err := ApplyLicenseMaster(context.Background(), c, cr.(*enterpriseApiV3.LicenseMaster), nil)
 		return true, err
 	}
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
@@ -146,7 +146,7 @@ func TestApplyLicenseMaster(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 	ctx := context.TODO()
 	current.Spec.LivenessInitialDelaySeconds = -1
-	_, err := ApplyLicenseMaster(ctx, c, &current)
+	_, err := ApplyLicenseMaster(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -154,7 +154,7 @@ func TestApplyLicenseMaster(t *testing.T) {
 	rerr := errors.New(splcommon.Rerr)
 	current.Spec.LivenessInitialDelaySeconds = 5
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
-	_, err = ApplyLicenseMaster(ctx, c, &current)
+	_, err = ApplyLicenseMaster(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -166,7 +166,7 @@ func TestApplyLicenseMaster(t *testing.T) {
 	}
 	c.Create(ctx, nsSec)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorCreate] = rerr
-	_, err = ApplyLicenseMaster(ctx, c, &current)
+	_, err = ApplyLicenseMaster(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -284,7 +284,7 @@ func TestLicenseMasterSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 
 	// Attempt to apply the license master spec
-	_, err := ApplyLicenseMaster(ctx, c, &lm)
+	_, err := ApplyLicenseMaster(ctx, c, &lm, nil)
 
 	// Assert that an error is returned
 	if err == nil {
@@ -350,7 +350,7 @@ func TestAppFrameworkApplyLicenseMasterShouldNotFail(t *testing.T) {
 	configmap := spltest.GetMockPerCRConfigMap("splunk-license-master-stack1-configmap")
 	client.AddObject(&configmap)
 
-	_, err = ApplyLicenseMaster(ctx, client, &cr)
+	_, err = ApplyLicenseMaster(ctx, client, &cr, nil)
 
 	if err != nil {
 		t.Errorf("ApplyLicenseMaster should be successful")
@@ -775,7 +775,7 @@ func TestApplyLicenseMasterDeletion(t *testing.T) {
 	}
 	c.ListObj = &pvclist
 
-	_, err = ApplyLicenseMaster(ctx, c, &lm)
+	_, err = ApplyLicenseMaster(ctx, c, &lm, nil)
 	if err != nil {
 		t.Errorf("ApplyLicenseMaster should not have returned error here: %v", err)
 	}
@@ -1057,7 +1057,7 @@ func TestLicenseMasterWithReadyState(t *testing.T) {
 		t.Errorf("Unexpected error while running reconciliation for license master %v", err)
 		debug.PrintStack()
 	}
-	_, err = ApplyLicenseMaster(ctx, c, licensemaster)
+	_, err = ApplyLicenseMaster(ctx, c, licensemaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for license master %v", err)
 		debug.PrintStack()
@@ -1100,7 +1100,7 @@ func TestLicenseMasterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyLicenseMaster(ctx, c, licensemaster)
+	_, err = ApplyLicenseMaster(ctx, c, licensemaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for license master with app framework  %v", err)
 		debug.PrintStack()
@@ -1276,7 +1276,7 @@ func TestLicenseMasterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = clustermaster.ApplyClusterMaster(ctx, c, clustermanager)
+	_, err = clustermaster.ApplyClusterMaster(ctx, c, clustermanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster master with app framework  %v", err)
 		debug.PrintStack()
@@ -1350,7 +1350,7 @@ func TestLicenseMasterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = clustermaster.ApplyClusterMaster(ctx, c, clustermanager)
+	_, err = clustermaster.ApplyClusterMaster(ctx, c, clustermanager, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster master with app framework  %v", err)
 		debug.PrintStack()
@@ -1387,7 +1387,7 @@ func TestLicenseMasterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyLicenseMaster(ctx, c, licensemaster)
+	_, err = ApplyLicenseMaster(ctx, c, licensemaster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for license master with app framework  %v", err)
 		debug.PrintStack()

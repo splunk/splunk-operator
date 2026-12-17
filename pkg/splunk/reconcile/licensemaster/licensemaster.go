@@ -18,6 +18,7 @@ package licensemaster
 import (
 	"context"
 	"fmt"
+
 	"reflect"
 	"time"
 
@@ -45,7 +46,7 @@ import (
 )
 
 // apply owns the request-level LicenseMaster reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "LicenseMaster", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -65,7 +66,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
 
-	result, err := ApplyLicenseMaster(ctx, client, instance)
+	result, err := ApplyLicenseMaster(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -79,7 +80,7 @@ var Apply = apply
 // ApplyLicenseMaster reconciles the state for the Splunk Enterprise license master.
 var ApplyLicenseMaster = applyLicenseMaster
 
-func applyLicenseMaster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApiV3.LicenseMaster) (reconcile.Result, error) {
+func applyLicenseMaster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApiV3.LicenseMaster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -186,6 +187,16 @@ func applyLicenseMaster(ctx context.Context, client splcommon.ControllerClient, 
 	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, nil, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		cr.Status.Phase = enterpriseApi.PhaseError
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		cr.Status.Phase = enterpriseApi.PhasePending
+		return result, nil
+	}
+
 	phase, err := mgr.Update(ctx, client, statefulSet, 1)
 	if err != nil {
 		return result, err

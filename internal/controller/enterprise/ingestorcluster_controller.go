@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -42,6 +43,7 @@ import (
 
 // IngestorClusterReconciler reconciles a IngestorCluster object
 type IngestorClusterReconciler struct {
+	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
@@ -77,7 +79,7 @@ func (r *IngestorClusterReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}()
 
-	result, err := ingestorcluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
+	result, err := ingestorcluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
 	return result, err
 }
 

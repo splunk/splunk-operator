@@ -666,6 +666,42 @@ func GetStatefulSetImage(ctx context.Context, c splcommon.ControllerClient, cr s
 	return "", fmt.Errorf("unable to get image from statefulset of type %s", instanceType.ToString())
 }
 
+// HasRetainedStatefulSetResources reports whether Pods or PVCs in the namespace
+// match the StatefulSet's generated names. The StatefulSet itself can be absent.
+func HasRetainedStatefulSetResources(ctx context.Context, reader client.Reader, key types.NamespacedName) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(key.Namespace)); err != nil {
+		return false, fmt.Errorf("read remaining Pods for StatefulSet %s: %w", key, err)
+	}
+	for _, pod := range pods.Items {
+		if matchesStatefulSetResourceName(pod.Name, func(name string) bool { return name == key.Name }) {
+			return true, nil
+		}
+	}
+
+	claims := &corev1.PersistentVolumeClaimList{}
+	if err := reader.List(ctx, claims, client.InNamespace(key.Namespace)); err != nil {
+		return false, fmt.Errorf("read retained claims for StatefulSet %s: %w", key, err)
+	}
+	for _, claim := range claims.Items {
+		if matchesStatefulSetResourceName(claim.Name, func(name string) bool { return strings.HasSuffix(name, "-"+key.Name) }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// matchesStatefulSetResourceName checks the prefix and trailing ordinal in
+// <statefulset>-<ordinal> or <claim>-<statefulset>-<ordinal>.
+func matchesStatefulSetResourceName(name string, matchesPrefix func(string) bool) bool {
+	separator := strings.LastIndexByte(name, '-')
+	if separator < 0 || !matchesPrefix(name[:separator]) {
+		return false
+	}
+	ordinal, err := strconv.ParseInt(name[separator+1:], 10, 32)
+	return err == nil && ordinal >= 0
+}
+
 // DeleteReferencesToAutomatedMCIfExists deletes the automated MC sts. This is when customer migrates from automated MC to MC CRD
 // Check if MC CR is not the owner of the MC statefulset then delete that Statefulset
 func DeleteReferencesToAutomatedMCIfExists(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, namespacedName types.NamespacedName) error {

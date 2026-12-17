@@ -52,6 +52,7 @@ import (
 	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
@@ -101,7 +102,7 @@ func TestApplyIndexerClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIndexerClusterManager(ctx, c, cr)
+		_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 
@@ -120,7 +121,7 @@ func TestApplyIndexerClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIndexerClusterManager(ctx, c, cr)
+		_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 
@@ -150,7 +151,7 @@ func TestApplyIndexerClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIndexerClusterManager(ctx, c, cr)
+		_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 }
@@ -176,14 +177,14 @@ func TestApplyIndexerClusterOld(t *testing.T) {
 	}
 
 	// Initial run: missing ClusterManagerRef — stalled spec validation failure, returns terminal error (no requeue)
-	_, err := ApplyIndexerCluster(ctx, c, &idxCr)
+	_, err := ApplyIndexerCluster(ctx, c, &idxCr, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
 
 	rerr := errors.New(splcommon.Rerr)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
-	_, err = ApplyIndexerCluster(ctx, c, &idxCr)
+	_, err = ApplyIndexerCluster(ctx, c, &idxCr, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -195,7 +196,7 @@ func TestApplyIndexerClusterOld(t *testing.T) {
 		Namespace: "test",
 	}
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = nil
-	ApplyIndexerCluster(ctx, c, &idxCr)
+	ApplyIndexerCluster(ctx, c, &idxCr, nil)
 
 	// Set CM Ref, but with CM
 	cMasterCr := enterpriseApiV3.ClusterMaster{
@@ -212,10 +213,10 @@ func TestApplyIndexerClusterOld(t *testing.T) {
 		Name:      "test",
 		Namespace: "test",
 	}
-	ApplyIndexerCluster(ctx, c, &idxCr)
+	ApplyIndexerCluster(ctx, c, &idxCr, nil)
 
 	cMasterCr.Status.Phase = enterpriseApi.PhaseReady
-	_, err = ApplyIndexerCluster(ctx, c, &idxCr)
+	_, err = ApplyIndexerCluster(ctx, c, &idxCr, nil)
 	if err == nil {
 		t.Errorf("Expected error for verifyRFPeers")
 	}
@@ -223,13 +224,13 @@ func TestApplyIndexerClusterOld(t *testing.T) {
 	cMasterCr.Status.Phase = enterpriseApi.PhasePending
 	cTS := metav1.Now()
 	idxCr.ObjectMeta.DeletionTimestamp = &cTS
-	_, err = ApplyIndexerCluster(ctx, c, &idxCr)
+	_, err = ApplyIndexerCluster(ctx, c, &idxCr, nil)
 	if err != nil {
 		t.Errorf("Not Expecting an error")
 	}
 
 	idxCr.ObjectMeta.DeletionTimestamp = nil
-	_, err = ApplyIndexerCluster(ctx, c, &idxCr)
+	_, err = ApplyIndexerCluster(ctx, c, &idxCr, nil)
 	if err != nil {
 		t.Errorf("Not expecting an error, listing empty")
 	}
@@ -237,6 +238,7 @@ func TestApplyIndexerClusterOld(t *testing.T) {
 
 func TestApplyIndexerCluster(t *testing.T) {
 	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+	t.Run("upgrade check precedes secret rotation", testUpgradeCheckPrecedesIndexerSecretRotation)
 	funcCalls := []spltest.MockFuncCall{
 		{MetaName: "*v1.Secret-test-splunk-test-secret"},
 		{MetaName: "*v1.Secret-test-splunk-test-secret"},
@@ -320,7 +322,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcileFn := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyIndexerClusterManager(context.TODO(), c, cr.(*enterpriseApi.IndexerCluster))
+		_, err := ApplyIndexerClusterManager(context.TODO(), c, cr.(*enterpriseApi.IndexerCluster), nil)
 		return err
 	}
 	clusterManagerInitObj := &enterpriseApi.ClusterManager{
@@ -340,7 +342,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyIndexerClusterManager(context.TODO(), c, cr.(*enterpriseApi.IndexerCluster))
+		_, err := ApplyIndexerClusterManager(context.TODO(), c, cr.(*enterpriseApi.IndexerCluster), nil)
 		return true, err
 	}
 	splunkDeletionTester(t, revised, deleteFunc)
@@ -352,7 +354,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 	rerr := errors.New(splcommon.Rerr)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
-	_, err := ApplyIndexerClusterManager(ctx, c, &current)
+	_, err := ApplyIndexerClusterManager(ctx, c, &current, nil)
 	if err == nil {
 		t.Errorf("expected non-nil error when ApplySplunkConfig fails due to GET error")
 	}
@@ -362,7 +364,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 	noRefCR := current.DeepCopy()
 	noRefCR.Spec.ClusterManagerRef = corev1.ObjectReference{}
 	noRefCR.Spec.ClusterMasterRef = corev1.ObjectReference{}
-	_, err = ApplyIndexerClusterManager(ctx, spltest.NewMockClientWithNamespaces("test", "default"), noRefCR)
+	_, err = ApplyIndexerClusterManager(ctx, spltest.NewMockClientWithNamespaces("test", "default"), noRefCR, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -382,7 +384,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 		Name:      "manager1",
 		Namespace: "test",
 	}
-	_, err = ApplyIndexerClusterManager(ctx, c, &current)
+	_, err = ApplyIndexerClusterManager(ctx, c, &current, nil)
 	if err != nil {
 		t.Errorf("Expected error")
 	}
@@ -395,7 +397,7 @@ func TestApplyIndexerCluster(t *testing.T) {
 	newc.Create(ctx, nsSec)
 	newc.Create(ctx, &cManager)
 	newc.InduceErrorKind[splcommon.MockClientInduceErrorCreate] = rerr
-	_, err = ApplyIndexerClusterManager(ctx, newc, &current)
+	_, err = ApplyIndexerClusterManager(ctx, newc, &current, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -1446,20 +1448,20 @@ func TestInvalidIndexerClusterSpec(t *testing.T) {
 	cm.Status.Phase = enterpriseApi.PhaseReady
 	// Empty ClusterManagerRef is caught in validateIndexerClusterSpec — terminal path returns nil (no requeue)
 	cr.Spec.ClusterManagerRef.Name = ""
-	_, err := ApplyIndexerClusterManager(context.TODO(), c, &cr)
+	_, err := ApplyIndexerClusterManager(context.TODO(), c, &cr, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
 
 	cr.Spec.ClusterManagerRef.Name = "manager1"
 	// verifyRFPeers should return err here
-	if _, err := ApplyIndexerClusterManager(context.TODO(), c, &cr); err == nil {
+	if _, err := ApplyIndexerClusterManager(context.TODO(), c, &cr, nil); err == nil {
 		t.Errorf("ApplyIndxerCluster() should have returned error")
 	}
 
 	cm.Status.Phase = enterpriseApi.PhaseError
 	cr.Spec.CommonSplunkSpec.EtcVolumeStorageConfig.StorageCapacity = "-abcd"
-	if _, err := ApplyIndexerClusterManager(context.TODO(), c, &cr); err == nil {
+	if _, err := ApplyIndexerClusterManager(context.TODO(), c, &cr, nil); err == nil {
 		t.Errorf("ApplyIndxerCluster() should have returned error")
 	}
 }
@@ -1573,7 +1575,7 @@ func TestIndexerClusterSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the indexer cluster spec
-	_, err := ApplyIndexerCluster(ctx, c, &idxc)
+	_, err := ApplyIndexerCluster(ctx, c, &idxc, nil)
 
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
@@ -1595,12 +1597,12 @@ func TestApplyIndexerClusterValidationFailureReturnsTerminalError(t *testing.T) 
 	}
 	c := spltest.NewMockClient()
 
-	_, err := ApplyIndexerCluster(context.TODO(), c, &idxc)
+	_, err := ApplyIndexerCluster(context.TODO(), c, &idxc, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("expected terminal error from validation failure, got: %v", err)
 	}
 
-	_, err = ApplyIndexerCluster(context.TODO(), c, &idxc)
+	_, err = ApplyIndexerCluster(context.TODO(), c, &idxc, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("expected terminal error from persisting validation failure, got: %v", err)
 	}
@@ -2090,7 +2092,7 @@ func TestIndexerClusterWithReadyState(t *testing.T) {
 		}
 		return response, err
 	}
-	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster)
+	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for indexer cluster %v", err)
 		debug.PrintStack()
@@ -2131,7 +2133,7 @@ func TestIndexerClusterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster)
+	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()
@@ -2208,7 +2210,7 @@ func TestIndexerClusterWithReadyState(t *testing.T) {
 	indexercluster.Status.IndexingReady = true
 	indexercluster.Status.ServiceReady = true
 	// call reconciliation
-	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster)
+	_, err = ApplyIndexerClusterManager(ctx, c, indexercluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for indexer cluster with app framework  %v", err)
 		debug.PrintStack()
@@ -3494,7 +3496,7 @@ func TestApplyIndexerClusterManager_QueueCredsSecretLifecycle(t *testing.T) {
 	}
 
 	// --- Pass 1: reconcile creates the credentials Secret and mounts it ---
-	_, err := ApplyIndexerClusterManager(ctx, c, cr)
+	_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList := listCredsSecrets(t, ctx, c, crName)
@@ -3532,7 +3534,7 @@ func TestApplyIndexerClusterManager_QueueCredsSecretLifecycle(t *testing.T) {
 	rotated.Data["s3_secret_key"] = []byte("rotated-secret")
 	require.NoError(t, c.Update(ctx, rotated))
 
-	_, err = ApplyIndexerClusterManager(ctx, c, cr)
+	_, err = ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList = listCredsSecrets(t, ctx, c, crName)
@@ -3765,7 +3767,7 @@ func TestIdxcQueueRefChangeRollsPodsDeclarative(t *testing.T) {
 	}
 
 	// --- Pass 1: reconcile with old queue ---
-	_, err := ApplyIndexerClusterManager(ctx, c, cr)
+	_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	cmListOld := listCredsConfigMaps(t, ctx, c, crName)
@@ -3787,7 +3789,7 @@ func TestIdxcQueueRefChangeRollsPodsDeclarative(t *testing.T) {
 	recorder.events = []mockEvent{}
 	cr.Spec.QueueRef = &corev1.ObjectReference{Name: queueNew.Name}
 
-	_, err = ApplyIndexerClusterManager(ctx, c, cr)
+	_, err = ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	// New queue config → new content-addressed names.
@@ -3995,7 +3997,7 @@ func TestIdxcQueueRefRemovedGCsResources(t *testing.T) {
 	}
 
 	// --- Pass 1: reconcile with queue set ---
-	_, err := ApplyIndexerClusterManager(ctx, c, cr)
+	_, err := ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	require.Len(t, listCredsConfigMaps(t, ctx, c, crName), 1, "pass 1 must create exactly one defaults ConfigMap")
@@ -4005,7 +4007,7 @@ func TestIdxcQueueRefRemovedGCsResources(t *testing.T) {
 	cr.Spec.QueueRef = nil
 	cr.Spec.ObjectStorageRef = nil
 
-	_, err = ApplyIndexerClusterManager(ctx, c, cr)
+	_, err = ApplyIndexerClusterManager(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	remaining := listCredsConfigMaps(t, ctx, c, crName)
@@ -4023,4 +4025,43 @@ func TestIdxcQueueRefRemovedGCsResources(t *testing.T) {
 	}
 	assert.Contains(t, defaultsURL, resources.DefaultsMountPath(), "SPLUNK_DEFAULTS_URL retains the local KV Store defaults ConfigMap mount")
 	assert.NotContains(t, defaultsURL, resources.SecretMountPath(), "SPLUNK_DEFAULTS_URL must not reference the removed credentials Secret mount")
+}
+
+func testUpgradeCheckPrecedesIndexerSecretRotation(t *testing.T) {
+	ctx := t.Context()
+	c, applied, stalePod, cr, _ := newSecretRotationWorkflowFixture(t, 1)
+	cr.Spec.Image = "splunk/splunk:10.12.0"
+	require.NoError(t, c.Create(ctx, cr))
+	manager := &enterpriseApi.ClusterManager{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Spec.ClusterManagerRef.Name},
+		Status:     enterpriseApi.ClusterManagerStatus{Phase: enterpriseApi.PhaseReady},
+	}
+	require.NoError(t, c.Create(ctx, manager))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(manager), manager))
+	require.Equal(t, enterpriseApi.PhaseReady, manager.Status.Phase)
+
+	oldVerify := VerifyRFPeersCall
+	t.Cleanup(func() { VerifyRFPeersCall = oldVerify })
+	VerifyRFPeersCall = func(context.Context, splcommon.ControllerClient, *enterpriseApi.IndexerCluster) error { return nil }
+
+	applied.CreationTimestamp = metav1.Now()
+	require.NoError(t, c.Update(ctx, applied))
+	oldImage := reconcileutil.StatefulSetTarget(applied).Image
+	stalePod.Labels = resources.GetSplunkLabels(cr.Name, splcommon.SplunkIndexer, cr.Spec.ClusterManagerRef.Name)
+	require.NoError(t, c.Update(ctx, stalePod))
+
+	calls := 0
+	policy := spltest.SplunkVersionPolicyFunc(func(_ context.Context, _ client.Reader, req splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error) {
+		calls++
+		require.Equal(t, oldImage, req.Current.Reference)
+		require.Equal(t, cr.Spec.Image, req.Requested.Reference)
+		return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyBlock, Reason: enterpriseApi.ReasonKVMigrationIncomplete, Message: "Complete KV migration first."}, nil
+	})
+	result, err := ApplyIndexerClusterManager(ctx, c, cr, policy)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, 1, calls)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(applied), applied))
+	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(applied).Image)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(stalePod), stalePod))
 }

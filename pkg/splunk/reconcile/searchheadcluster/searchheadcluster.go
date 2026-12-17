@@ -51,7 +51,7 @@ import (
 )
 
 // apply owns the request-level SearchHeadCluster reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "SearchHeadCluster", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -93,7 +93,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	// Pass event recorder through context
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
-	result, err := ApplySearchHeadCluster(ctx, client, instance)
+	result, err := ApplySearchHeadCluster(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -251,7 +251,7 @@ func refineProgressingReason(cr *enterpriseApi.SearchHeadCluster) {
 const numberOfDeployerReplicas = 1
 
 // applySearchHeadCluster reconciles the state for a Splunk Enterprise search head cluster.
-func applySearchHeadCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster) (reconcile.Result, error) {
+func applySearchHeadCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
 		Requeue:      true,
@@ -411,6 +411,20 @@ func applySearchHeadCluster(ctx context.Context, client splcommon.ControllerClie
 		return result, err
 	}
 
+	// Check both tiers before either pod manager publishes the image. The
+	// search-head builder uses the same defaulted CR image as the deployer.
+	searchHeadTarget := reconcileutil.StatefulSetTargetForRole(cr.Name, splcommon.SplunkSearchHead, cr.Spec.Image)
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet), searchHeadTarget)
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		cr.Status.DeployerPhase = enterpriseApi.PhasePending
+		return result, nil
+	}
+
 	// CSPL-3060 - If statefulSet is not created, avoid upgrade path validation
 	if !statefulSet.CreationTimestamp.IsZero() {
 		continueReconcile, err := upgrade.UpgradePathValidation(ctx, client, cr, cr.Spec.CommonSplunkSpec, nil)
@@ -532,11 +546,11 @@ func applySearchHeadCluster(ctx context.Context, client splcommon.ControllerClie
 // tests. Noah-backed SearchHeadClusters (spec.noahClusterRef set) have no
 // deployer and reconcile through a dedicated path; classic clusters are
 // unaffected.
-var ApplySearchHeadCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster) (reconcile.Result, error) {
+var ApplySearchHeadCluster = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	if cr.Spec.NoahEnabled() {
-		return ApplySearchHeadClusterNoah(ctx, client, cr)
+		return ApplySearchHeadClusterNoah(ctx, client, cr, policy)
 	}
-	return applySearchHeadCluster(ctx, client, cr)
+	return applySearchHeadCluster(ctx, client, cr, policy)
 }
 
 // getSearchHeadStatefulSet returns a Kubernetes StatefulSet object for Splunk Enterprise search heads.

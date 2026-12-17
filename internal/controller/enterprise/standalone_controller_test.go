@@ -46,7 +46,7 @@ var _ = Describe("Standalone Controller", Label("integration"), func() {
 
 		It("Get Standalone custom resource should failed", func() {
 			namespace := "ns-splunk-st-1"
-			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -59,7 +59,7 @@ var _ = Describe("Standalone Controller", Label("integration"), func() {
 
 		It("Create Standalone custom resource with annotations delegates reconcile", func() {
 			namespace := "ns-splunk-st-2"
-			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -78,7 +78,7 @@ var _ = Describe("Standalone Controller", Label("integration"), func() {
 
 		It("Create Standalone custom resource should succeeded", func() {
 			namespace := "ns-splunk-st-3"
-			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+			standalone.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -91,7 +91,7 @@ var _ = Describe("Standalone Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-st-4"
-			standalone.ApplyStandalone = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.Standalone) (reconcile.Result, error) {
+			standalone.ApplyStandalone = func(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.Standalone, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -157,7 +157,7 @@ var _ = Describe("Standalone Controller", Label("integration"), func() {
 			ssSpec := testutils.NewStandalone("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			standalone.ApplyStandalone = func(ctx context.Context, cl splcommon.ControllerClient, cr *enterpriseApi.Standalone) (reconcile.Result, error) {
+			standalone.ApplyStandalone = func(ctx context.Context, cl splcommon.ControllerClient, cr *enterpriseApi.Standalone, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

@@ -34,6 +34,7 @@ import (
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -42,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -83,6 +85,7 @@ func init() {
 
 func TestApplyStandalone(t *testing.T) {
 	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+	t.Run("version policy blocks and resumes install and image changes", testVersionPolicyBlocksAndResumes)
 	funcCalls := []spltest.MockFuncCall{
 		{MetaName: "*v1.Secret-test-splunk-test-secret"},
 		{MetaName: "*v1.Secret-test-splunk-test-secret"},
@@ -158,7 +161,7 @@ func TestApplyStandalone(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcileFn := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone))
+		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -169,7 +172,7 @@ func TestApplyStandalone(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone))
+		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone), nil)
 		return true, err
 	}
 	splunkDeletionTester(t, revised, deleteFunc)
@@ -179,7 +182,7 @@ func TestApplyStandalone(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 	ctx := context.TODO()
 	_ = errors.New(splcommon.Rerr)
-	_, err := ApplyStandalone(ctx, c, &current)
+	_, err := ApplyStandalone(ctx, c, &current, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -227,7 +230,7 @@ func TestApplyStandalone(t *testing.T) {
 			},
 		},
 	}
-	ApplyStandalone(ctx, c, &current)
+	ApplyStandalone(ctx, c, &current, nil)
 }
 
 func TestApplyPaused(t *testing.T) {
@@ -252,7 +255,7 @@ func TestApplyPaused(t *testing.T) {
 		t.Fatalf("failed to create Standalone: %v", err)
 	}
 
-	result, err := Apply(ctx, c, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, nil)
+	result, err := Apply(ctx, c, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, nil, nil)
 	if err != nil {
 		t.Fatalf("Apply() returned error: %v", err)
 	}
@@ -380,7 +383,7 @@ func TestApplyStandaloneWithSmartstore(t *testing.T) {
 	client := spltest.NewMockClientWithNamespaces("test", "default")
 
 	// Without S3 keys, ApplyStandalone should fail
-	_, err := ApplyStandalone(context.Background(), client, &current)
+	_, err := ApplyStandalone(context.Background(), client, &current, nil)
 	if err == nil {
 		t.Errorf("ApplyStandalone should fail without S3 secrets configured")
 	}
@@ -401,7 +404,7 @@ func TestApplyStandaloneWithSmartstore(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone))
+		_, err := ApplyStandalone(context.Background(), c, cr.(*enterpriseApi.Standalone), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -596,7 +599,7 @@ func TestStandaloneSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the standalone spec
-	_, err := ApplyStandalone(ctx, c, &standalone)
+	_, err := ApplyStandalone(ctx, c, &standalone, nil)
 
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
@@ -645,7 +648,7 @@ func TestApplyStandaloneSmartstoreKeyChangeDetection(t *testing.T) {
 		t.Error(err.Error())
 	}
 
-	_, err = ApplyStandalone(context.Background(), client, &current)
+	_, err = ApplyStandalone(context.Background(), client, &current, nil)
 	if err != nil {
 		t.Errorf("ApplyStandalone should not fail with full configuration")
 	}
@@ -731,7 +734,7 @@ func TestAppFrameworkApplyStandaloneShouldNotFail(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", appframework.TmpAppDownloadDir)
 	}
 
-	_, err = ApplyStandalone(ctx, client, &cr)
+	_, err = ApplyStandalone(ctx, client, &cr, nil)
 
 	if err != nil {
 		t.Errorf("ApplyStandalone should be successful")
@@ -802,7 +805,7 @@ func TestAppFrameworkApplyStandaloneScalingUpShouldNotFail(t *testing.T) {
 	if err != nil {
 		t.Errorf("Unable to create download directory for apps :%s", appframework.TmpAppDownloadDir)
 	}
-	_, err = ApplyStandalone(ctx, client, &cr)
+	_, err = ApplyStandalone(ctx, client, &cr, nil)
 
 	if err != nil {
 		t.Errorf("ApplyStandalone should be successful")
@@ -810,7 +813,7 @@ func TestAppFrameworkApplyStandaloneScalingUpShouldNotFail(t *testing.T) {
 
 	// now scale up
 	cr.Spec.Replicas = 2
-	_, err = ApplyStandalone(ctx, client, &cr)
+	_, err = ApplyStandalone(ctx, client, &cr, nil)
 	if err != nil {
 		t.Errorf("ApplyStandalone should be successful")
 	}
@@ -908,7 +911,7 @@ func TestApplyStandaloneDeletion(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", appframework.TmpAppDownloadDir)
 	}
 
-	_, err = ApplyStandalone(ctx, c, &stand1)
+	_, err = ApplyStandalone(ctx, c, &stand1, nil)
 	if err != nil {
 		t.Errorf("ApplyStandalone should not have returned error here.")
 	}
@@ -1070,7 +1073,7 @@ func TestStandaloneWitAppFramework(t *testing.T) {
 	c.Create(ctx, standalone)
 
 	// call reconciliation
-	_, err := ApplyStandalone(ctx, c, standalone)
+	_, err := ApplyStandalone(ctx, c, standalone, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for standalone with app framework  %v", err)
 		debug.PrintStack()
@@ -1230,7 +1233,7 @@ func TestStandaloneWithReadyState(t *testing.T) {
 	// simulate create standalone instance before reconciliation
 	c.Create(ctx, &standalone)
 
-	_, err = ApplyStandalone(ctx, c, &standalone)
+	_, err = ApplyStandalone(ctx, c, &standalone, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for standalone with app framework  %v", err)
 		debug.PrintStack()
@@ -1270,7 +1273,7 @@ func TestStandaloneWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyStandalone(ctx, c, &standalone)
+	_, err = ApplyStandalone(ctx, c, &standalone, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for standalone with app framework  %v", err)
 		debug.PrintStack()
@@ -1390,7 +1393,7 @@ func TestStandaloneWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplyStandalone(ctx, c, &standalone)
+	_, err = ApplyStandalone(ctx, c, &standalone, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for standalone with app framework  %v", err)
 		debug.PrintStack()
@@ -1424,7 +1427,7 @@ func TestSmartstoreApplyStandaloneFailsOnInvalidSmartStoreConfig(t *testing.T) {
 
 	client := spltest.NewMockClient()
 
-	_, err := ApplyStandalone(context.Background(), client, &cr)
+	_, err := ApplyStandalone(context.Background(), client, &cr, nil)
 	// validateSmartstoreSpec is called inside ValidateStandaloneSpec — stalled, returns terminal error
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
@@ -2161,4 +2164,83 @@ func newFakeClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
 				return err
 			},
 		})
+}
+
+func testVersionPolicyBlocksAndResumes(t *testing.T) {
+	ctx := t.Context()
+	oldImage, newImage := "splunk/splunk:10.9.0", "splunk/splunk:10.12.0"
+	t.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", oldImage)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "stack"}}
+	key := client.ObjectKeyFromObject(cr)
+	stsKey := client.ObjectKey{Namespace: cr.Namespace, Name: splutil.GetSplunkStatefulsetName(splcommon.SplunkStandalone, cr.Name)}
+	c := newFakeClientBuilder(scheme).WithStatusSubresource(cr).WithObjects(cr).Build()
+
+	allow := false
+	calls := 0
+	policy := spltest.SplunkVersionPolicyFunc(func(_ context.Context, _ client.Reader, req splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error) {
+		calls++
+		if req.FreshInstall {
+			require.Empty(t, req.Current)
+			require.Equal(t, oldImage, req.Requested.Reference)
+			if allow {
+				return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyAllow}, nil
+			}
+			return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyBlock, Reason: enterpriseApi.ReasonKVServiceNotReady, Message: "Wait for the KVService to become ready."}, nil
+		}
+		require.Equal(t, oldImage, req.Current.Reference)
+		require.Equal(t, newImage, req.Requested.Reference)
+		if allow {
+			return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyAllow}, nil
+		}
+		return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyBlock, Reason: enterpriseApi.ReasonKVMigrationIncomplete, Message: "Complete KV migration first."}, nil
+	})
+
+	result, err := Apply(ctx, c, key, nil, policy)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, 1, calls)
+	sts := &appsv1.StatefulSet{}
+	require.True(t, apierrors.IsNotFound(c.Get(ctx, stsKey, sts)))
+	require.NoError(t, c.Get(ctx, key, cr))
+	condition := splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet)
+	require.NotNil(t, condition)
+	require.Equal(t, string(enterpriseApi.ReasonKVServiceNotReady), condition.Reason)
+	require.Equal(t, enterpriseApi.PhasePending, cr.Status.Phase)
+
+	allow = true
+	_, err = Apply(ctx, c, key, nil, policy)
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.NoError(t, c.Get(ctx, stsKey, sts))
+	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.NoError(t, c.Get(ctx, key, cr))
+	require.Nil(t, splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet))
+
+	allow = false
+	t.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", newImage)
+	result, err = Apply(ctx, c, key, nil, policy)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, 3, calls)
+	require.NoError(t, c.Get(ctx, stsKey, sts))
+	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.NoError(t, c.Get(ctx, key, cr))
+	require.Empty(t, cr.Spec.Image)
+	condition = splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet)
+	require.NotNil(t, condition)
+	require.Equal(t, string(enterpriseApi.ReasonKVMigrationIncomplete), condition.Reason)
+	require.Equal(t, enterpriseApi.PhasePending, cr.Status.Phase)
+
+	allow = true
+	_, err = Apply(ctx, c, key, nil, policy)
+	require.NoError(t, err)
+	require.Equal(t, 4, calls)
+	require.NoError(t, c.Get(ctx, stsKey, sts))
+	require.Equal(t, newImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.NoError(t, c.Get(ctx, key, cr))
+	require.Nil(t, splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet))
 }
