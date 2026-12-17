@@ -253,6 +253,9 @@ func legacyReplicationRemoved(parent *platform.PostgresCluster, cluster *cnpgv1.
 		if bg == nil {
 			continue
 		}
+		if ref := parent.Status.ProvisionerRef; bg.HistoryCompacted && bg.Cleanup != nil && bg.Cleanup.State == platform.BlueGreenCleanupStateCleaned && ref != nil && ref.UID != "" && ref.UID == cluster.UID && ref.Name == cluster.Name && ref.Namespace == cluster.Namespace {
+			return true
+		}
 		for _, environment := range []*platform.BlueGreenEnvironmentStatus{bg.Blue, bg.Green} {
 			if environment == nil || environment.Ref.UID != cluster.UID || environment.Ref.Name != cluster.Name {
 				continue

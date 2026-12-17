@@ -122,9 +122,10 @@ of modifying the underlying CNPG resources to bypass a check.
 
 For PostgreSQL 17 and later, publisher preparation enables CNPG HA replication
 slots, logical-slot synchronization, `hot_standby_feedback`, and
-`sync_replication_slots` together. These settings remain enabled until
-retained-environment cleanup, including after a cancellation. Candidate readiness verifies the running settings and
-failover slots on every intended source instance.
+`sync_replication_slots` together, recording originals for both environments.
+After verified teardown, a shared resolver preserves ordinary ownership and only
+required synchronization/extension prerequisites. Conflicting external settings block preparation.
+Candidate readiness verifies running settings and failover slots on every source instance.
 
 Once source preparation starts, keep cluster configuration, credentials,
 managed database definitions, schema, and access policies unchanged. Ordinary
@@ -686,8 +687,9 @@ During `Cancelling`, the operator:
 The attempt then reports `Cancelled`. Blue remains authoritative, ordinary
 reconciliation resumes, and the frozen configuration and database definitions
 are released. Green is retained, fenced, for explicit cleanup; it is never
-reopened. Blue keeps the publisher settings described in
-[Prepare a candidate](#prepare-a-candidate) until that cleanup. A blocked step keeps the attempt in `Cancelling` and retries; the
+reopened. Publisher settings are restored after verified replication teardown, before
+cancellation completes; existing synchronization/extension prerequisites remain.
+Retained-environment cleanup later deletes green. Blocked steps retry in `Cancelling`; the
 condition message names the step. It includes the source instance, slot, and
 database when the operator can identify them.
 

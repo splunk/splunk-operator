@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -2086,6 +2087,181 @@ var _ = Describe("PostgresCluster Controller", Label("postgres"), func() {
 				reconcileNTimes(2)
 				Expect(k8sClient.Get(ctx, pgClusterKey, cnpg)).To(Succeed())
 				Expect(cnpg.Spec.Instances).To(Equal(int(clusterMemberCount)))
+			})
+
+			DescribeTable("reconciles replication field ownership through its lifecycle", func(mode string, parameters, external map[string]string) {
+				pgCluster.Spec.PostgreSQLConfig = parameters
+				Expect(k8sClient.Create(ctx, pgCluster)).To(Succeed())
+				reconcileNTimes(2)
+				source := &cnpgv1.Cluster{}
+				Expect(k8sClient.Get(ctx, pgClusterKey, source)).To(Succeed())
+				parent := &platformv1alpha1.PostgresCluster{}
+				get := func() {
+					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(source), source)).To(Succeed())
+					Expect(k8sClient.Get(ctx, pgClusterKey, parent)).To(Succeed())
+				}
+				apply := func(manager string, spec map[string]any, options ...client.ApplyOption) {
+					patch := &unstructured.Unstructured{Object: map[string]any{"apiVersion": cnpgv1.SchemeGroupVersion.String(), "kind": "Cluster", "metadata": map[string]any{"name": source.Name, "namespace": namespace}, "spec": spec}}
+					Expect(k8sClient.Apply(ctx, client.ApplyConfigurationFromUnstructured(patch), append([]client.ApplyOption{client.FieldOwner(manager)}, options...)...)).To(Succeed())
+				}
+				if len(external) > 0 {
+					apply("external-parameters", map[string]any{"postgresql": map[string]any{"parameters": external}})
+				}
+				native := mode == "atomic" || mode == "green"
+				setNative := func(enabled bool) {
+					spec := map[string]any{"replicationSlots": map[string]any{"highAvailability": map[string]any{"synchronizeLogicalDecoding": enabled}}}
+					manager, values := "external-slots", external
+					if mode == "atomic" {
+						manager = "external-parameters"
+						if !enabled {
+							values = map[string]string{"hot_standby_feedback": "off", "sync_replication_slots": "off"}
+						}
+						spec["postgresql"] = map[string]any{"parameters": values}
+					}
+					apply(manager, spec)
+				}
+				if native || mode == "native-conflict" {
+					setNative(native)
+				}
+				if mode == "legacy-ordinary" {
+					apply("splunk-postgrescluster-postgresql-parameters", map[string]any{"postgresql": map[string]any{"parameters": map[string]any{"hot_standby_feedback": "off", "shared_buffers": "256MB"}}})
+				}
+				get()
+				if strings.Contains(mode, "conflict") {
+					version := source.ResourceVersion
+					Expect(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, k8sClient, source, "blocked")).To(MatchError(ContainSubstring("external")))
+					get()
+					Expect(source.ResourceVersion).To(Equal(version))
+					return
+				}
+				for cycle := range 2 {
+					attempt := fmt.Sprintf("attempt-%d", cycle)
+					legacy := strings.HasPrefix(mode, "legacy") && mode != "legacy-ordinary"
+					if legacy && cycle == 0 {
+						before := source.DeepCopy()
+						delete(source.Annotations, core.BlueGreenReplicationSettingsAnnotation)
+						core.SetBlueGreenLogicalSlotSynchronization(&source.Spec)
+						Expect(k8sClient.Patch(ctx, source, client.MergeFrom(before), client.FieldOwner("manager"))).To(Succeed())
+					} else {
+						Expect(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, k8sClient, source, attempt)).To(Succeed())
+					}
+					get()
+					if mode == "legacy-compacted" && cycle == 0 {
+						parent.Status.ProvisionerRef = &v1.ObjectReference{APIVersion: cnpgv1.SchemeGroupVersion.String(), Kind: "Cluster", Name: source.Name, Namespace: namespace, UID: source.UID}
+						parent.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new(string(mvutypes.Completed)), Strategy: new(mvutypes.MajorUpgradeFlowBlueGreen), SourcePgVersion: new("17"), TargetPgVersion: new("18"), BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "old", HistoryCompacted: true, Cleanup: &platformv1alpha1.BlueGreenCleanupStatus{State: platformv1alpha1.BlueGreenCleanupStateCleaned}}}}
+						Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+						reconcileNTimes(5)
+						get()
+						Expect(source.Spec.PostgresConfiguration.Parameters).To(HaveKeyWithValue("hot_standby_feedback", "off"))
+						Expect(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, k8sClient, source, attempt)).To(Succeed())
+					}
+					if !legacy {
+						version := source.ResourceVersion
+						Expect(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, k8sClient, source, attempt)).To(Succeed())
+						get()
+						Expect(source.ResourceVersion).To(Equal(version))
+					}
+					if !legacy || mode == "legacy" || mode == "legacy-compacted" || cycle > 0 {
+						reconcileNTimes(2)
+					}
+					get()
+					Expect(source.Spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding).To(BeTrue())
+					if mode == "green" {
+						desired := source.DeepCopy()
+						desired.ObjectMeta = metav1.ObjectMeta{Name: clusterName + fmt.Sprintf("-g%d", cycle), Namespace: namespace, OwnerReferences: source.OwnerReferences}
+						watchClient, clientErr := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+						Expect(clientErr).NotTo(HaveOccurred())
+						interrupted := interceptor.NewClient(watchClient, interceptor.Funcs{Apply: func(context.Context, client.WithWatch, runtime.ApplyConfiguration, ...client.ApplyOption) error {
+							return fmt.Errorf("interrupted initialization")
+						}})
+						partial, initErr := core.ReconcileBlueGreenCandidateReplication(ctx, interrupted, source, desired.DeepCopy(), nil, parameters)
+						Expect(initErr).To(MatchError("interrupted initialization"))
+						Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(partial), partial)).To(Succeed())
+						source, initErr = core.ReconcileBlueGreenCandidateReplication(ctx, k8sClient, source, desired, partial, parameters)
+						Expect(initErr).NotTo(HaveOccurred())
+						get()
+						parent.Status.ProvisionerRef = &v1.ObjectReference{APIVersion: cnpgv1.SchemeGroupVersion.String(), Kind: "Cluster", Name: source.Name, Namespace: namespace, UID: source.UID}
+						Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+					}
+					done := false
+					for step := 0; !done && step < 5; step++ {
+						var err error
+						if mode == "legacy-missing-class" {
+							parent.Spec.Class = "missing-class"
+						}
+						done, err = core.RestoreBlueGreenReplicationSettings(ctx, k8sClient, parent, source, nil)
+						Expect(err).NotTo(HaveOccurred())
+					}
+					Expect(done).To(BeTrue())
+					if mode == "remove" {
+						parameters = map[string]string{}
+						parent.Spec.PostgreSQLConfig = nil
+						Expect(k8sClient.Update(ctx, parent)).To(Succeed())
+					}
+					reconcileNTimes(3)
+					get()
+					Expect(source.Spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding).To(Equal(native))
+					for key, value := range parameters {
+						Expect(source.Spec.PostgresConfiguration.Parameters).To(HaveKeyWithValue(key, value))
+					}
+					for key, value := range external {
+						Expect(source.Spec.PostgresConfiguration.Parameters).To(HaveKeyWithValue(key, value))
+					}
+					if mode == "remove" {
+						Expect(source.Spec.PostgresConfiguration.Parameters).NotTo(HaveKey("hot_standby_feedback"))
+					}
+					if native {
+						setNative(false)
+						reconcileNTimes(3)
+						get()
+						for key, value := range external {
+							if mode == "atomic" {
+								value = "off"
+							}
+							Expect(source.Spec.PostgresConfiguration.Parameters).To(HaveKeyWithValue(key, value))
+						}
+						break
+					}
+				}
+				parent.Status.PostgresMajorUpgradeStatus = nil
+				Expect(k8sClient.Status().Update(ctx, parent)).To(Succeed())
+			},
+				Entry("operator settings survive two attempts", "operator", map[string]string{"hot_standby_feedback": "off", "shared_buffers": "256MB"}, map[string]string{"application_name": "keep-me"}),
+				Entry("atomic external disable has no operator conflict", "atomic", map[string]string{}, map[string]string{"hot_standby_feedback": "on", "sync_replication_slots": "on"}),
+				Entry("green inherits values and ownership", "green", map[string]string{}, map[string]string{"hot_standby_feedback": "on", "sync_replication_slots": "on", "application_name": "keep"}),
+				Entry("unchanged ordinary settings remain removable", "remove", map[string]string{"hot_standby_feedback": "on"}, map[string]string{}),
+				Entry("ordinary SSA ownership migrates once", "legacy-ordinary", map[string]string{"hot_standby_feedback": "off", "shared_buffers": "256MB"}, map[string]string{}),
+				Entry("compacted legacy handback permits another attempt", "legacy-compacted", map[string]string{"hot_standby_feedback": "off"}, map[string]string{}),
+				Entry("explicit legacy parameters need no class", "legacy-missing-class", map[string]string{"hot_standby_feedback": "off"}, map[string]string{}),
+				Entry("legacy teardown reads class declarations", "legacy-teardown", map[string]string{}, map[string]string{}),
+				Entry("legacy preparation migrates once", "legacy", map[string]string{"hot_standby_feedback": "off"}, map[string]string{}),
+				Entry("extension prerequisites are minimal", "extension", map[string]string{"hot_standby_feedback": "on", "pg_failover_slots.synchronize_slot_names": "name_like:%"}, map[string]string{}),
+				Entry("external false blocks before mutation", "external-conflict", map[string]string{}, map[string]string{"hot_standby_feedback": "off"}),
+				Entry("shared false blocks before mutation", "shared-conflict", map[string]string{"hot_standby_feedback": "off"}, map[string]string{"hot_standby_feedback": "off"}),
+				Entry("explicit external native false blocks", "native-conflict", map[string]string{}, map[string]string{}))
+
+			It("rejects replication preparation against replaced or concurrently changed objects", func() {
+				pgCluster.Spec.PostgreSQLConfig = map[string]string{"hot_standby_feedback": "off"}
+				Expect(k8sClient.Create(ctx, pgCluster)).To(Succeed())
+				reconcileNTimes(2)
+				source := &cnpgv1.Cluster{}
+				Expect(k8sClient.Get(ctx, pgClusterKey, source)).To(Succeed())
+				replaced := source.DeepCopy()
+				replaced.UID = "replacement"
+				Expect(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, k8sClient, replaced, "attempt")).To(MatchError(ContainSubstring("UID")))
+				watchClient, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+				Expect(err).NotTo(HaveOccurred())
+				raced := interceptor.NewClient(watchClient, interceptor.Funcs{Apply: func(ctx context.Context, c client.WithWatch, configuration runtime.ApplyConfiguration, options ...client.ApplyOption) error {
+					fresh := source.DeepCopy()
+					Expect(c.Get(ctx, pgClusterKey, fresh)).To(Succeed())
+					before := fresh.DeepCopy()
+					metav1.SetMetaDataAnnotation(&fresh.ObjectMeta, "test.example/concurrent", "updated")
+					Expect(c.Patch(ctx, fresh, client.MergeFrom(before))).To(Succeed())
+					return c.Apply(ctx, configuration, options...)
+				}})
+				Expect(apierrors.IsConflict(core.ApplyBlueGreenLogicalSlotSynchronization(ctx, raced, source, "attempt"))).To(BeTrue())
+				Expect(k8sClient.Get(ctx, pgClusterKey, source)).To(Succeed())
+				Expect(source.Spec.PostgresConfiguration.Parameters).To(HaveKeyWithValue("hot_standby_feedback", "off"))
 			})
 
 			It("removes stale PostgreSQL parameters and preserves externally owned parameters", func() {

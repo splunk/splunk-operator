@@ -203,6 +203,9 @@ func (c *BlueGreenCompletion) removeReplication(ctx context.Context, status *pla
 			return false, err
 		}
 	}
+	if released, err := clustercore.RestoreBlueGreenReplicationSettings(ctx, t.client, t.owner, green, nil); err != nil || !released {
+		return false, err
+	}
 	return t.removeReplicationSource(ctx, green)
 }
 

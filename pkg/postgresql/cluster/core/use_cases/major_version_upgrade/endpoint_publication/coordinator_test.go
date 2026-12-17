@@ -675,3 +675,30 @@ func newTestCoordinator(store Store, proof ProofResolver) (*Coordinator, error) 
 		return mvutypes.AuthorizeCutoverCommit(bg, now)
 	}, time.Now)
 }
+
+func TestPreparationBarrierPreservesCanonicalReadFailure(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		t.Run(strconv.FormatBool(mismatch), func(t *testing.T) {
+			coordinator, store, key, _ := fixture(t)
+			if err := coordinator.PublishPreparationIntent(t.Context(), key, "attempt"); err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("canonical API read failed")
+			if mismatch {
+				store.configMaps[store.parent.Status.Resources.ConfigMapRef.Name].Data = map[string]string{}
+			} else {
+				store.configMapReadErr = cause
+			}
+			complete, err := coordinator.PreparationComplete(t.Context(), key, "attempt")
+			if complete {
+				t.Error("failed canonical proof allowed preparation")
+			}
+			if mismatch && err != nil {
+				t.Errorf("proof mismatch should remain pending: %v", err)
+			}
+			if !mismatch && !errors.Is(err, cause) {
+				t.Errorf("API cause lost: %v", err)
+			}
+		})
+	}
+}

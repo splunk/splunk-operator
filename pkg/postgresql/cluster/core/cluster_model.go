@@ -138,6 +138,8 @@ func (p *clusterModel) reconcileExistingCNPGCluster(ctx context.Context, existin
 		return newReconcileFailure(reasonClusterBuildFailed, err)
 	}
 	desiredSpec.PostgresConfiguration.Parameters = maps.Clone(existingCNPG.Spec.PostgresConfiguration.Parameters)
+	parameters := p.mergedConfig.Spec.PostgreSQLConfig
+	desiredSpec.ReplicationSlots = existingCNPG.Spec.ReplicationSlots.DeepCopy()
 	p.contracts.ServerTLS.ApplyToCNPG(&desiredSpec, existingCNPG.Name, p.cluster.Namespace)
 
 	p.cnpgCluster = existingCNPG
@@ -165,7 +167,10 @@ func (p *clusterModel) reconcileExistingCNPGCluster(ctx context.Context, existin
 		return err
 	}
 	beforeGeneration := p.cnpgCluster.Generation
-	if err := applyPostgreSQLParameters(ctx, p.client, p.cnpgCluster, p.mergedConfig.Spec.PostgreSQLConfig); err != nil {
+	if err := reconcileReplicationConfiguration(ctx, p.client, p.cluster, p.cnpgCluster, parameters); err != nil {
+		return newReconcileFailure(reasonClusterPatchFailed, err)
+	}
+	if err := applyPostgreSQLParameters(ctx, p.client, p.cnpgCluster, withoutReplicationParameters(parameters)); err != nil {
 		return newReconcileFailure(reasonClusterPatchFailed, err)
 	}
 	updatedCNPG := &cnpgv1.Cluster{}
@@ -193,11 +198,7 @@ func (p *clusterModel) createCNPGCluster(ctx context.Context) error {
 	}
 	p.contracts.ServerTLS.ApplyToCNPG(&newCluster.Spec, newCluster.Name, p.cluster.Namespace)
 	desiredParameters := maps.Clone(newCluster.Spec.PostgresConfiguration.Parameters)
-	newCluster.Spec.PostgresConfiguration.Parameters = nil
-	if err = p.client.Create(ctx, newCluster); err != nil {
-		return newReconcileFailure(reasonClusterBuildFailed, err)
-	}
-	if err := applyPostgreSQLParameters(ctx, p.client, newCluster, desiredParameters); err != nil {
+	if err = createReplicationManagedCluster(ctx, p.client, newCluster, desiredParameters, nil); err != nil {
 		return newReconcileFailure(reasonClusterBuildFailed, err)
 	}
 	createdCNPG := &cnpgv1.Cluster{}
@@ -1457,6 +1458,9 @@ func buildPostgreSQLParametersPatch(cluster *cnpgv1.Cluster, params map[string]s
 				},
 			},
 		},
+	}
+	if len(parameters) == 0 {
+		delete(paramPatch.Object["spec"].(map[string]any), "postgresql")
 	}
 	return paramPatch
 }

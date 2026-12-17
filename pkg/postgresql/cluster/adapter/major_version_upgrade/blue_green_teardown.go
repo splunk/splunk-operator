@@ -27,6 +27,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	cnpgutils "github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	corev1 "k8s.io/api/core/v1"
@@ -116,6 +117,9 @@ func (t *BlueGreenReplicationTeardown) RemoveReplication(ctx context.Context, st
 		}
 		slotsGone, err := t.sql.RemoveSourceSlots(ctx, blue, slots)
 		if err != nil || !slotsGone {
+			return false, err
+		}
+		if released, err := clustercore.RestoreBlueGreenReplicationSettings(ctx, t.client, t.owner, blue, nil); err != nil || !released {
 			return false, err
 		}
 	}

@@ -19,6 +19,7 @@ package majorupgradeadapter
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	cnpgutils "github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	bluegreen "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/major_version_upgrade/use_case/blue_green"
 	"github.com/stretchr/testify/assert"
@@ -39,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchiving(t *testing.T) {
@@ -72,7 +75,20 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 	}
 	superuserSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "orders-superuser", Namespace: parent.Namespace}, Data: map[string][]byte{replicationSecretPasswordKey: []byte("source-password")}}
 	serverCA := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "orders-ca", Namespace: parent.Namespace}, Data: map[string][]byte{"ca.crt": []byte("source-ca"), "ca.key": []byte("source-key")}}
-	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, source, database, secret, superuserSecret, serverCA).Build()
+
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(parent, source, database, secret, superuserSecret, serverCA).WithInterceptorFuncs(interceptor.Funcs{Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+		body := obj.(interface{ UnstructuredContent() map[string]any }).UnstructuredContent()
+		metadata := body["metadata"].(map[string]any)
+		current := new(cnpgv1.Cluster)
+		if err := c.Get(ctx, client.ObjectKey{Name: metadata["name"].(string), Namespace: metadata["namespace"].(string)}, current); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		return c.Patch(ctx, current, client.RawPatch(types.MergePatchType, raw))
+	}}).Build()
 	key := types.NamespacedName{Name: parent.Name, Namespace: parent.Namespace}
 	declarations, err := listManagedDatabases(t.Context(), client, key)
 	require.NoError(t, err)
@@ -111,6 +127,7 @@ func TestBlueGreenCandidatePreparerCreatesSchemaOnlyTargetWithoutProductionArchi
 
 	green := &cnpgv1.Cluster{}
 	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: candidateClusterName(parent.Name, attemptID), Namespace: parent.Namespace}, green))
+	assert.Contains(t, green.Annotations[clustercore.BlueGreenReplicationSettingsAnnotation], `"attempt":"legacy"`)
 	assert.Equal(t, "postgres:18", green.Spec.ImageName)
 	assert.Equal(t, 1, green.Spec.Instances)
 	assert.Equal(t, "20Gi", green.Spec.StorageConfiguration.Size)

@@ -23,6 +23,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	cnpgutils "github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,7 +132,7 @@ func newTeardownFixtureForAttempt(t *testing.T, attemptID string, extra ...clien
 		&corev1.Secret{Name: replicationSecretName(parent.Name, attemptID), Namespace: "default", UID: "replication-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
 		&corev1.Secret{Name: controlSecretName(parent.Name, attemptID), Namespace: "default", UID: "control-secret", Labels: attempt, OwnerReferences: []metav1.OwnerReference{owner}},
 	}, extra...)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	c := fake.NewClientBuilder().WithReturnManagedFields().WithScheme(scheme).WithObjects(objects...).Build()
 	f := &teardownFixture{t: t, client: c, sql: &teardownSQLFake{slotsGone: true}, parent: parent}
 	f.teardown = &BlueGreenReplicationTeardown{client: c, reader: c, key: client.ObjectKeyFromObject(parent), owner: parent, sql: f.sql}
 	f.status = &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: attemptID,
@@ -712,4 +713,34 @@ func TestTeardownSubscriberReceiptIsScopedToParentAndAttempt(t *testing.T) {
 			assert.Empty(t, inventory.systemID, "another attempt's receipt cannot authorize slot cleanup")
 		}
 	}
+}
+
+func TestTeardownRetainsSynchronizationUntilSourceSlotsAreGone(t *testing.T) {
+	f := newTeardownFixture(t)
+	blue := &cnpgv1.Cluster{Name: "blue", Namespace: "default"}
+	require.True(t, f.exists(blue))
+	require.NoError(t, clustercore.ApplyBlueGreenLogicalSlotSynchronization(t.Context(), f.client, blue, "settings-attempt"))
+	f.sql.slotsGone = false
+	for range 8 {
+		require.False(t, f.removeReplication())
+		for _, object := range []client.Object{&cnpgv1.Subscription{Name: "orders-sub", Namespace: "default"}, &cnpgv1.Publication{Name: "orders-pub", Namespace: "default"}} {
+			if f.exists(object) && object.GetDeletionTimestamp() != nil {
+				f.release(object)
+			}
+		}
+	}
+	require.True(t, f.exists(blue))
+	assert.True(t, blue.Spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding)
+	f.sql.slotsGone = true
+	require.False(t, f.removeReplication(), "persist synchronization release before reporting teardown complete")
+	require.True(t, f.exists(blue))
+	assert.False(t, clustercore.NormalizeBlueGreenSourceCNPGSpec(blue.Spec).ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding)
+	assert.NotContains(t, blue.Spec.PostgresConfiguration.Parameters, "hot_standby_feedback", "restore original absence before releasing ownership")
+	done := false
+	for range 8 {
+		if done = f.removeReplication(); done {
+			break
+		}
+	}
+	require.True(t, done)
 }

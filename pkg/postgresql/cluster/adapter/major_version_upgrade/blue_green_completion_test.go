@@ -205,6 +205,9 @@ func TestCompletionRequiresBackupAndWALBeforeTeardown(t *testing.T) {
 
 func TestCompletionRecoversPartialTeardownAndCredentialRemoval(t *testing.T) {
 	f, c, sql := completionFixture(t)
+	green := &cnpgv1.Cluster{}
+	require.NoError(t, f.runtime.client.Get(t.Context(), client.ObjectKey{Name: f.status().Green.Ref.Name, Namespace: f.runtime.key.Namespace}, green))
+	require.NoError(t, clustercore.ApplyBlueGreenLogicalSlotSynchronization(t.Context(), f.runtime.client, green, "settings-attempt"))
 	backup := waitForTargetBackup(t, f, c)
 	completeTargetBackup(t, f, backup)
 	sql.archived = true
@@ -214,6 +217,12 @@ func TestCompletionRecoversPartialTeardownAndCredentialRemoval(t *testing.T) {
 	assert.Equal(t, string(mvutypes.Recoverable), out.Report.Phase)
 	assert.Nil(t, f.status().Completion.ReplicationRemovedAt)
 	sql.teardownErr = nil
+	completionStep(t, f, c)
+	assert.Nil(t, f.status().Completion.ReplicationRemovedAt, "release synchronization before publishing the teardown receipt")
+	require.NoError(t, f.runtime.client.Get(t.Context(), client.ObjectKeyFromObject(green), green))
+	assert.False(t, clustercore.NormalizeBlueGreenSourceCNPGSpec(green.Spec).ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding)
+	completionStep(t, f, c)
+	completionStep(t, f, c)
 	completionStep(t, f, c)
 	require.NotNil(t, f.status().Completion.ReplicationRemovedAt)
 	completionStep(t, f, c) // declare password retirement
