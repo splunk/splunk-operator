@@ -399,6 +399,7 @@ sharedPostgres:
     connectionPoolerMetrics: true
   postgresqlConfig:
     track_commit_timestamp: "on"
+    random_page_cost: "1.1"
   pgHBA:
     - hostnossl all all 0.0.0.0/0 reject
     - hostnossl all all ::/0 reject

@@ -44,10 +44,11 @@ tests:
         documentIndex: 0
       - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
         documentIndex: 1
-  - it: enables commit timestamp tracking by default
+  - it: renders default PostgreSQL settings
     documentIndex: 1
     asserts:
       - equal: {path: spec.postgresqlConfig.track_commit_timestamp, value: "on"}
+      - equal: {path: spec.postgresqlConfig.random_page_cost, value: "1.1"}
   - it: allows disabling commit timestamp tracking
     set:
       sharedPostgres.postgresqlConfig.track_commit_timestamp: "off"
