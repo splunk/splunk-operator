@@ -16,6 +16,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -972,29 +973,59 @@ func TestHistoricalBlueGreenAttemptUsesCurrentProviderAuthority(t *testing.T) {
 }
 
 func TestUncachedMissingParentSetsClusterNotFoundWithoutUsingCachedReadiness(t *testing.T) {
-	ctx := t.Context()
 	scheme := testScheme(t)
-	ready := string(readyDBPhase)
-	child := &platformv1alpha1.PostgresDatabase{
-		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "ns", UID: "db-uid", Generation: 1},
-		Spec:       platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: "missing"}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "orders"}}},
-		Status:     platformv1alpha1.PostgresDatabaseStatus{Phase: &ready},
+	for _, tc := range []struct {
+		name               string
+		phase              reconcileDBPhases
+		observedGeneration int64
+		terminalFailure    bool
+		wantPhase          reconcileDBPhases
+	}{
+		{name: "normal ready database", phase: readyDBPhase, observedGeneration: 1, wantPhase: pendingDBPhase},
+		{name: "current terminal failure", phase: failedDBPhase, observedGeneration: 1, terminalFailure: true, wantPhase: failedDBPhase},
+		{name: "stale terminal failure", phase: failedDBPhase, observedGeneration: 0, terminalFailure: true, wantPhase: pendingDBPhase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			child := &platformv1alpha1.PostgresDatabase{
+				Name: "orders", Namespace: "ns", UID: "db-uid", Generation: 1,
+				Spec:   platformv1alpha1.PostgresDatabaseSpec{ClusterRef: corev1.LocalObjectReference{Name: "missing"}, Databases: []platformv1alpha1.DatabaseDefinition{{Name: "orders"}}},
+				Status: platformv1alpha1.PostgresDatabaseStatus{Phase: new(string(tc.phase)), ObservedGeneration: new(tc.observedGeneration)},
+			}
+			if tc.terminalFailure {
+				child.Status.ReconcileFailureType = reconcileFailurePrivileges
+				child.Status.Conditions = []metav1.Condition{{
+					Type: string(privilegesReady), Status: metav1.ConditionFalse,
+					Reason: string(reasonPrivilegesTerminalFailure), Message: "existing terminal failure", ObservedGeneration: tc.observedGeneration,
+				}}
+			}
+			c := testClient(t, scheme, child)
+			rc := &ReconcileContext{
+				Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(2),
+				ClusterReader: clusterReadinessReaderFunc(func(context.Context, string, string) (dbclusterinfo.ResolvedClusterFacts, error) {
+					t.Fatal("cached readiness must not override uncached parent NotFound")
+					return dbclusterinfo.ResolvedClusterFacts{}, nil
+				}),
+			}
+			handled, result, err := reconcileEndpointProtocol(ctx, rc, child)
+			require.True(t, handled)
+			require.NoError(t, err)
+			require.Equal(t, clusterNotFoundRetryDelay, result.RequeueAfter)
+			current := new(platformv1alpha1.PostgresDatabase)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), current))
+			require.Equal(t, string(tc.wantPhase), *current.Status.Phase)
+			require.Equal(t, string(reasonClusterNotFound), meta.FindStatusCondition(current.Status.Conditions, string(clusterReady)).Reason)
+			require.Equal(t, string(reasonClusterNotFound), meta.FindStatusCondition(current.Status.Conditions, string(readyCondition)).Reason)
+			require.Equal(t, tc.wantPhase == failedDBPhase, hasCurrentReconcileFailure(current))
+			before := current.DeepCopy()
+			handled, result, err = reconcileEndpointProtocol(ctx, rc, current)
+			require.True(t, handled)
+			require.NoError(t, err)
+			require.Equal(t, clusterNotFoundRetryDelay, result.RequeueAfter)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), current))
+			require.Equal(t, before, current, "repeated missing-parent observations must not rewrite status")
+		})
 	}
-	c := testClient(t, scheme, child)
-	handled, result, err := reconcileEndpointProtocol(ctx, &ReconcileContext{
-		Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(1),
-		ClusterReader: clusterReadinessReaderFunc(func(context.Context, string, string) (dbclusterinfo.ResolvedClusterFacts, error) {
-			t.Fatal("cached readiness must not override uncached parent NotFound")
-			return dbclusterinfo.ResolvedClusterFacts{}, nil
-		}),
-	}, child)
-	require.True(t, handled)
-	require.NoError(t, err)
-	require.Equal(t, clusterNotFoundRetryDelay, result.RequeueAfter)
-	current := &platformv1alpha1.PostgresDatabase{}
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(child), current))
-	require.Equal(t, string(pendingDBPhase), *current.Status.Phase)
-	require.Equal(t, string(reasonClusterNotFound), current.Status.Conditions[0].Reason)
 }
 
 func TestEndpointAcknowledgementMatchesAllDatabaseProofs(t *testing.T) {

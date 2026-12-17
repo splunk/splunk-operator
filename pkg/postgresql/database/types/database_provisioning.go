@@ -53,6 +53,8 @@ type DatabaseMutableOptions struct {
 // database. ResourceName is its Kubernetes identity; Name is its PostgreSQL
 // identity.
 type DesiredDatabase struct {
+	// BootstrapUID identifies the provider instance with durable privilege proof.
+	BootstrapUID string
 	ResourceName string
 	Name         string
 	Owner        string
@@ -77,32 +79,95 @@ type DatabaseIdentity struct {
 	ResourceName string
 }
 
-// ExpectedDatabase identifies the provider resource generation produced by
-// Apply and required by Observe.
+// ExpectedDatabase identifies the resource instance and generation validated by
+// Apply, which core matches against the subsequent observation.
 type ExpectedDatabase struct {
 	Name         string
 	ResourceName string
+	UID          string
 	Generation   int64
 }
 
+// DatabaseInstance identifies one observed provider resource.
+type DatabaseInstance struct {
+	Name         string
+	ResourceName string
+	UID          string
+}
+
 type ApplyResult struct {
+	// BootstrapInvalidations reports removal observed while applying desired state.
+	BootstrapInvalidations []DatabaseInstance
+	// Failures retains each failed identity when independent writes continue.
+	Failures map[string]string
 	Expected []ExpectedDatabase
 	Adopted  []string
 }
 
 // ObservedDatabase reports provider convergence for one expected database.
-// Applied is authoritative only when ObservedGeneration equals the expected
-// generation.
+// Applied reports provider convergence. Core additionally matches UID and
+// ObservedGeneration against the instance and generation validated by Apply.
 type ObservedDatabase struct {
-	Name               string
-	ResourceName       string
-	UID                string
-	Found              bool
-	Applied            bool
+	Name              string
+	ResourceName      string
+	UID               string
+	Found             bool
+	Applied           bool
+	Generation        int64
+	ResourceVersion   string
+	IdentityValid     bool
+	Owned             bool
+	Terminating       bool
+	ConnectionsClosed bool
+	// RemovalRequested invalidates bootstrap proof even if the provider UID survives.
+	RemovalRequested   bool
 	ObservedGeneration int64
 	Message            string
 }
 
 type Observation struct {
 	Databases []ObservedDatabase
+}
+
+// CloseDatabase identifies one existing instance and the request authorizing
+// its closure. It carries no creation, adoption, grant or reclaim intent.
+type CloseDatabase struct {
+	Instance          DatabaseInstance
+	ResourceVersion   string
+	RequestGeneration int64
+	ProviderUID       string
+}
+
+type CloseResult struct {
+	Observed               ObservedDatabase
+	Pending                bool
+	BootstrapInvalidations []DatabaseInstance
+}
+
+// DatabaseOperationError preserves the logical identity of a failed provider
+// operation so status can invalidate that database without parsing diagnostics.
+type DatabaseOperationError struct {
+	Database string
+	Err      error
+}
+
+func (e *DatabaseOperationError) Error() string { return e.Err.Error() }
+func (e *DatabaseOperationError) Unwrap() error { return e.Err }
+
+// ProviderObservationError preserves provider destruction separately from an
+// unreadable provider so core can invalidate only obsolete privilege proof.
+type ProviderObservationError struct {
+	Err       error
+	Destroyed bool
+}
+
+func (e *ProviderObservationError) Error() string { return e.Err.Error() }
+func (e *ProviderObservationError) Unwrap() error { return e.Err }
+
+// BootstrapInvalidationRequired prevents erasing observed removal before core
+// has durably revoked the affected provider instance's privilege proof.
+type BootstrapInvalidationRequired struct{ Instance DatabaseInstance }
+
+func (*BootstrapInvalidationRequired) Error() string {
+	return "database removal requires durable bootstrap invalidation"
 }

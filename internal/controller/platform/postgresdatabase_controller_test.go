@@ -1726,8 +1726,8 @@ var _ = Describe("PostgresDatabase Controller", Label("postgres"), func() {
 	})
 
 	When("postgresdatabase secondary-resource predicates run", func() {
-		It("triggers on cnpg database generation change and ignores status-only updates", func() {
-			pred := predicate.GenerationChangedPredicate{}
+		It("triggers on cnpg database generation change and ignores unchanged status", func() {
+			pred := cnpgDatabasePredicator()
 
 			Expect(pred.Update(event.UpdateEvent{
 				ObjectOld: &cnpgv1.Database{ObjectMeta: metav1.ObjectMeta{Generation: 1}},
@@ -1739,7 +1739,7 @@ var _ = Describe("PostgresDatabase Controller", Label("postgres"), func() {
 			})).To(BeFalse())
 		})
 
-		It("suppresses secret create and update events but triggers on delete", func() {
+		It("suppresses secret create and ordinary update events but triggers on delete", func() {
 			pred := databaseSecretPredicator()
 
 			Expect(pred.Create(event.CreateEvent{})).To(BeFalse())
@@ -1766,10 +1766,17 @@ var _ = Describe("PostgresDatabase Controller", Label("postgres"), func() {
 			Expect(pred.Create(event.CreateEvent{})).To(BeTrue())
 		})
 
-		It("blocks PostgresCluster delete and generic events", func() {
+		It("passes PostgresCluster delete events and blocks generic events", func() {
 			pred := postgresClusterForDatabasePredicator()
-			Expect(pred.Delete(event.DeleteEvent{})).To(BeFalse())
+			Expect(pred.Delete(event.DeleteEvent{})).To(BeTrue())
 			Expect(pred.Generic(event.GenericEvent{})).To(BeFalse())
+		})
+
+		It("passes PostgresCluster deletion timestamp updates without status changes", func() {
+			oldCluster := &platformv1alpha1.PostgresCluster{}
+			newCluster := oldCluster.DeepCopy()
+			newCluster.DeletionTimestamp = new(metav1.Now())
+			Expect(postgresClusterForDatabasePredicator().Update(event.UpdateEvent{ObjectOld: oldCluster, ObjectNew: newCluster})).To(BeTrue())
 		})
 
 		It("blocks PostgresCluster updates that don't change ConnectionPoolerStatus", func() {

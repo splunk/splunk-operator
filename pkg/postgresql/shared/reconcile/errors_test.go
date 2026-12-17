@@ -65,6 +65,36 @@ func TestIsPureConflict(t *testing.T) {
 			expected: false,
 		},
 		{
+			name:     "nested: business and conflict",
+			err:      errors.Join(nil, errors.Join(errBusiness, conflictErr)),
+			expected: false,
+		},
+		{
+			name:     "nested: conflict and business in separate branch",
+			err:      errors.Join(conflictErr, errors.Join(conflictErr, errBusiness)),
+			expected: false,
+		},
+		{
+			name:     "wrapped: joined business and conflict",
+			err:      fmt.Errorf("reconcile failed: %w", errors.Join(errBusiness, conflictErr)),
+			expected: false,
+		},
+		{
+			name:     "multiple wrapped errors: business and conflict",
+			err:      fmt.Errorf("reconcile: %w; status: %w", errBusiness, conflictErr),
+			expected: false,
+		},
+		{
+			name:     "nested: conflicts only",
+			err:      errors.Join(conflictErr, errors.Join(conflictErr, nil)),
+			expected: true,
+		},
+		{
+			name:     "wrapped: joined conflicts only",
+			err:      fmt.Errorf("status: %w", errors.Join(conflictErr, conflictErr)),
+			expected: true,
+		},
+		{
 			name:     "joined: two conflict errors",
 			err:      errors.Join(conflictErr, conflictErr),
 			expected: true,

@@ -18,16 +18,13 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	dbtypes "github.com/splunk/splunk-operator/pkg/postgresql/database/types"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // DatabaseProvisioner applies logical databases through a provider and
@@ -38,67 +35,73 @@ type DatabaseProvisioner interface {
 	Observe(ctx context.Context, target dbtypes.ProvisionerTarget, expected []dbtypes.ExpectedDatabase) (dbtypes.Observation, error)
 }
 
-type databaseProvisioningResult struct {
-	adopted      []string
-	notReady     []string
-	reasons      map[string]string
-	bootstrap    []platformv1alpha1.DatabaseDefinition
-	databaseUIDs map[string]k8stypes.UID
+// DatabaseCloser cannot provision or adopt provider resources.
+type DatabaseCloser interface {
+	CloseExisting(context.Context, dbtypes.ProvisionerTarget, dbtypes.CloseDatabase) (dbtypes.CloseResult, error)
 }
 
-func reconcileDatabaseProvisioning(
-	ctx context.Context,
-	provisioner DatabaseProvisioner,
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	providerClusterName string,
-	environmentName string,
-) (databaseProvisioningResult, error) {
+type databaseProvisioningResult struct {
+	bootstrapInvalidations []dbtypes.DatabaseInstance
+	adopted                []string
+	notReady               []string
+	reasons                map[string]string
+	bootstrap              []platformv1alpha1.DatabaseDefinition
+	databaseUIDs           map[string]k8stypes.UID
+	expected               []dbtypes.ExpectedDatabase
+	ready                  map[string]bool
+}
+
+func reconcileObservedDatabaseProvisioning(ctx context.Context, provisioner DatabaseProvisioner, postgresDB *platformv1alpha1.PostgresDatabase, providerClusterName, environmentName string, current dbtypes.Observation, definitions []platformv1alpha1.DatabaseDefinition) (databaseProvisioningResult, error) {
 	if provisioner == nil {
-		return databaseProvisioningResult{}, fmt.Errorf("database provisioner is not configured")
+		return databaseProvisioningResult{reasons: databaseFailureReasons(postgresDB, "Database provisioner is not configured")}, fmt.Errorf("database provisioner is not configured")
 	}
 	target := databaseProvisionerTarget(postgresDB, providerClusterName)
-	current, err := provisioner.Inspect(ctx, target, databaseIdentities(postgresDB, environmentName))
-	if err != nil {
-		return databaseProvisioningResult{}, fmt.Errorf("inspecting provider databases: %w", err)
-	}
 	bootstrapCompleted := databaseBootstrapCompletion(postgresDB, current)
 	result, err := reconcileDesiredDatabaseState(
 		ctx,
 		provisioner,
 		target,
-		desiredDatabasesForProvisioning(postgresDB, bootstrapCompleted, environmentName),
+		desiredDatabasesForProvisioning(postgresDB, definitions, bootstrapCompleted, environmentName),
 	)
-	if err != nil {
-		return databaseProvisioningResult{}, err
-	}
-	result.bootstrap = databasesRequiringPrivilegeBootstrap(postgresDB, bootstrapCompleted)
-	return result, nil
-}
 
-func reconcileRequestedClosedState(
-	ctx context.Context,
-	provisioner DatabaseProvisioner,
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	providerClusterName string,
-	environmentName string,
-) (bool, error) {
-	if provisioner == nil {
-		return false, fmt.Errorf("database provisioner is not configured")
+	result.bootstrapInvalidations = matchingBootstrapInvalidations(postgresDB, append(result.bootstrapInvalidations, observedBootstrapInvalidations(current)...))
+	if len(result.bootstrapInvalidations) > 0 {
+		err = errors.Join(err, fmt.Errorf("observed provider database removal requires bootstrap invalidation"))
 	}
-	desired := desiredClosedDatabases(postgresDB, environmentName)
-	if len(desired) == 0 {
-		return true, nil
-	}
-	result, err := reconcileDesiredDatabaseState(
-		ctx,
-		provisioner,
-		databaseProvisionerTarget(postgresDB, providerClusterName),
-		desired,
-	)
 	if err != nil {
-		return false, fmt.Errorf("applying requested closed database state: %w", err)
+		checked := make(map[string]bool, len(result.expected))
+		for _, expected := range result.expected {
+			checked[expected.Name] = true
+		}
+		for name, reason := range inspectedDatabaseFailures(postgresDB, current, nil, environmentName) {
+			if _, failed := result.reasons[name]; !failed && !checked[name] {
+				result.reasons[name] = reason
+			}
+		}
 	}
-	return len(result.notReady) == 0, nil
+	// Bootstrap evidence follows the last verified provider identity, never an
+	// earlier Inspect snapshot which may have been replaced during Apply.
+	completed := databaseBootstrapCompletionForUIDs(postgresDB, result.databaseUIDs)
+	result.ready = make(map[string]bool, len(result.databaseUIDs))
+	for _, database := range definitions {
+		if _, verified := result.databaseUIDs[database.Name]; !verified {
+			continue
+		}
+		if completed[database.Name] {
+			result.ready[database.Name] = true
+		} else {
+			result.bootstrap = append(result.bootstrap, database)
+		}
+	}
+	if err == nil {
+		for _, database := range result.bootstrap {
+			if bootstrapCompleted[database.Name] && database.AllowConnections != nil && !*database.AllowConnections {
+				result.notReady = append(result.notReady, database.Name)
+				result.reasons[database.Name] = "Waiting to open replacement database before initial application privileges"
+			}
+		}
+	}
+	return result, err
 }
 
 func databaseProvisionerTarget(
@@ -119,19 +122,19 @@ func reconcileDesiredDatabaseState(
 	target dbtypes.ProvisionerTarget,
 	desired []dbtypes.DesiredDatabase,
 ) (databaseProvisioningResult, error) {
-	applied, err := provisioner.Apply(ctx, target, desired)
-	if err != nil {
-		return databaseProvisioningResult{}, err
-	}
-	observed, err := provisioner.Observe(ctx, target, applied.Expected)
-	if err != nil {
-		return databaseProvisioningResult{}, err
+	applied, applyErr := provisioner.Apply(ctx, target, desired)
+	var observed dbtypes.Observation
+	var observeErr error
+	if len(applied.Expected) > 0 {
+		observed, observeErr = provisioner.Observe(ctx, target, applied.Expected)
 	}
 
 	result := databaseProvisioningResult{
-		adopted:      applied.Adopted,
-		reasons:      make(map[string]string),
-		databaseUIDs: make(map[string]k8stypes.UID),
+		bootstrapInvalidations: append(applied.BootstrapInvalidations, observedBootstrapInvalidations(observed)...),
+		adopted:                applied.Adopted,
+		expected:               applied.Expected,
+		reasons:                make(map[string]string),
+		databaseUIDs:           make(map[string]k8stypes.UID),
 	}
 	byName := make(map[string]dbtypes.ObservedDatabase, len(observed.Databases))
 	for _, database := range observed.Databases {
@@ -139,13 +142,16 @@ func reconcileDesiredDatabaseState(
 	}
 	for _, expected := range applied.Expected {
 		database, found := byName[expected.Name]
-		if found && database.Found {
-			result.databaseUIDs[expected.Name] = k8stypes.UID(database.UID)
-		}
 		switch {
 		case !found || !database.Found:
 			result.notReady = append(result.notReady, expected.Name)
 			result.reasons[expected.Name] = reasonCNPGDatabaseNotFound
+			if !found && observeErr != nil {
+				result.reasons[expected.Name] = "Provider database readiness could not be verified"
+			}
+		case expected.UID == "" || database.UID == "" || database.UID != expected.UID:
+			result.notReady = append(result.notReady, expected.Name)
+			result.reasons[expected.Name] = "Waiting for the provider database instance validated by Apply"
 		case database.ObservedGeneration != expected.Generation:
 			result.notReady = append(result.notReady, expected.Name)
 			result.reasons[expected.Name] = reasonCNPGDatabaseApplying
@@ -156,18 +162,46 @@ func reconcileDesiredDatabaseState(
 			} else {
 				result.reasons[expected.Name] = reasonCNPGDatabaseApplying
 			}
+		default:
+			result.databaseUIDs[expected.Name] = k8stypes.UID(database.UID)
 		}
 	}
-	return result, nil
+	if applyErr != nil {
+		if len(applied.Failures) > 0 {
+			maps.Copy(result.reasons, applied.Failures)
+		} else if failure, ok := errors.AsType[*dbtypes.DatabaseOperationError](applyErr); ok {
+			result.reasons[failure.Database] = applyErr.Error()
+		} else {
+			for _, database := range desired {
+				if _, verified := result.databaseUIDs[database.Name]; !verified {
+					result.reasons[database.Name] = applyErr.Error()
+				}
+			}
+		}
+	}
+	return result, errors.Join(applyErr, observeErr)
+}
+
+// Inspect facts survive an unsuccessful Apply, including a conflict. An absent
+// or replaced provider cannot keep its previously published serving readiness.
+func inspectedDatabaseFailures(postgresDB *platformv1alpha1.PostgresDatabase, observation dbtypes.Observation, inspectErr error, environment string) map[string]string {
+	failures := make(map[string]string)
+	for _, facts := range databaseFactsFromObservation(postgresDB, observation, inspectErr, environment) {
+		if reason := providerDatabaseFailure(facts); reason != "" {
+			failures[facts.definition.Name] = reason
+		}
+	}
+	return failures
 }
 
 func desiredDatabasesForProvisioning(
 	postgresDB *platformv1alpha1.PostgresDatabase,
+	definitions []platformv1alpha1.DatabaseDefinition,
 	bootstrapCompleted map[string]bool,
 	providerClusterName string,
 ) []dbtypes.DesiredDatabase {
-	desired := make([]dbtypes.DesiredDatabase, 0, len(postgresDB.Spec.Databases))
-	for _, database := range postgresDB.Spec.Databases {
+	desired := make([]dbtypes.DesiredDatabase, 0, len(definitions))
+	for _, database := range definitions {
 		allowConnections := cloneBool(database.AllowConnections)
 		if allowConnections != nil && !*allowConnections && !bootstrapCompleted[database.Name] {
 			// SOK must connect to a new database once to establish application
@@ -175,16 +209,6 @@ func desiredDatabasesForProvisioning(
 			allowConnections = boolPointer(true)
 		}
 		desired = append(desired, desiredDatabase(postgresDB, database, allowConnections, providerClusterName))
-	}
-	return desired
-}
-
-func desiredClosedDatabases(postgresDB *platformv1alpha1.PostgresDatabase, providerClusterName string) []dbtypes.DesiredDatabase {
-	desired := make([]dbtypes.DesiredDatabase, 0, len(postgresDB.Spec.Databases))
-	for _, database := range postgresDB.Spec.Databases {
-		if database.AllowConnections != nil && !*database.AllowConnections {
-			desired = append(desired, desiredDatabase(postgresDB, database, cloneBool(database.AllowConnections), providerClusterName))
-		}
 	}
 	return desired
 }
@@ -199,7 +223,15 @@ func desiredDatabase(
 	if database.DeletionPolicy == deletionPolicyRetain {
 		reclaim = dbtypes.ReclaimRetain
 	}
+	bootstrapUID := ""
+	resourceName := cnpgDatabaseResourceName(postgresDB, database.Name, providerClusterName)
+	for _, row := range postgresDB.Status.Databases {
+		if row.Name == database.Name && row.DatabaseRef != nil && row.DatabaseRef.Name == resourceName {
+			bootstrapUID = string(row.DatabaseUID)
+		}
+	}
 	return dbtypes.DesiredDatabase{
+		BootstrapUID: bootstrapUID,
 		ResourceName: cnpgDatabaseResourceName(postgresDB, database.Name, providerClusterName),
 		Name:         database.Name,
 		Owner:        EffectiveRoleNames(database).Admin,
@@ -240,21 +272,21 @@ func databaseBootstrapCompletion(
 	postgresDB *platformv1alpha1.PostgresDatabase,
 	observation dbtypes.Observation,
 ) map[string]bool {
-	current := make(map[string]dbtypes.ObservedDatabase, len(observation.Databases))
+	current := make(map[string]k8stypes.UID, len(observation.Databases))
 	for _, database := range observation.Databases {
-		current[database.Name] = database
+		if database.Found {
+			current[database.Name] = k8stypes.UID(database.UID)
+		}
 	}
+	return databaseBootstrapCompletionForUIDs(postgresDB, current)
+}
 
+func databaseBootstrapCompletionForUIDs(postgresDB *platformv1alpha1.PostgresDatabase, current map[string]k8stypes.UID) map[string]bool {
 	result := make(map[string]bool, len(postgresDB.Status.Databases))
 	for _, database := range postgresDB.Status.Databases {
-		if !databaseProvisioned(database) {
-			continue
+		if databaseProvisioned(database) && database.DatabaseUID != "" && database.DatabaseUID == current[database.Name] {
+			result[database.Name] = true
 		}
-		provider, found := current[database.Name]
-		if !found || !provider.Found {
-			continue
-		}
-		result[database.Name] = database.DatabaseUID != "" && string(database.DatabaseUID) == provider.UID
 	}
 	return result
 }
@@ -266,19 +298,6 @@ func requiresClosedDatabaseFinalization(databases []platformv1alpha1.DatabaseDef
 		}
 	}
 	return false
-}
-
-func databasesRequiringPrivilegeBootstrap(
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	bootstrapCompleted map[string]bool,
-) []platformv1alpha1.DatabaseDefinition {
-	result := make([]platformv1alpha1.DatabaseDefinition, 0, len(postgresDB.Spec.Databases))
-	for _, database := range postgresDB.Spec.Databases {
-		if !bootstrapCompleted[database.Name] {
-			result = append(result, database)
-		}
-	}
-	return result
 }
 
 func bootstrapDatabaseReasons(databases []platformv1alpha1.DatabaseDefinition) map[string]string {
@@ -310,67 +329,6 @@ func databaseReadinessReasons(result databaseProvisioningResult, privilegeDataba
 	}
 	maps.Copy(reasons, result.reasons)
 	return reasons
-}
-
-// persistDatabaseBootstrapCompletion records successful grants before a
-// requested closed state is applied on the next reconciliation.
-func persistDatabaseBootstrapCompletion(
-	ctx context.Context,
-	c client.Client,
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	bootstrapped []platformv1alpha1.DatabaseDefinition,
-	databaseUIDs map[string]k8stypes.UID,
-	environmentName string,
-) error {
-	before := postgresDB.Status.DeepCopy()
-	applyStatus(
-		postgresDB,
-		databasesReady,
-		metav1.ConditionFalse,
-		reasonWaitingForCNPG,
-		"Waiting for CNPG to apply the final database connection policy",
-		provisioningDBPhase,
-	)
-	recordDatabaseBootstrapCompletion(postgresDB, bootstrapped, databaseUIDs, environmentName)
-	closed := make(map[string]struct{}, len(bootstrapped))
-	for _, database := range bootstrapped {
-		if database.AllowConnections != nil && !*database.AllowConnections {
-			closed[database.Name] = struct{}{}
-		}
-	}
-	for i := range postgresDB.Status.Databases {
-		info := &postgresDB.Status.Databases[i]
-		if _, found := closed[info.Name]; !found {
-			continue
-		}
-		info.Ready = false
-		info.Message = reasonCNPGDatabaseApplying
-	}
-	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
-	if equality.Semantic.DeepEqual(*before, postgresDB.Status) {
-		return nil
-	}
-	return c.Status().Update(ctx, postgresDB)
-}
-
-func recordDatabaseBootstrapCompletion(
-	postgresDB *platformv1alpha1.PostgresDatabase,
-	bootstrapped []platformv1alpha1.DatabaseDefinition,
-	databaseUIDs map[string]k8stypes.UID,
-	environmentName string,
-) {
-	targets := make(map[string]struct{}, len(bootstrapped))
-	for _, database := range bootstrapped {
-		targets[database.Name] = struct{}{}
-	}
-	for i := range postgresDB.Status.Databases {
-		info := &postgresDB.Status.Databases[i]
-		if _, found := targets[info.Name]; !found {
-			continue
-		}
-		info.DatabaseRef = &corev1.LocalObjectReference{Name: cnpgDatabaseResourceName(postgresDB, info.Name, environmentName)}
-		info.DatabaseUID = databaseUIDs[info.Name]
-	}
 }
 
 func cloneBool(value *bool) *bool {

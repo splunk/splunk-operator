@@ -190,7 +190,7 @@ func TestObserveClusterReadinessFacade(t *testing.T) {
 	}
 }
 
-func TestObserveClusterReadinessPrefersTransientReadErrorOverStatusPersistenceError(t *testing.T) {
+func TestObserveClusterReadinessPreservesReadAndStatusErrors(t *testing.T) {
 	readErr := errors.New("apiserver unavailable")
 	statusErr := errors.New("status update unavailable")
 	postgresDB := &platformv1alpha1.PostgresDatabase{
@@ -212,7 +212,7 @@ func TestObserveClusterReadinessPrefersTransientReadErrorOverStatusPersistenceEr
 	assert.True(t, stop)
 	assert.Equal(t, ctrl.Result{}, result)
 	assert.ErrorIs(t, err, readErr)
-	assert.NotErrorIs(t, err, statusErr)
+	assert.ErrorIs(t, err, statusErr)
 }
 
 func TestPostgresDatabaseServiceDoesNotReadRawClusterAfterReadinessGate(t *testing.T) {

@@ -28,14 +28,23 @@ func IsPureConflict(err error) bool {
 	if err == nil {
 		return false
 	}
-	// check if err can be unwrapped
-	if wrappedErrs, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, err := range wrappedErrs.Unwrap() {
-			if !apierrors.IsConflict(err) {
+	// IsConflict searches the whole tree; inspect each leaf so a conflict
+	// cannot hide a joined business failure.
+	if wrapped, ok := err.(interface{ Unwrap() []error }); ok {
+		found := false
+		for _, child := range wrapped.Unwrap() {
+			if child == nil {
+				continue
+			}
+			if !IsPureConflict(child) {
 				return false
 			}
+			found = true
 		}
-		return true
+		return found
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return IsPureConflict(wrapped.Unwrap())
 	}
 	return apierrors.IsConflict(err)
 }

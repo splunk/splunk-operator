@@ -68,7 +68,7 @@ func (r *clusterReader) Read(ctx context.Context, namespace, name string) (dbclu
 		ConnectionPoolerStatus: snapshot.ConnectionPoolerStatus,
 		CustomMetricsStatus:    snapshot.CustomMetricsStatus,
 	}
-	if snapshot.Phase != nil {
+	if snapshot.Phase != nil && !snapshot.Deleting {
 		facts.Lifecycle = dbclusterinfo.Lifecycle(*snapshot.Phase)
 	}
 	card, err := r.resolveClusterCard(snapshot)

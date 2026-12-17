@@ -26,8 +26,8 @@ import (
 )
 
 // ExternalSecret filters Secret events down to those carrying signal for an
-// externally managed secret contract: Create, Delete, or any update touching
-// .data or .metadata.labels. It suppresses pure resourceVersion churn so noisy
+// externally managed secret contract: Create, Delete, or updates touching data,
+// labels or deletion state. It suppresses resourceVersion churn so noisy
 // namespaces don't storm the controller.
 //
 // The filter is resource-agnostic — what differs per controller is the mapping
@@ -42,11 +42,12 @@ func ExternalSecret() predicate.Predicate {
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldS, ok1 := e.ObjectOld.(*corev1.Secret)
 			newS, ok2 := e.ObjectNew.(*corev1.Secret)
-			if !ok1 || !ok2 {
+			if !ok1 || !ok2 || oldS == nil || newS == nil {
 				return false
 			}
 			return !equality.Semantic.DeepEqual(oldS.Data, newS.Data) ||
-				!equality.Semantic.DeepEqual(oldS.Labels, newS.Labels)
+				!equality.Semantic.DeepEqual(oldS.Labels, newS.Labels) ||
+				!equality.Semantic.DeepEqual(oldS.DeletionTimestamp, newS.DeletionTimestamp)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
