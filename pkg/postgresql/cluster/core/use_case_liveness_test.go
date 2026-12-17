@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
@@ -163,15 +164,17 @@ func convergedClusterFixture(t *testing.T) (*platformv1alpha1.PostgresCluster, *
 	secret := &corev1.Secret{Name: secretName, Namespace: parent.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, platformv1alpha1.GroupVersion.WithKind("PostgresCluster"))}, Data: map[string][]byte{secretKeyPassword: []byte("test-password")}}
 	ca := &corev1.Secret{Name: "orders-ca", Namespace: parent.Namespace, Data: map[string][]byte{defaultServerCACertKey: []byte("test-ca")}}
 	c := indexedManagedRolesTestClient(scheme, parent, class, blue, secret, ca).WithStatusSubresource(parent, blue).WithInterceptorFuncs(interceptor.Funcs{Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
-		// Model the parameter-only SSA operation; the fake's CNPG defaulting
-		// otherwise claims spec.instances for this unrelated field manager.
-		key, params := postgreSQLParametersFromApplyConfiguration(t, obj)
+		body := obj.(interface{ UnstructuredContent() map[string]any }).UnstructuredContent()
+		key := client.ObjectKey{Name: body["metadata"].(map[string]any)["name"].(string), Namespace: body["metadata"].(map[string]any)["namespace"].(string)}
 		current := new(cnpgv1.Cluster)
 		if err := c.Get(ctx, key, current); err != nil {
 			return err
 		}
-		current.Spec.PostgresConfiguration.Parameters = params
-		return c.Update(ctx, current)
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		return c.Patch(ctx, current, client.RawPatch(types.MergePatchType, raw))
 	}}).Build()
 	return parent, blue, c
 }

@@ -1178,7 +1178,7 @@ func TestBuildCNPGCluster(t *testing.T) {
 	assert.Equal(t, postgresMetricsPortString, cluster.Spec.InheritedMetadata.Annotations[prometheusPortAnnotation])
 }
 
-func TestBuildPostgreSQLParametersPatchUsesEmptyMapForNilParameters(t *testing.T) {
+func TestBuildPostgreSQLParametersPatchOmitsEmptyParameters(t *testing.T) {
 	t.Parallel()
 
 	cluster := &cnpgv1.Cluster{
@@ -1188,10 +1188,9 @@ func TestBuildPostgreSQLParametersPatchUsesEmptyMapForNilParameters(t *testing.T
 	patch := buildPostgreSQLParametersPatch(cluster, nil)
 	content := patch.(*unstructured.Unstructured).UnstructuredContent()
 
-	rawParams, found, err := unstructured.NestedFieldNoCopy(content, "spec", "postgresql", "parameters")
+	_, found, err := unstructured.NestedFieldNoCopy(content, "spec", "postgresql")
 	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, map[string]string{}, rawParams)
+	assert.False(t, found, "SSA must omit the PostgreSQL section when relinquishing its last parameters")
 }
 
 func TestPostgreSQLParametersWithLegacyAdoption(t *testing.T) {

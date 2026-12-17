@@ -164,11 +164,17 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	}
 
 	if !candidateExists {
-		if err := p.client.Create(ctx, desired); err != nil {
-			return status, fmt.Errorf("creating green CNPG Cluster: %w", err)
-		}
-		candidate = desired
-	} else if err := p.validateCandidate(candidate, desired, source); err != nil {
+		candidate = nil
+	}
+	parameters := p.cluster.Spec.PostgreSQLConfig
+	if p.plan.TargetConfiguration != nil {
+		parameters = p.plan.TargetConfiguration.PostgreSQLConfig
+	}
+	candidate, err = clustercore.ReconcileBlueGreenCandidateReplication(ctx, p.client, source, desired, candidate, parameters)
+	if err != nil {
+		return status, fmt.Errorf("initializing green replication settings: %w", err)
+	}
+	if err := p.validateCandidate(candidate, desired, source); err != nil {
 		return status, err
 	}
 	status.Green = &platformv1alpha1.BlueGreenEnvironmentStatus{

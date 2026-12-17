@@ -21,8 +21,8 @@ import (
 	"slices"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	cnpgpostgres "github.com/cloudnative-pg/cloudnative-pg/pkg/postgres"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
@@ -217,7 +217,7 @@ func (p *BlueGreenPreparer) prepareClaimedSource(ctx context.Context, intent mvu
 	if err := p.preflight.EnsureReplicationRole(ctx, cluster, databases, role, password); err != nil {
 		return status, err
 	}
-	if err := p.enableLogicalSlotSynchronization(ctx, cluster); err != nil {
+	if err := p.enableLogicalSlotSynchronization(ctx, cluster, intent.AttemptID); err != nil {
 		return status, err
 	}
 	publicationsReady := true
@@ -541,44 +541,12 @@ func listManagedDatabases(ctx context.Context, c client.Client, key types.Namesp
 	return result, nil
 }
 
-func (p *BlueGreenPreparer) enableLogicalSlotSynchronization(ctx context.Context, cluster *cnpgv1.Cluster) error {
-	original := cluster.DeepCopy()
-	if setLogicalSlotSynchronization(&cluster.Spec) {
-		return nil
-	}
-	if err := p.client.Patch(ctx, cluster, client.MergeFrom(original)); err != nil {
-		return fmt.Errorf("configuring source logical-slot synchronization: %w", err)
-	}
-	return nil
+func (p *BlueGreenPreparer) enableLogicalSlotSynchronization(ctx context.Context, cluster *cnpgv1.Cluster, attempt string) error {
+	return clustercore.ApplyBlueGreenLogicalSlotSynchronization(ctx, p.client, cluster, attempt)
 }
 
 func setLogicalSlotSynchronization(spec *cnpgv1.ClusterSpec) bool {
-	if spec.ReplicationSlots == nil {
-		spec.ReplicationSlots = &cnpgv1.ReplicationSlotsConfiguration{}
-	}
-	if spec.ReplicationSlots.HighAvailability == nil {
-		spec.ReplicationSlots.HighAvailability = &cnpgv1.ReplicationSlotsHAConfiguration{}
-	}
-	alreadyEnabled := spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding
-	spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding = true
-	if !spec.ReplicationSlots.HighAvailability.GetEnabled() {
-		spec.ReplicationSlots.HighAvailability.Enabled = new(true)
-		alreadyEnabled = false
-	}
-	// CNPG admission requires these native PG17+ prerequisites in the same
-	// update that enables logical-slot synchronization. They remain part of the
-	// prepared source baseline until retained replication is cleaned up.
-	if spec.PostgresConfiguration.Parameters == nil {
-		spec.PostgresConfiguration.Parameters = make(map[string]string)
-	}
-	for _, parameter := range []string{"hot_standby_feedback", "sync_replication_slots"} {
-		enabled, _ := cnpgpostgres.ParsePostgresConfigBoolean(spec.PostgresConfiguration.Parameters[parameter])
-		if !enabled {
-			spec.PostgresConfiguration.Parameters[parameter] = "on"
-			alreadyEnabled = false
-		}
-	}
-	return alreadyEnabled
+	return clustercore.SetBlueGreenLogicalSlotSynchronization(spec)
 }
 
 func (p *BlueGreenPreparer) reconcilePublication(ctx context.Context, clusterName string, database declaredDatabase, attemptID string) (bool, error) {

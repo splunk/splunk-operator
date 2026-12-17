@@ -140,7 +140,10 @@ func (c *Coordinator) reconcilePreparationStatus(ctx context.Context, parent *pl
 		return false, nil
 	}
 	if err := c.requireCanonicalBlue(ctx, parent, bg, proof.Blue); err != nil {
-		return false, nil
+		if errors.Is(err, ErrCanonicalMismatch) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading canonical blue endpoint: %w", err)
 	}
 	children, err := c.children(ctx, parent)
 	if err != nil {

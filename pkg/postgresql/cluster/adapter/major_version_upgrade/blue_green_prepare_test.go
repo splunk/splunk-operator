@@ -45,23 +45,26 @@ func TestSourceLogicalSlotSynchronizationPatchesNativePrerequisitesAtomically(t 
 	scheme := runtime.NewScheme()
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 	parent := &platformv1alpha1.PostgresCluster{Name: "orders", Namespace: "default"}
-	source := &cnpgv1.Cluster{Name: "orders", Namespace: parent.Namespace, Spec: cnpgv1.ClusterSpec{ImageName: "postgres:17", PostgresConfiguration: cnpgv1.PostgresConfiguration{Parameters: map[string]string{"work_mem": "16MB", "hot_standby_feedback": "off"}}}}
+	source := &cnpgv1.Cluster{Name: "orders", Namespace: parent.Namespace, Spec: cnpgv1.ClusterSpec{ImageName: "postgres:17", PostgresConfiguration: cnpgv1.PostgresConfiguration{Parameters: map[string]string{"work_mem": "16MB"}}}}
 	patches := 0
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source).WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source).WithInterceptorFuncs(interceptor.Funcs{Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
 		patches++
-		cluster := obj.(*cnpgv1.Cluster)
-		require.True(t, cluster.Spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding)
+		body := obj.(interface{ UnstructuredContent() map[string]any }).UnstructuredContent()
+		require.NotEmpty(t, body["metadata"].(map[string]any)["annotations"], "the same atomic write must persist the originals")
+		spec := body["spec"].(map[string]any)
+		parameters := spec["postgresql"].(map[string]any)["parameters"].(map[string]any)
 		for _, parameter := range []string{"hot_standby_feedback", "sync_replication_slots"} {
-			enabled, err := cnpgpostgres.ParsePostgresConfigBoolean(cluster.Spec.PostgresConfiguration.Parameters[parameter])
+			enabled, err := cnpgpostgres.ParsePostgresConfigBoolean(parameters[parameter].(string))
 			require.NoError(t, err)
-			require.True(t, enabled, "CNPG admission must see %s in the same update", parameter)
+			require.True(t, enabled)
 		}
-		return c.Patch(ctx, obj, patch, opts...)
+		require.Equal(t, true, spec["replicationSlots"].(map[string]any)["highAvailability"].(map[string]any)["synchronizeLogicalDecoding"])
+		return c.Apply(ctx, obj, opts...)
 	}}).Build()
 	preparer := &BlueGreenPreparer{client: c, key: client.ObjectKeyFromObject(parent), cluster: parent}
 	before, err := preparer.configurationFingerprint(source, nil)
 	require.NoError(t, err)
-	require.NoError(t, preparer.enableLogicalSlotSynchronization(t.Context(), source))
+	require.NoError(t, preparer.enableLogicalSlotSynchronization(t.Context(), source, "attempt-1"))
 	assert.Equal(t, 1, patches)
 	live := new(cnpgv1.Cluster)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), live))
@@ -71,8 +74,8 @@ func TestSourceLogicalSlotSynchronizationPatchesNativePrerequisitesAtomically(t 
 	after, err := preparer.baseline().configurationFingerprint(live, nil)
 	require.NoError(t, err)
 	assert.Equal(t, before, after, "the captured baseline must equal the complete accepted source overlay")
-	require.NoError(t, preparer.enableLogicalSlotSynchronization(t.Context(), live))
-	assert.Equal(t, 1, patches, "the complete native configuration is idempotent")
+	require.NoError(t, preparer.enableLogicalSlotSynchronization(t.Context(), live, "attempt-1"))
+	assert.Equal(t, 2, patches, "each reconciliation sends the same complete atomic configuration")
 }
 
 func TestLogicalSlotSynchronizationRepairsMissingSettingsAndPreservesEnabledAliases(t *testing.T) {

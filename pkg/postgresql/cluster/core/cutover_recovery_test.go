@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ import (
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 	usecases "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases"
+	majorupgrade "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/major_version_upgrade/use_case"
+	clusterk8s "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/k8s"
 	dbadapter "github.com/splunk/splunk-operator/pkg/postgresql/database/adapter"
 	dbreadiness "github.com/splunk/splunk-operator/pkg/postgresql/database/core/components/clusterreadiness"
 	dbreconciliation "github.com/splunk/splunk-operator/pkg/postgresql/database/core/types/reconciliation"
@@ -39,6 +42,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -259,10 +264,27 @@ func (u *restoredPublisherUseCase) DiagnoseRestoredPublisher(ctx context.Context
 	return u.diagnose(ctx)
 }
 
-func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
+func CheckRestoredCutoverRetry(t *testing.T, newRetry func(*testing.T, *clusterk8s.ClusterStateStore) (mvutypes.Intent, *majorupgrade.MajorUpgradeUseCase)) {
 	for _, state := range []string{"healthy source", "unhealthy source", "missing class"} {
 		t.Run(state, func(t *testing.T) {
 			parent, blue, c := convergedClusterFixture(t)
+			parent.Spec.PostgreSQLConfig = map[string]string{"hot_standby_feedback": "off"}
+			// Model an applied preparation, including its durable record.
+			blue.Spec.PostgresConfiguration.Parameters = map[string]string{"hot_standby_feedback": "off"}
+			objectData, err := runtime.DefaultUnstructuredConverter.ToUnstructured(blue)
+			require.NoError(t, err)
+			base, err := replicationSnapshot(&unstructured.Unstructured{Object: objectData})
+			require.NoError(t, err)
+			for key, value := range base {
+				value.Operator = true
+				base[key] = value
+			}
+			declared, err := replicationDeclarations(parent.Spec.PostgreSQLConfig)
+			require.NoError(t, err)
+			receipt, _ := json.Marshal(replicationReceipt{Attempt: "attempt", UID: blue.UID, Base: base, Declared: declared, Active: true})
+			SetBlueGreenLogicalSlotSynchronization(&blue.Spec)
+			metav1.SetMetaDataAnnotation(&blue.ObjectMeta, BlueGreenReplicationSettingsAnnotation, string(receipt))
+			require.NoError(t, c.Update(t.Context(), blue))
 			parent.Spec.PostgresVersion = new("18")
 			parent.Spec.PostgresMajorUpgradeConfig.Strategy = new(mvutypes.MajorUpgradeFlowBlueGreen)
 			parent.Status.Phase = new(string(configuringClusterPhase))
@@ -282,6 +304,8 @@ func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 				entry := &fresh.Status.PostgresMajorUpgradeStatus[0]
 				entry.Phase = new(string(mvutypes.Failed))
 				entry.BlueGreen.Switchover.SourceFenceRestoredAt = new(metav1.Now())
+				meta.SetStatusCondition(&entry.Conditions, metav1.Condition{Type: mvutypes.ConditionMajorUpgradeTerminalFailure, Status: metav1.ConditionTrue, LastTransitionTime: *entry.BlueGreen.Switchover.SourceFenceRestoredAt})
+				meta.SetStatusCondition(&entry.BlueGreen.Conditions, metav1.Condition{Type: mvutypes.ConditionRestoredPublisherVerified, Status: metav1.ConditionTrue, LastTransitionTime: *entry.BlueGreen.Switchover.SourceFenceRestoredAt})
 				ucReport := reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed)}
 				return ucReport, c.Status().Update(ctx, fresh)
 			}}
@@ -325,6 +349,27 @@ func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 			current := new(cnpgv1.Cluster)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(blue), current))
 			assert.Equal(t, blue.Spec.ImageName, current.Spec.ImageName, "the requested target image must not be applied to restored blue")
+			assert.Equal(t, "on", current.Spec.PostgresConfiguration.Parameters["hot_standby_feedback"])
+			assert.Equal(t, "on", current.Spec.PostgresConfiguration.Parameters["sync_replication_slots"])
+			assert.True(t, current.Spec.ReplicationSlots.HighAvailability.SynchronizeLogicalDecoding)
+			assert.Equal(t, "off", fresh.Spec.PostgreSQLConfig["hot_standby_feedback"])
+			store, err := clusterk8s.NewClusterStateStoreWithReader(c, c, client.ObjectKeyFromObject(parent))
+			require.NoError(t, err)
+			intent, _ := newRetry(t, store)
+			assert.Nil(t, intent.RetryRequestedAt)
+			retryAt := metav1.NewTime(fresh.Status.PostgresMajorUpgradeStatus[0].BlueGreen.Switchover.SourceFenceRestoredAt.Add(time.Second))
+			require.NoError(t, store.SetAnnotations(t.Context(), map[string]string{mvutypes.AnnotationMajorUpgradeRetryAt: retryAt.Format(time.RFC3339Nano)}))
+			intent, retry := newRetry(t, store)
+			require.NotNil(t, intent.RetryRequestedAt)
+			assert.True(t, retryAt.Equal(intent.RetryRequestedAt))
+			if state != "healthy source" {
+				require.ErrorIs(t, retry.Prerequisites(t.Context()), usecases.ErrPrerequisiteNotReady)
+			} else {
+				require.NoError(t, retry.Prerequisites(t.Context()))
+				scheduled, err := retry.Schedule(t.Context())
+				require.NoError(t, err)
+				assert.True(t, scheduled, "the reconciled restored source must accept the newer retry")
+			}
 		})
 	}
 }
