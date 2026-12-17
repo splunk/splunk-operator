@@ -39,6 +39,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+const inputsChangedMessage = "Relevant observation inputs changed; the next regular observation will recheck prerequisites."
+
 // Observer owns immutable observation receipts and advisory status publication.
 // Poller performs SQL; the controller invokes Apply only to publish or invalidate.
 type Observer struct {
@@ -371,13 +373,13 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 	}
 	observed := parent.Status.BlueGreenReadiness
 	if pending != nil && !equality.Semantic.DeepEqual(parentReadinessInputs(pending.parent), parentReadinessInputs(parent)) {
-		r.rememberWithdrawal(pending, readinesscore.Invalidate(r.resultForPublication(pending), r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."))
+		r.rememberWithdrawal(pending, readinesscore.Invalidate(r.resultForPublication(pending), r.now(), "InputsChanged", inputsChangedMessage))
 	}
 	withdraw := pending == nil && invalid
 	if advisoryInputsInvalid(parent) && (pending == nil || !readinesscore.NewerCompletion(r.resultForPublication(pending), observed)) {
 		withdraw = true
 	}
-	reason, message := "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."
+	reason, message := "InputsChanged", inputsChangedMessage
 	if mvutypes.ReadinessSuspended(parent) {
 		if pending != nil {
 			observed = readinesscore.MostRecentStatus(observed, r.resultForPublication(pending))
@@ -451,7 +453,7 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 			if !invalid && !advisoryInputsInvalid(fresh) {
 				return nil
 			}
-			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites.")
+			next = readinesscore.Invalidate(newest, r.now(), "InputsChanged", inputsChangedMessage)
 		} else {
 			next = newest
 			changed := r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh))
@@ -472,15 +474,7 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		// The producer can retain a suspension-only derivative while receipts
 		// are being read. Preserve that same scan's newest withdrawal too.
 		next = readinesscore.MostRecentStatus(r.resultForPublication(pending), next)
-		if owned {
-			next = readinesscore.Invalidate(next, r.now(), "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
-		} else if next.State == "Unknown" && next.Reason == "UpgradeInProgress" {
-			next = readinesscore.Invalidate(next, r.now(), "InputsChanged", "Lifecycle work has released ownership; the next regular observation will recheck prerequisites.")
-		}
-		if next.State == "Ready" && (next.ValidUntil == nil || !r.now().Before(next.ValidUntil.Truncate(time.Second))) {
-			next = readinesscore.Invalidate(next, r.now(), "ObservationExpired", "Read-only prerequisite observation expired; the next regular observation will recheck prerequisites.")
-		}
-		next = publicationStatus(next)
+		next = publicationStatus(next, owned, r.now())
 		if next.State == "Unknown" {
 			// Remember before the API call: rejected writes and lost responses
 			// cannot make a scan we already know is stale eligible again.
@@ -496,7 +490,7 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 			} else {
 				r.rememberWithdrawal(pending, next)
 			}
-			next = publicationStatus(readinesscore.MostRecentStatus(r.resultForPublication(pending), next))
+			next = publicationStatus(readinesscore.MostRecentStatus(r.resultForPublication(pending), next), owned, r.now())
 		}
 		if equality.Semantic.DeepEqual(fresh.Status.BlueGreenReadiness, next) {
 			return nil
@@ -510,10 +504,18 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 	return pending, err
 }
 
-// publicationStatus compares and sends timestamps at metav1.Time's wire
-// precision. Keep the immutable mailbox's finer completion clock unchanged.
-func publicationStatus(status *platformv1alpha1.PostgresBlueGreenReadinessStatus) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
+// publicationStatus applies current ownership and expiry after evidence merges,
+// then normalizes wire precision without changing the immutable receipt.
+func publicationStatus(status *platformv1alpha1.PostgresBlueGreenReadinessStatus, owned bool, now time.Time) *platformv1alpha1.PostgresBlueGreenReadinessStatus {
 	result := status.DeepCopy()
+	if owned {
+		result = readinesscore.Invalidate(result, now, "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment.")
+	} else if result.State == "Unknown" && result.Reason == "UpgradeInProgress" {
+		result = readinesscore.Invalidate(result, now, "InputsChanged", inputsChangedMessage)
+	}
+	if result.State == "Ready" && (result.ValidUntil == nil || !now.Before(result.ValidUntil.Truncate(time.Second))) {
+		result = readinesscore.Invalidate(result, now, "ObservationExpired", "Read-only prerequisite observation expired; the next regular observation will recheck prerequisites.")
+	}
 	if result.LastCheckedAt != nil {
 		result.LastCheckedAt.Time = result.LastCheckedAt.UTC().Truncate(time.Second)
 	}

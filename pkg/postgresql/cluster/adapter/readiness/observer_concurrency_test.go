@@ -256,6 +256,61 @@ var _ = Describe("Blue/green readiness concurrent status publication", Label("po
 		Expect(patches).To(Equal(2), "identical release reconciliation must not patch again")
 	})
 
+	It("keeps ownership release current through a rejected first write without a completed scan", func() {
+		calls := 0
+		inspector := r.Inspector
+		r.Inspector = readinessInspectFunc(func(ctx context.Context, parent *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+			calls++
+			return inspector.Inspect(ctx, parent)
+		})
+		owned := read()
+		owned.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}}
+		Expect(k8sClient.Status().Update(ctx, owned)).To(Succeed())
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		pending := r.pendingObservation(key)
+		original := pending.result.DeepCopy()
+		Expect(original.LastCheckedAt).To(BeNil())
+		Expect(calls).To(BeZero())
+		now = now.Add(time.Minute)
+		released := read()
+		released.Status.PostgresMajorUpgradeStatus[0].Phase = new("Completed")
+		Expect(k8sClient.Status().Update(ctx, released)).To(Succeed())
+		committed := 0
+		r.Client = &readinessPatchRaceClient{Client: k8sClient, beforePatchError: apierrors.NewServiceUnavailable("fixture rejected first unclocked status"), afterPatch: func(err error) error {
+			if err == nil {
+				committed++
+			}
+			return err
+		}}
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(read().Status.BlueGreenReadiness).To(BeNil())
+		now = now.Add(time.Minute)
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.Reason).To(Equal("InputsChanged"))
+		Expect(current.Message).To(Equal("Relevant observation inputs changed; the next regular observation will recheck prerequisites."))
+		Expect(current.LastCheckedAt).To(BeNil())
+		Expect(current.ValidUntil.Equal(original.ValidUntil)).To(BeTrue())
+		Expect(pending.result).To(Equal(original))
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(committed).To(Equal(1), "an unchanged unclocked status must not rewrite its explanation")
+		Expect(calls).To(BeZero())
+		_, err = p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(calls).To(Equal(1), "the first genuine scan remains immediately due after release")
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Ready"))
+		Expect(read().Status.BlueGreenReadiness.LastCheckedAt).NotTo(BeNil())
+	})
+
 	It("remembers withdrawal when the API rejects the write and restored inputs win the conflict race", func() {
 		p := NewPoller(r, PollerOptions{})
 		key := client.ObjectKeyFromObject(parent)

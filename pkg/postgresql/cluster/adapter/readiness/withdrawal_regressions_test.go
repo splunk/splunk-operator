@@ -36,14 +36,20 @@ import (
 )
 
 func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
-	for _, mode := range []string{"persisted", "pending", "restart", "completed with cleanup"} {
+	for _, mode := range []string{"persisted", "pending", "restart", "completed with cleanup", "no completed scan", "no completed scan with cleanup"} {
 		t.Run(mode, func(t *testing.T) {
 			p, r, c, parent, clock, calls := pollerFixture(t)
 			key := client.ObjectKeyFromObject(parent)
-			_, err := p.observe(t.Context(), key)
-			require.NoError(t, err)
-			_, err = r.Apply(t.Context(), key)
-			require.NoError(t, err)
+			noCompletedScan := mode == "no completed scan" || mode == "no completed scan with cleanup"
+			var err error
+			initialCalls := 0
+			if !noCompletedScan {
+				_, err = p.observe(t.Context(), key)
+				require.NoError(t, err)
+				_, err = r.Apply(t.Context(), key)
+				require.NoError(t, err)
+				initialCalls = 1
+			}
 			require.NoError(t, c.Get(t.Context(), key, parent))
 			before := parent.DeepCopy()
 			clock.Step(time.Second)
@@ -53,7 +59,7 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 			_, err = p.observe(t.Context(), key)
 			require.NoError(t, err)
 			withdrawn := r.pendingObservation(key).result.DeepCopy()
-			if mode != "pending" {
+			if mode != "pending" && !noCompletedScan {
 				_, err = r.Apply(t.Context(), key)
 				require.NoError(t, err)
 			}
@@ -61,11 +67,11 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 			before = parent.DeepCopy()
 			clock.Step(time.Minute)
 			parent.Status.PostgresMajorUpgradeStatus[0].Phase = new("Completed")
-			if mode == "completed with cleanup" {
+			stillOwned := mode == "completed with cleanup" || mode == "no completed scan with cleanup"
+			if stillOwned {
 				parent.Status.PostgresMajorUpgradeStatus[0].BlueGreen = &platformv1alpha1.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt", Cleanup: &platformv1alpha1.BlueGreenCleanupStatus{State: platformv1alpha1.BlueGreenCleanupStateCleaning}}
 			}
 			require.NoError(t, c.Status().Update(t.Context(), parent))
-			stillOwned := mode == "completed with cleanup"
 			require.Equal(t, stillOwned, mvutypes.ReadinessSuspended(parent), "valid lifecycle fixture")
 			if mode == "restart" {
 				r = &Observer{Client: c, APIReader: c, Inspector: r.Inspector, Now: clock.Now}
@@ -74,8 +80,17 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 			} else {
 				require.True(t, r.ParentPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: parent}))
 			}
-			_, err = p.observe(t.Context(), key)
-			require.NoError(t, err)
+			if !noCompletedScan {
+				_, err = p.observe(t.Context(), key)
+				require.NoError(t, err)
+			}
+			var attempts []*platformv1alpha1.PostgresBlueGreenReadinessStatus
+			if noCompletedScan {
+				r.Client = interceptor.NewClient(c, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, writer client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					attempts = append(attempts, obj.(*platformv1alpha1.PostgresCluster).Status.BlueGreenReadiness.DeepCopy())
+					return writer.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}})
+			}
 			_, err = r.Apply(t.Context(), key)
 			require.NoError(t, err)
 			require.NoError(t, c.Get(t.Context(), key, parent))
@@ -86,10 +101,23 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 			} else {
 				assert.Equal(t, "InputsChanged", status.Reason)
 				assert.NotEqual(t, withdrawn.Message, status.Message)
+				if noCompletedScan {
+					assert.Equal(t, "Relevant observation inputs changed; the next regular observation will recheck prerequisites.", status.Message)
+				}
 			}
-			assert.True(t, withdrawn.LastCheckedAt.Equal(status.LastCheckedAt))
+			if noCompletedScan {
+				assert.Nil(t, status.LastCheckedAt, "publication cannot manufacture a completed scan")
+				require.Len(t, attempts, 1)
+				assert.Equal(t, status.State, attempts[0].State)
+				assert.Equal(t, status.Reason, attempts[0].Reason, "the first attempted status must already have the current explanation")
+				assert.Equal(t, status.Message, attempts[0].Message)
+				assert.Nil(t, attempts[0].LastCheckedAt)
+				assert.True(t, withdrawn.ValidUntil.Equal(attempts[0].ValidUntil))
+			} else {
+				assert.True(t, withdrawn.LastCheckedAt.Equal(status.LastCheckedAt))
+			}
 			assert.True(t, withdrawn.ValidUntil.Equal(status.ValidUntil))
-			assert.EqualValues(t, 1, calls.Load())
+			assert.EqualValues(t, initialCalls, calls.Load())
 			patches := 0
 			r.Client = interceptor.NewClient(c, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, writer client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 				patches++
@@ -98,6 +126,12 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 			_, err = r.Apply(t.Context(), key)
 			require.NoError(t, err)
 			assert.Zero(t, patches, "identical release reconciliation must not patch again")
+			if noCompletedScan {
+				require.NoError(t, c.Get(t.Context(), key, parent))
+				assert.Nil(t, parent.Status.BlueGreenReadiness.LastCheckedAt)
+				assert.True(t, withdrawn.ValidUntil.Equal(parent.Status.BlueGreenReadiness.ValidUntil))
+				assert.EqualValues(t, 0, calls.Load())
+			}
 			if !stillOwned {
 				clock.Step(readinesscore.Delay(parent, clock.Now()))
 				_, err = p.observe(t.Context(), key)
@@ -106,9 +140,70 @@ func TestOwnershipReleaseRefreshesExplanationWithoutRechecking(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, c.Get(t.Context(), key, parent))
 				assert.Equal(t, "Ready", parent.Status.BlueGreenReadiness.State, "a genuinely new scan may establish readiness")
-				assert.EqualValues(t, 2, calls.Load())
+				assert.EqualValues(t, initialCalls+1, calls.Load())
 			}
 		})
+	}
+}
+
+func TestUnclockedOwnershipReleaseRetriesUseCurrentExplanation(t *testing.T) {
+	for _, failure := range []string{"conflict", "unavailable"} {
+		for _, reacquire := range []bool{false, true} {
+			t.Run(failure+"/"+map[bool]string{false: "released", true: "reacquired"}[reacquire], func(t *testing.T) {
+				p, r, c, parent, clock, calls := pollerFixture(t)
+				key := client.ObjectKeyFromObject(parent)
+				parent.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}}
+				require.NoError(t, c.Status().Update(t.Context(), parent))
+				_, err := p.observe(t.Context(), key)
+				require.NoError(t, err)
+				pending := r.pendingObservation(key)
+				original := pending.result.DeepCopy()
+				require.Nil(t, original.LastCheckedAt)
+				clock.Step(time.Minute)
+				parent.Status.PostgresMajorUpgradeStatus[0].Phase = new("Completed")
+				require.NoError(t, c.Status().Update(t.Context(), parent))
+				var attempts []*platformv1alpha1.PostgresBlueGreenReadinessStatus
+				r.Client = interceptor.NewClient(c, interceptor.Funcs{SubResourcePatch: func(ctx context.Context, writer client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					attempts = append(attempts, obj.(*platformv1alpha1.PostgresCluster).Status.BlueGreenReadiness.DeepCopy())
+					if len(attempts) == 1 {
+						if reacquire {
+							parent.Status.PostgresMajorUpgradeStatus[0].Phase = new("Upgrading")
+							require.NoError(t, c.Status().Update(ctx, parent))
+						}
+						if failure == "conflict" {
+							return apierrors.NewConflict(schema.GroupResource{Resource: "postgresclusters"}, parent.Name, errors.New("fixture rejected unclocked withdrawal"))
+						}
+						return apierrors.NewServiceUnavailable("fixture rejected unclocked withdrawal")
+					}
+					return writer.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}})
+				_, err = r.Apply(t.Context(), key)
+				if failure == "unavailable" {
+					require.True(t, apierrors.IsServiceUnavailable(err))
+					clock.Step(time.Minute)
+					_, err = r.Apply(t.Context(), key)
+				}
+				require.NoError(t, err)
+				require.Len(t, attempts, 2)
+				assert.Equal(t, "InputsChanged", attempts[0].Reason)
+				assert.Equal(t, "Relevant observation inputs changed; the next regular observation will recheck prerequisites.", attempts[0].Message)
+				want := "InputsChanged"
+				if reacquire {
+					want = "UpgradeInProgress"
+				}
+				assert.Equal(t, want, attempts[1].Reason)
+				for _, attempt := range attempts {
+					assert.Equal(t, "Unknown", attempt.State)
+					assert.Nil(t, attempt.LastCheckedAt)
+					assert.True(t, original.ValidUntil.Equal(attempt.ValidUntil))
+				}
+				assert.Equal(t, original, pending.result, "receipt remains immutable")
+				_, err = r.Apply(t.Context(), key)
+				require.NoError(t, err)
+				assert.Len(t, attempts, 2, "unchanged retry must not rewrite the explanation")
+				assert.EqualValues(t, 0, calls.Load())
+			})
+		}
 	}
 }
 
