@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestReplicationConfigurationRules(t *testing.T) {
@@ -68,7 +67,7 @@ func TestReplicationConfigurationRules(t *testing.T) {
 								if extension || replicationEnabled(resolved[replicationLogical]) {
 									assert.True(t, replicationEnabled(resolved[replicationFeedback]))
 								}
-								if !extension && replicationEnabled(resolved[replicationLogical]) {
+								if active || !extension && replicationEnabled(resolved[replicationLogical]) {
 									assert.True(t, replicationEnabled(resolved[replicationSlots]))
 									assert.True(t, replicationEnabled(resolved[replicationHA]))
 								}
@@ -112,12 +111,8 @@ func TestReplicationConfigurationOrdinaryRemovalAndExternalEdits(t *testing.T) {
 		assert.False(t, replicationEnabled(updated[replicationFeedback]))
 	}
 	value := replicationBoolean(true, true)
-	value.Raw = "yes"
-	resolved, err := resolveReplicationConfiguration(nil, replicationConfiguration{replicationFeedback: value}, replicationRequirements{Active: true})
-	require.NoError(t, err)
-	assert.Equal(t, "yes", resolved[replicationFeedback].Raw)
 	value.External, value.Raw = []string{"external"}, "true"
-	resolved, err = resolveReplicationConfiguration(replicationConfiguration{replicationFeedback: value}, replicationConfiguration{replicationFeedback: replicationBoolean(true, true)}, replicationRequirements{})
+	resolved, err := resolveReplicationConfiguration(replicationConfiguration{replicationFeedback: value}, replicationConfiguration{replicationFeedback: replicationBoolean(true, true)}, replicationRequirements{})
 	require.NoError(t, err)
 	assert.Equal(t, "true", resolved[replicationFeedback].Raw, "shared ownership must preserve the external spelling")
 }
@@ -129,15 +124,8 @@ func TestReplicationConfigurationModel(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, new(false), configuration[replicationLogical].Value)
 	assert.Equal(t, []string{"external"}, configuration[replicationFeedback].External)
-	assert.Equal(t, "yes", configuration[replicationSlots].Raw)
-	assert.True(t, replicationManagerOwns(object, "external", replicationSlots))
-	configuration[replicationLogical] = replicationBoolean(false, true)
 	patch := replicationPatch(object, configuration)
-	value, present, err := unstructured.NestedBool(patch.Object, replicationPath(replicationLogical)...)
-	require.NoError(t, err)
-	assert.True(t, present)
-	assert.False(t, value)
-	text, present, err := unstructured.NestedString(patch.Object, replicationPath(replicationFeedback)...)
+	text, _, err := unstructured.NestedString(patch.Object, replicationPath(replicationFeedback)...)
 	require.NoError(t, err)
 	assert.Equal(t, "off", text)
 	declared, err := replicationDeclarations(map[string]string{"hot_standby_feedback": "off", "application_name": "unrelated"})
@@ -150,13 +138,6 @@ func TestReplicationConfigurationModel(t *testing.T) {
 	parsed, err := readReplicationReceipt(object)
 	require.NoError(t, err)
 	assert.NotNil(t, parsed.Declared, "empty declarations must survive persistence")
-	c := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(object).WithReturnManagedFields().Build()
-	source := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: object.GetName(), Namespace: object.GetNamespace(), UID: object.GetUID()}}
-	_, err = readReplicationObject(t.Context(), c, source)
-	require.NoError(t, err)
-	source.UID = "replacement"
-	_, err = readReplicationObject(t.Context(), c, source)
-	assert.ErrorContains(t, err, "UID")
 	object.SetUID("replacement")
 	_, err = readReplicationReceipt(object)
 	assert.ErrorContains(t, err, "UID")

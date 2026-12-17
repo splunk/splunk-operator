@@ -84,7 +84,7 @@ func resolveReplicationConfiguration(base, declarations replicationConfiguration
 	if logical || requirements.FailoverSlots {
 		required[replicationFeedback] = true
 	}
-	if logical && !requirements.FailoverSlots {
+	if requirements.Active || logical && !requirements.FailoverSlots {
 		required[replicationHA], required[replicationSlots] = true, true
 	}
 	for _, key := range replicationFields {
