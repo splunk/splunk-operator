@@ -61,3 +61,16 @@ func TestBlueGreenUpgradePlansShareResolvedImageAndFreezeConfiguration(t *testin
 	assert.Equal(t, targetImage, string(preflight.TargetConfiguration.Images.PostgreSQL[targetVersion]))
 	assert.Equal(t, targetImage, string(candidate.TargetConfiguration.Images.PostgreSQL[targetVersion]))
 }
+
+func TestBlueGreenPreflightWALFlagMatchesTargetBuilder(t *testing.T) {
+	for _, enabled := range []*bool{nil, new(false), new(true)} {
+		cfg := &clustercore.MergedConfig{
+			Spec: &platformv1alpha1.PostgresClusterSpec{Backup: &platformv1alpha1.BackupConfig{Enabled: enabled}},
+			CNPG: &platformv1alpha1.CNPGConfig{Backup: &platformv1alpha1.CNPGBackupConfig{BarmanObjectStore: &platformv1alpha1.CNPGBarmanObjectStoreConfig{}}},
+		}
+		preflight, _ := blueGreenUpgradePlans(cfg, "fixture-image")
+		_, plugins := clustercore.BackupConfigurationForEnvironment(cfg, "target")
+		assert.Equal(t, enabled != nil && *enabled, preflight.WALArchiveConfigured)
+		assert.Equal(t, len(plugins) != 0, preflight.WALArchiveConfigured)
+	}
+}

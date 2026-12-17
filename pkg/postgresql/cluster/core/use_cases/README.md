@@ -3,6 +3,11 @@
 Cross-cutting, episodic workflows that orchestrate the cluster's foundation
 components — not the steady-state reconciliation itself.
 
+The `blue_green_readiness` package is an independent periodic observation
+service, rather than a finite requested workflow. Its dedicated controller runs
+it outside this registry under the PostgreSQL feature gate. It has no execution
+or lifecycle ownership and never bypasses a requested workflow's checks.
+
 ## Component vs. use case
 
 - A **foundation component** (provisioner, backup, pooler, …) owns one piece of

@@ -22,6 +22,66 @@ upgrade configuration in place until cleanup is available and completes.
 Before Endpoint Committed, an attempt can also be
 [cancelled](#cancel-an-attempt).
 
+### Check ongoing readiness
+
+When the `PostgresController` feature gate is enabled, the operator checks every
+`PostgresCluster` periodically, even when no upgrade is requested or the
+configured strategy is `pgUpgrade`. There is no per-cluster enable flag. Inspect
+the advisory result with:
+
+```bash
+kubectl get postgrescluster <name> -n <namespace> -o jsonpath='{.status.blueGreenReadiness}'
+```
+
+The monitor inspects the running major version on the current underlying
+cluster and selects the next operator-supported major. With the current support
+policy, that is PostgreSQL 17 to 18. It does not change `spec.postgresVersion`,
+select the highest configured image, or start an upgrade. A PostgreSQL 18 source
+has no supported next target and reports `Unknown`. A PostgreSQL 17 cluster
+without a configured pinned PostgreSQL 18 image also reports `Unknown`; it
+continues operating with its existing image.
+
+| State | Meaning |
+| --- | --- |
+| `Ready` | All shared read-only checks passed for the reported source and target majors. |
+| `NotReady` | A prerequisite or supported-inventory check found a blocker. Inspect `reason` and `message`. |
+| `Unknown` | The result is incomplete, stale or unavailable, or an upgrade or its recovery/cleanup owns the environment. |
+
+Checks include current-generation cluster and replica readiness, the inherited
+target storage and topology, WAL archive configuration, network policy,
+managed database and role inventory, schema restrictions, declared extensions,
+replication capacity, and required credentials and CA material. They do not
+inspect extension binaries in the target image. `Ready` does not prove that
+candidate startup, replication, switchover or backup verification will succeed.
+
+`lastCheckedAt` records the last completed observation, including a failed or
+unavailable one. Results normally expire after 15 minutes at `validUntil`.
+Treat an absent, incomplete or expired result as `Unknown`. Also compare
+`observedGeneration` with the current cluster generation and
+`observedProvisionerUID` with the current underlying cluster UID before using a
+positive result. A provider replacement can invalidate a result without a spec
+change. Known input changes may expire the result earlier without changing the
+regular next observation time.
+
+SQL-only schema changes are found at the next periodic check. The interval is
+not a scheduling guarantee: queue load, operator downtime or API failure can
+delay checks. An observation has a 30-second budget. A single background worker
+performs the checks independently of status, upgrade and recovery reconciliation.
+Input changes can still invalidate advisory status while a SQL check is running.
+Dependency changes are snapshots rather than an atomic view of Kubernetes and
+PostgreSQL. The monitor suspends SQL during owned upgrade, recovery and cleanup
+work, including retained prepared or failed attempts, and resumes when that
+ownership ends. Deleting clusters receive no monitor work.
+
+Missing or stale operational readiness receipts and incomplete application
+credential references or selected password data produce `Unknown`. A current
+observed negative readiness or unavailable replica is `NotReady`.
+
+This status is separate from normal operational `Ready` and phase. A real
+upgrade always repeats its checks and obtains a fresh workflow-owned backup,
+regardless of the advisory result. The monitor creates no backup, candidate or
+replication objects.
+
 ### Prepare a candidate
 
 Use the existing [major-upgrade prerequisites](major-version-upgrade.md#upgrade-procedure),

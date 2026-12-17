@@ -19,6 +19,7 @@ package controller
 import (
 	"fmt"
 
+	readinessadapter "github.com/splunk/splunk-operator/pkg/postgresql/cluster/adapter/readiness"
 	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
 	pgprometheus "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/prometheus"
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
@@ -41,6 +42,12 @@ func SetupPostgresControllers(mgr ctrl.Manager, metrics ports.Recorder) error {
 		IdentityResolver: identityResolver,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("create PostgresDatabase controller: %w", err)
+	}
+
+	if err := (&PostgresBlueGreenReadinessReconciler{
+		Observer: &readinessadapter.Observer{Client: mgr.GetClient(), IdentityResolver: identityResolver},
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("create PostgresBlueGreenReadiness controller: %w", err)
 	}
 
 	if err := (&PostgresClusterReconciler{

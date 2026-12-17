@@ -247,7 +247,7 @@ func blueGreenUpgradePlans(mergedConfig *clustercore.MergedConfig, targetImage s
 		return preflight, candidate
 	}
 	preflight.TargetConfiguration, preflight.TargetImage = mergedConfig.Spec.DeepCopy(), targetImage
-	preflight.WALArchiveConfigured = mergedConfig.CNPG != nil && mergedConfig.CNPG.Backup != nil && mergedConfig.CNPG.Backup.BarmanObjectStore != nil
+	preflight.WALArchiveConfigured = clustercore.WALArchivingConfigured(mergedConfig)
 	candidate.TargetConfiguration, candidate.TargetImage = mergedConfig.Spec.DeepCopy(), targetImage
 	if mergedConfig.CNPG != nil {
 		candidate.TargetCNPG = mergedConfig.CNPG.DeepCopy()

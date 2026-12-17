@@ -874,7 +874,7 @@ func EffectivePostgresImage(cfg *MergedConfig) (string, error) {
 }
 
 func buildCNPGPlugins(cfg *MergedConfig, clusterName string) []cnpgv1.PluginConfiguration {
-	if activeBarmanObjectStoreCfg(cfg) == nil {
+	if !WALArchivingConfigured(cfg) {
 		return nil
 	}
 	return []cnpgv1.PluginConfiguration{
