@@ -135,7 +135,10 @@ func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj inter
 	}
 
 	if !expectedStatusFlag {
-		respBody, _ := io.ReadAll(response.Body)
+		respBody, err := io.ReadAll(response.Body)
+		if err != nil {
+			return &managementRequestError{message: "read response from Splunk management API failed", cause: err}
+		}
 		return &managementHTTPError{
 			statusCode:                   response.StatusCode,
 			expectedStatus:               append([]int(nil), expectedStatus...),
@@ -147,7 +150,10 @@ func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj inter
 	}
 
 	// unmarshall response if obj != nil
-	data, _ := io.ReadAll(response.Body)
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		return &managementRequestError{message: "read response from Splunk management API failed", cause: err}
+	}
 	if len(data) == 0 {
 		return fmt.Errorf("received empty response body from Splunk management API")
 	}
@@ -159,10 +165,15 @@ func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj inter
 
 // Get sends a REST API request and unmarshals response into obj, if not nil.
 func (c *SplunkClient) Get(path string, obj interface{}) error {
+	return c.GetWithContext(context.Background(), path, obj)
+}
+
+// GetWithContext sends a REST API request using ctx and unmarshals the response into obj, if not nil.
+func (c *SplunkClient) GetWithContext(ctx context.Context, path string, obj interface{}) error {
 	endpoint := fmt.Sprintf("%s%s?count=0&output_mode=json", c.ManagementURI, path)
-	request, err := http.NewRequest("GET", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
-		return err
+		return &managementRequestError{message: "Splunk management API request invalid", cause: err}
 	}
 	expectedStatus := []int{200}
 	return c.Do(request, expectedStatus, obj)
@@ -206,13 +217,18 @@ type SearchHeadCaptainInfo struct {
 // You can use this on any member of a search head cluster.
 // See https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTcluster#shcluster.2Fcaptain.2Finfo
 func (c *SplunkClient) GetSearchHeadCaptainInfo() (*SearchHeadCaptainInfo, error) {
+	return c.GetSearchHeadCaptainInfoWithContext(context.Background())
+}
+
+// GetSearchHeadCaptainInfoWithContext queries cluster info using ctx.
+func (c *SplunkClient) GetSearchHeadCaptainInfoWithContext(ctx context.Context) (*SearchHeadCaptainInfo, error) {
 	apiResponse := struct {
 		Entry []struct {
 			Content SearchHeadCaptainInfo `json:"content"`
 		} `json:"entry"`
 	}{}
 	path := "/services/shcluster/captain/info"
-	err := c.Get(path, &apiResponse)
+	err := c.GetWithContext(ctx, path, &apiResponse)
 	if err != nil {
 		return nil, err
 	}
@@ -332,13 +348,18 @@ type SearchHeadClusterMemberInfo struct {
 // You can use this on any member of a search head cluster.
 // See https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTcluster#shcluster.2Fmember.2Finfo
 func (c *SplunkClient) GetSearchHeadClusterMemberInfo() (*SearchHeadClusterMemberInfo, error) {
+	return c.GetSearchHeadClusterMemberInfoWithContext(context.Background())
+}
+
+// GetSearchHeadClusterMemberInfoWithContext queries cluster info using ctx.
+func (c *SplunkClient) GetSearchHeadClusterMemberInfoWithContext(ctx context.Context) (*SearchHeadClusterMemberInfo, error) {
 	apiResponse := struct {
 		Entry []struct {
 			Content SearchHeadClusterMemberInfo `json:"content"`
 		} `json:"entry"`
 	}{}
 	path := "/services/shcluster/member/info"
-	err := c.Get(path, &apiResponse)
+	err := c.GetWithContext(ctx, path, &apiResponse)
 	if err != nil {
 		return nil, err
 	}
@@ -352,12 +373,17 @@ func (c *SplunkClient) GetSearchHeadClusterMemberInfo() (*SearchHeadClusterMembe
 // You can use this on any member of a search head cluster.
 // See https://docs.splunk.com/Documentation/Splunk/latest/DistSearch/SHdetention
 func (c *SplunkClient) SetSearchHeadDetention(detain bool) error {
+	return c.SetSearchHeadDetentionWithContext(context.Background(), detain)
+}
+
+// SetSearchHeadDetentionWithContext is the cancellable form of SetSearchHeadDetention.
+func (c *SplunkClient) SetSearchHeadDetentionWithContext(ctx context.Context, detain bool) error {
 	mode := "off"
 	if detain {
 		mode = "on"
 	}
 	endpoint := fmt.Sprintf("%s/services/shcluster/member/control/control/set_manual_detention?manual_detention=%s", c.ManagementURI, mode)
-	request, err := http.NewRequest("POST", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -368,8 +394,13 @@ func (c *SplunkClient) SetSearchHeadDetention(detain bool) error {
 // InitiateUpgrade initializes rolling upgrade process for a search head cluster
 // This endpoint proxies request to the cluster captain
 func (c *SplunkClient) InitiateUpgrade() error {
+	return c.InitiateUpgradeWithContext(context.Background())
+}
+
+// InitiateUpgradeWithContext is the cancellable form of InitiateUpgrade.
+func (c *SplunkClient) InitiateUpgradeWithContext(ctx context.Context) error {
 	endpoint := fmt.Sprintf("%s/services/shcluster/captain/control/control/upgrade-init", c.ManagementURI)
-	request, err := http.NewRequest("POST", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -380,8 +411,13 @@ func (c *SplunkClient) InitiateUpgrade() error {
 // FinalizeUpgrade finalizes rolling upgrade process for a search head cluster
 // This endpoint proxies request to the cluster captain
 func (c *SplunkClient) FinalizeUpgrade() error {
+	return c.FinalizeUpgradeWithContext(context.Background())
+}
+
+// FinalizeUpgradeWithContext is the cancellable form of FinalizeUpgrade.
+func (c *SplunkClient) FinalizeUpgradeWithContext(ctx context.Context) error {
 	endpoint := fmt.Sprintf("%s/services/shcluster/captain/control/control/upgrade-finalize", c.ManagementURI)
-	request, err := http.NewRequest("POST", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -393,9 +429,14 @@ func (c *SplunkClient) FinalizeUpgrade() error {
 // You can use this on any member of a search head cluster.
 // See https://docs.splunk.com/Documentation/Splunk/latest/DistSearch/Removeaclustermember
 func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
+	return c.RemoveSearchHeadClusterMemberWithContext(context.Background())
+}
+
+// RemoveSearchHeadClusterMemberWithContext is the cancellable form of RemoveSearchHeadClusterMember.
+func (c *SplunkClient) RemoveSearchHeadClusterMemberWithContext(ctx context.Context) error {
 	// sent request to remove from search head cluster consensus
 	endpoint := fmt.Sprintf("%s/services/shcluster/member/consensus/default/remove_server?output_mode=json", c.ManagementURI)
-	request, err := http.NewRequest("POST", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return &managementRequestError{message: "remove search head member request invalid", cause: err}
 	}
@@ -420,7 +461,10 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}{}
-	data, _ := io.ReadAll(response.Body)
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		return &managementRequestError{message: "read remove search head member response failed", cause: err}
+	}
 	if len(data) == 0 {
 		return fmt.Errorf("received 503 response with empty body from remove search head member")
 	}
@@ -447,9 +491,14 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 // node must be the current captain. The consensus endpoint matches the inspected
 // 10.6 CLI; that build rejects the older captain/control path.
 func (c *SplunkClient) TransferSearchHeadCaptain(targetMgmtURI string) error {
+	return c.TransferSearchHeadCaptainWithContext(context.Background(), targetMgmtURI)
+}
+
+// TransferSearchHeadCaptainWithContext is the cancellable form of TransferSearchHeadCaptain.
+func (c *SplunkClient) TransferSearchHeadCaptainWithContext(ctx context.Context, targetMgmtURI string) error {
 	endpoint := fmt.Sprintf("%s/services/shcluster/member/consensus/default/transfer_captaincy", c.ManagementURI)
 	body := url.Values{"mgmt_uri": {targetMgmtURI}}.Encode()
-	request, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -462,9 +511,14 @@ func (c *SplunkClient) TransferSearchHeadCaptain(targetMgmtURI string) error {
 // on this client's node. A successful write does not confirm that running
 // captain-election logic has reloaded the setting.
 func (c *SplunkClient) SetPreferredCaptain(preferred bool) error {
+	return c.SetPreferredCaptainWithContext(context.Background(), preferred)
+}
+
+// SetPreferredCaptainWithContext is the cancellable form of SetPreferredCaptain.
+func (c *SplunkClient) SetPreferredCaptainWithContext(ctx context.Context, preferred bool) error {
 	endpoint := fmt.Sprintf("%s/services/configs/conf-server/shclustering", c.ManagementURI)
 	body := url.Values{"preferred_captain": {strconv.FormatBool(preferred)}}.Encode()
-	request, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -1155,8 +1209,13 @@ func (c *SplunkClient) GetRestartRequired(ctx context.Context) (bool, error) {
 // Can be used for any Splunk Instance
 // See https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTsystem#server.2Fcontrol.2Frestart
 func (c *SplunkClient) RestartSplunk() error {
+	return c.RestartSplunkWithContext(context.Background())
+}
+
+// RestartSplunkWithContext is the cancellable form of RestartSplunk.
+func (c *SplunkClient) RestartSplunkWithContext(ctx context.Context) error {
 	endpoint := fmt.Sprintf("%s/services/server/control/restart", c.ManagementURI)
-	request, err := http.NewRequest("POST", endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	if err != nil {
 		return err
 	}
