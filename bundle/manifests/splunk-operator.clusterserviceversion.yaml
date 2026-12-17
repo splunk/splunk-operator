@@ -377,16 +377,6 @@ spec:
   apiservicedefinitions: {}
   customresourcedefinitions:
     owned:
-    - description: AppSource is the Schema for the appsources API.
-      displayName: App Source
-      kind: AppSource
-      name: appsources.apps.splunk.com
-      version: v1alpha1
-    - description: App is the Schema for the apps API.
-      displayName: App
-      kind: App
-      name: apps.apps.splunk.com
-      version: v1alpha1
     - description: ClusterManager is the Schema for the cluster manager API
       displayName: Cluster Manager
       kind: ClusterManager
