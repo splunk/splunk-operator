@@ -209,7 +209,8 @@ func TestReadinessDependencyFilteringIgnoresBookkeepingAndWatchesInspectedInputs
 }
 
 func publishFixture(ctx context.Context, r *Observer, reader client.Reader, parent *platformv1alpha1.PostgresCluster, result *platformv1alpha1.PostgresBlueGreenReadinessStatus, snapshot *readinessSnapshotClient) error {
-	return r.publish(ctx, reader, &pendingReadinessObservation{parent: parent, result: result, snapshot: snapshot, revision: r.revision(parent)})
+	_, err := r.publish(ctx, reader, &pendingReadinessObservation{parent: parent, result: result, snapshot: snapshot, revision: r.revision(parent)})
+	return err
 }
 
 func TestSecretReloadLabelInvalidatesPublishedReadinessWithoutRepeatingSQL(t *testing.T) {

@@ -355,6 +355,8 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 	if reader == nil {
 		reader = r.Client
 	}
+	// An earlier read must not invalidate a receipt produced after that read.
+	pending := r.pendingObservation(key)
 	parent := &platformv1alpha1.PostgresCluster{}
 	if err := reader.Get(ctx, key, parent); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -364,17 +366,29 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 		return ctrl.Result{}, nil
 	}
 	revision, invalid := r.invalid(parent)
-	pending := r.pendingObservation(key)
 	if pending != nil && pending.parent.UID != parent.UID {
 		pending = nil
 	}
-	if pending == nil {
-		if !invalid && !advisoryInputsInvalid(parent) {
-			return ctrl.Result{}, nil
+	observed := parent.Status.BlueGreenReadiness
+	if pending != nil && !equality.Semantic.DeepEqual(parentReadinessInputs(pending.parent), parentReadinessInputs(parent)) {
+		r.rememberWithdrawal(pending, readinesscore.Invalidate(r.resultForPublication(pending), r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."))
+	}
+	withdraw := pending == nil && invalid
+	if advisoryInputsInvalid(parent) && (pending == nil || !readinesscore.NewerCompletion(r.resultForPublication(pending), observed)) {
+		withdraw = true
+	}
+	reason, message := "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."
+	if mvutypes.ReadinessSuspended(parent) {
+		if pending != nil {
+			observed = readinesscore.MostRecentStatus(observed, r.resultForPublication(pending))
 		}
+		withdraw = true
+		reason, message = "UpgradeInProgress", "Upgrade, recovery or cleanup work owns this environment."
+	}
+	if withdraw {
 		pending = &pendingReadinessObservation{
 			parent:   parent,
-			result:   readinesscore.Invalidate(parent.Status.BlueGreenReadiness, r.now(), "InputsChanged", "Relevant observation inputs changed; the next regular observation will recheck prerequisites."),
+			result:   readinesscore.Invalidate(observed, r.now(), reason, message),
 			snapshot: newReadinessSnapshotClient(r.Client, reader), revision: revision,
 		}
 		pending = r.retainInvalidation(pending)
@@ -382,10 +396,14 @@ func (r *Observer) Apply(ctx context.Context, key types.NamespacedName) (ctrl.Re
 			return ctrl.Result{}, nil // A concurrent newer scan/UID owns the mailbox.
 		}
 	}
-	if err := r.publish(ctx, reader, pending); err != nil {
+	if pending == nil {
+		return ctrl.Result{}, nil
+	}
+	published, err := r.publish(ctx, reader, pending)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	r.acknowledge(pending)
+	r.acknowledge(published)
 	// Only acknowledge the revision seen before publication. Any event racing
 	// the API write remains pending for the controller's dirty-key follow-up.
 	r.handledRevision(parent, revision)
@@ -406,9 +424,9 @@ func advisoryInputsInvalid(parent *platformv1alpha1.PostgresCluster) bool {
 	return status.TargetVersion != "" && mvutypes.NextSupportedMajor(status.SourceVersion) != status.TargetVersion
 }
 
-func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *pendingReadinessObservation) error {
-	parent, snapshot := pending.parent, pending.snapshot
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *pendingReadinessObservation) (*pendingReadinessObservation, error) {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		parent, snapshot := pending.parent, pending.snapshot
 		result := r.resultForPublication(pending)
 		fresh := &platformv1alpha1.PostgresCluster{}
 		if err := reader.Get(ctx, client.ObjectKeyFromObject(parent), fresh); err != nil {
@@ -437,7 +455,7 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		} else {
 			next = newest
 			changed := r.revision(parent) != pending.revision || !equality.Semantic.DeepEqual(parentReadinessInputs(parent), parentReadinessInputs(fresh))
-			if !changed {
+			if !changed && newest.State != "Unknown" {
 				current, err := snapshot.current(ctx)
 				if err != nil {
 					return err
@@ -466,7 +484,19 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		if next.State == "Unknown" {
 			// Remember before the API call: rejected writes and lost responses
 			// cannot make a scan we already know is stale eligible again.
-			r.rememberWithdrawal(pending, next)
+			if readinesscore.NewerCompletion(next, pending.result) {
+				promoted := r.retainInvalidation(&pendingReadinessObservation{
+					parent: fresh.DeepCopy(), result: next,
+					snapshot: newReadinessSnapshotClient(r.Client, reader), revision: pending.revision,
+				})
+				if promoted == nil {
+					return nil // A concurrent newer scan/UID owns the mailbox.
+				}
+				pending = promoted
+			} else {
+				r.rememberWithdrawal(pending, next)
+			}
+			next = publicationStatus(readinesscore.MostRecentStatus(r.resultForPublication(pending), next))
 		}
 		if equality.Semantic.DeepEqual(fresh.Status.BlueGreenReadiness, next) {
 			return nil
@@ -477,6 +507,7 @@ func (r *Observer) publish(ctx context.Context, reader client.Reader, pending *p
 		fresh.Status.BlueGreenReadiness = next.DeepCopy()
 		return r.Status().Patch(ctx, fresh, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
 	})
+	return pending, err
 }
 
 // publicationStatus compares and sends timestamps at metav1.Time's wire

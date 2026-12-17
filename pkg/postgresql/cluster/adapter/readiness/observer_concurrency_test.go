@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	readinesscore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/blue_green_readiness"
 	clusterk8s "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/k8s"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +37,15 @@ type readinessInspectFunc func(context.Context, *platformv1alpha1.PostgresCluste
 
 func (f readinessInspectFunc) Inspect(ctx context.Context, parent *platformv1alpha1.PostgresCluster) platformv1alpha1.PostgresBlueGreenReadinessStatus {
 	return f(ctx, parent)
+}
+
+type readinessGetRaceReader struct {
+	client.Reader
+	get func(context.Context, client.Reader, client.ObjectKey, client.Object, ...client.GetOption) error
+}
+
+func (r readinessGetRaceReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return r.get(ctx, r.Reader, key, obj, opts...)
 }
 
 type readinessPatchRaceClient struct {
@@ -306,6 +316,108 @@ var _ = Describe("Blue/green readiness concurrent status publication", Label("po
 		current := read().Status.BlueGreenReadiness
 		Expect(current.State).To(Equal("Unknown"))
 		Expect(current.ValidUntil.Equal(firstExpiry)).To(BeTrue())
+	})
+
+	It("withdraws committed Ready despite unavailable dependencies after a rejected withdrawal", func() {
+		secret := &corev1.Secret{GenerateName: "advisory-input-", Namespace: parent.Namespace, Data: map[string][]byte{"password": []byte("A")}}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, secret))).To(Succeed()) })
+		unavailable, reads, sqlCalls := false, 0, 0
+		r.APIReader = readinessGetRaceReader{Reader: k8sClient, get: func(ctx context.Context, reader client.Reader, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Secret); ok && unavailable {
+				reads++
+				return apierrors.NewServiceUnavailable("fixture dependency unavailable")
+			}
+			return reader.Get(ctx, key, obj, opts...)
+		}}
+		p := NewPoller(r, PollerOptions{})
+		inspectSnapshot(p, r, func(ctx context.Context, snapshot client.Client) platformv1alpha1.PostgresBlueGreenReadinessStatus {
+			sqlCalls++
+			Expect(snapshot.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+			return platformv1alpha1.PostgresBlueGreenReadinessStatus{State: "Ready", SourceVersion: "17", TargetVersion: "18"}
+		})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		completed := r.pendingObservation(key).result.DeepCopy()
+		committed := 0
+		writer := &readinessPatchRaceClient{Client: k8sClient, afterPatch: func(err error) error {
+			if err == nil {
+				committed++
+				if committed == 1 {
+					return apierrors.NewServiceUnavailable("fixture lost committed Ready response")
+				}
+			}
+			return err
+		}}
+		r.Client = writer
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Ready"))
+		now = now.Add(time.Second)
+		firstExpiry := now
+		secret.Data["password"] = []byte("B")
+		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+		writer.beforePatchError = apierrors.NewServiceUnavailable("fixture rejected Unknown before write")
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Ready"))
+		unavailable = true
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.LastCheckedAt.Equal(completed.LastCheckedAt)).To(BeTrue())
+		Expect(current.ValidUntil.Time.Equal(firstExpiry)).To(BeTrue())
+		Expect(reads).To(BeZero())
+		Expect(sqlCalls).To(Equal(1))
+		Expect(r.dependencies[key].inputs[readinessDependency(secret)]).To(BeTrue())
+	})
+
+	It("retains first-read withdrawal of newer API completion beyond an older pending scan deadline", func() {
+		p := NewPoller(r, PollerOptions{})
+		key := client.ObjectKeyFromObject(parent)
+		_, err := p.observe(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		old := r.pendingObservation(key)
+		newer := old.result.DeepCopy()
+		newer.LastCheckedAt = new(metav1.NewTime(now.Add(time.Minute)))
+		newer.ValidUntil = new(metav1.NewTime(newer.LastCheckedAt.Add(readinesscore.Interval)))
+		changed := read()
+		changed.Status.BlueGreenReadiness = newer.DeepCopy()
+		changed.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{Phase: new("Upgrading")}}
+		Expect(k8sClient.Status().Update(ctx, changed)).To(Succeed())
+		now = old.result.LastCheckedAt.Add(readinesscore.Interval - time.Second)
+		firstExpiry := now
+		reads := 0
+		r.APIReader = readinessGetRaceReader{Reader: k8sClient, get: func(ctx context.Context, reader client.Reader, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*platformv1alpha1.PostgresCluster); ok {
+				reads++
+				if reads == 2 {
+					released := read()
+					released.Status.PostgresMajorUpgradeStatus = nil
+					Expect(k8sClient.Status().Update(ctx, released)).To(Succeed())
+				}
+			}
+			return reader.Get(ctx, key, obj, opts...)
+		}}
+		r.Client = &readinessPatchRaceClient{Client: k8sClient, beforePatchError: apierrors.NewServiceUnavailable("fixture rejected newer withdrawal")}
+		_, err = r.Apply(ctx, key)
+		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(read().Status.BlueGreenReadiness.State).To(Equal("Ready"))
+		now = now.Add(2 * time.Second)
+		r.acknowledge(old)
+		pending := r.pendingObservation(key)
+		Expect(pending).NotTo(BeNil())
+		Expect(pending.result.LastCheckedAt.Equal(newer.LastCheckedAt)).To(BeTrue())
+		_, err = r.Apply(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		current := read().Status.BlueGreenReadiness
+		Expect(current.State).To(Equal("Unknown"))
+		Expect(current.Reason).To(Equal("InputsChanged"))
+		Expect(current.LastCheckedAt.Equal(newer.LastCheckedAt)).To(BeTrue())
+		Expect(current.ValidUntil.Time.Equal(firstExpiry)).To(BeTrue())
+		Expect(old.result.State).To(Equal("Ready"))
 	})
 
 	It("suspends publication when an upgrade starts during inspection", func() {

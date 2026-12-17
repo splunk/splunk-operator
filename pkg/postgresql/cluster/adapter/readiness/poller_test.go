@@ -74,8 +74,9 @@ func TestPublishedReceiptCoversInputRevisionAfterEarlierRead(t *testing.T) {
 	require.NotNil(t, receipt)
 	require.Greater(t, receipt.revision, earlierRevision)
 
-	require.NoError(t, r.publish(t.Context(), c, receipt))
-	r.acknowledge(receipt)
+	published, err := r.publish(t.Context(), c, receipt)
+	require.NoError(t, err)
+	r.acknowledge(published)
 	r.handledRevision(parent, earlierRevision)
 
 	// A queued follow-up must retain the fresh Ready that covered the event,
