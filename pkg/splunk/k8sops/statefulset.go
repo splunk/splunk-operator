@@ -428,7 +428,10 @@ func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, st
 				"statefulSetRevision", statefulSet.Status.UpdateRevision,
 				"podRevision", pod.GetLabels()[ControllerRevisionHashLabel])
 			preconditions := client.Preconditions{UID: &pod.ObjectMeta.UID, ResourceVersion: &pod.ObjectMeta.ResourceVersion}
-			err = c.Delete(context.Background(), &pod, preconditions)
+			if err := ctx.Err(); err != nil {
+				return enterpriseApi.PhaseError, err
+			}
+			err = c.Delete(ctx, &pod, preconditions)
 			if err != nil {
 				scopedLog.ErrorContext(ctx, "unable to delete Pod", "podName", podName, "error", err)
 				return enterpriseApi.PhaseError, err
