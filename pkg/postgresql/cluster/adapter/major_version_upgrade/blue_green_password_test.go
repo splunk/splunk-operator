@@ -18,6 +18,7 @@ package majorupgradeadapter
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -33,74 +34,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestUpgradePasswordEncodingRestoresSessionAndPreservesFailures(t *testing.T) {
-	readErr := errors.New("reading encoding failed")
-	setErr := errors.New("setting encoding failed")
-	prepareErr := errors.New("preparing role failed")
-	restoreErr := errors.New("restoring encoding failed")
+func TestPrepareControlRolePreservesSafetyCheckBeforePasswordRefresh(t *testing.T) {
+	queryErr := errors.New("catalog unavailable")
 	for _, test := range []struct {
-		name                        string
-		encoding                    string
-		readErr, setErr, prepareErr error
-		restoreErr                  error
-		prepareCalled               bool
-		execs                       int
+		name string
+		safe bool
+		err  error
 	}{
-		{name: "MD5 restored after success", encoding: "md5", prepareCalled: true, execs: 2},
-		{name: "MD5 restored after preparation failure", encoding: "md5", prepareErr: prepareErr, prepareCalled: true, execs: 2},
-		{name: "both errors preserved", encoding: "md5", prepareErr: prepareErr, restoreErr: restoreErr, prepareCalled: true, execs: 2},
-		{name: "restoration failure blocks success", encoding: "md5", restoreErr: restoreErr, prepareCalled: true, execs: 2},
-		{name: "read failure blocks preparation", readErr: readErr},
-		{name: "setting failure blocks preparation", encoding: "md5", setErr: setErr, execs: 1},
-		{name: "SCRAM needs no setting change", encoding: scramSHA256, prepareCalled: true},
+		{name: "query failure", err: queryErr}, {name: "unsafe role"}, {name: "safe existing role", safe: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			conn := &cutoverSQLTestConn{preflightSQLTestConn: preflightSQLTestConn{execErrors: []error{test.setErr, test.restoreErr}}, query: func(sql string, _ []any) ([][]any, error) {
-				require.Equal(t, "SHOW password_encryption", sql)
-				return [][]any{{test.encoding}}, test.readErr
-			}}
-			called := false
-			err := withSCRAMPasswordEncoding(t.Context(), conn, func() error {
-				called = true
-				if test.encoding == "md5" {
-					require.Equal(t, []string{"SET password_encryption = E'scram-sha-256'"}, conn.execs)
-				}
-				return test.prepareErr
-			})
-			assert.Equal(t, test.prepareCalled, called)
-			require.Len(t, conn.execs, test.execs)
-			if test.execs == 2 {
-				assert.Equal(t, "SET password_encryption = E'md5'", conn.execs[1])
-			}
-			for _, expected := range []error{test.readErr, test.setErr, test.prepareErr, test.restoreErr} {
-				if expected != nil {
-					assert.ErrorIs(t, err, expected)
-				}
-			}
-			if test.readErr == nil && test.setErr == nil && test.prepareErr == nil && test.restoreErr == nil {
-				require.NoError(t, err)
-			}
-		})
-	}
-}
-
-func TestPrepareControlRolePreservesSafetyCheckBeforePasswordRefresh(t *testing.T) {
-	for _, safe := range []bool{false, true} {
-		t.Run(fmt.Sprint(safe), func(t *testing.T) {
-			conn := &preflightSQLTestConn{results: [][]any{{safe}}, execErrors: []error{&pgconn.PgError{Code: "42710"}}}
+			conn := &cutoverSQLTestConn{preflightSQLTestConn: preflightSQLTestConn{execErrors: []error{&pgconn.PgError{Code: "42710"}}}, query: func(string, []any) ([][]any, error) { return [][]any{{test.safe}}, test.err }}
 			id := cutoverIdentity{Role: `control"role`, Password: `pa'ss\word`, AttemptID: "attempt-1"}
 			err := prepareControlRole(t.Context(), conn, id)
-			if !safe {
+			if !test.safe {
 				require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
-				require.Len(t, conn.execs, 1, "an unsafe existing role must not receive new credentials or grants")
+				require.Len(t, conn.execs, 1, "failed safety observations must not refresh credentials or add grants")
+				if test.err != nil {
+					require.ErrorIs(t, err, queryErr)
+					assert.NotContains(t, err.Error(), "unexpected capabilities")
+				} else {
+					assert.ErrorContains(t, err, "unexpected capabilities")
+				}
 				return
 			}
 			require.NoError(t, err)
 			require.Len(t, conn.execs, 3)
-			assert.Equal(t, `CREATE ROLE "control""role" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD E'pa''ss\\word'`, conn.execs[0])
-			assert.Equal(t, `ALTER ROLE "control""role" PASSWORD E'pa''ss\\word'`, conn.execs[1])
+			assertUpgradePasswordStatements(t, conn.execs[:2], id.Password)
 			assert.Equal(t, `GRANT pg_read_all_stats TO "control""role"`, conn.execs[2])
 		})
+	}
+}
+
+func assertUpgradePasswordStatements(t *testing.T, statements []string, password string) {
+	t.Helper()
+	for _, statement := range statements {
+		require.NotContains(t, statement, password)
+		require.NotContains(t, statement, quoteSQLStringLiteral(password))
+		require.Contains(t, statement, " PASSWORD E'SCRAM-SHA-256$4096:")
 	}
 }
 
@@ -162,4 +133,27 @@ func TestUpgradePasswordsAgainstSCRAMPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpgradePasswordRejectsUnexpectedInputWithoutDisclosure(t *testing.T) {
+	for _, password := range []string{"", "dummy\x00secret", "dummyésecret"} {
+		conn := &preflightSQLTestConn{}
+		for _, err := range []error{ensureReplicationRole(t.Context(), conn, "test_replication", password), prepareControlRole(t.Context(), conn, cutoverIdentity{Role: "test_control", Password: password})} {
+			require.Error(t, err)
+			if password != "" {
+				assert.NotContains(t, err.Error(), password)
+			}
+		}
+		assert.Empty(t, conn.execs)
+	}
+}
+
+// The verifier was independently calculated from RFC 7677 section 3 and
+// checked against its published client proof and server signature.
+func TestUpgradePasswordVerifierMatchesRFC7677(t *testing.T) {
+	salt, err := base64.StdEncoding.DecodeString("W22ZaJ0SNY7soEsUEjb6gQ==")
+	require.NoError(t, err)
+	literal, err := upgradePasswordLiteralFromSalt("pencil", salt)
+	require.NoError(t, err)
+	assert.Equal(t, "E'SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU='", literal)
 }

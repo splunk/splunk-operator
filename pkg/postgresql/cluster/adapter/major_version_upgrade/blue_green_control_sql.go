@@ -68,24 +68,29 @@ func (s *postgresSwitchoverSQL) PrepareControl(ctx context.Context, cluster *cnp
 }
 
 func prepareControlRole(ctx context.Context, conn pginfra.Conn, id cutoverIdentity) error {
-	return withSCRAMPasswordEncoding(ctx, conn, func() error {
-		quotedRole := pginfra.QuoteIdentifier(id.Role)
-		passwordLiteral := quoteSQLStringLiteral(id.Password)
-		if _, err := conn.Exec(ctx, "CREATE ROLE "+quotedRole+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD "+passwordLiteral); err != nil && !isDuplicateRole(err) {
-			return fmt.Errorf("creating cutover role: %w", err)
+	passwordLiteral, err := upgradePasswordLiteral(id.Password)
+	if err != nil {
+		return err
+	}
+
+	quotedRole := pginfra.QuoteIdentifier(id.Role)
+	if _, err := conn.Exec(ctx, "CREATE ROLE "+quotedRole+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD "+passwordLiteral); err != nil && !isDuplicateRole(err) {
+		return fmt.Errorf("creating cutover role: %w", err)
+	}
+	// Existing identities must be proven safe before refreshing credentials.
+	var safe bool
+	if err := queryOne(ctx, conn, &safe, controlRoleSQL, id.Role); err != nil {
+		return fmt.Errorf("%w: observing cutover role capabilities: %w", mvutypes.ErrUpgradeFlowFailed, err)
+	}
+	if !safe {
+		return fmt.Errorf("%w: cutover role has unexpected capabilities", mvutypes.ErrUpgradeFlowFailed)
+	}
+	for _, statement := range []string{"ALTER ROLE " + quotedRole + " PASSWORD " + passwordLiteral, "GRANT pg_read_all_stats TO " + quotedRole} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return err
 		}
-		// Existing identities must be proven safe before refreshing credentials.
-		var safe bool
-		if err := queryOne(ctx, conn, &safe, controlRoleSQL, id.Role); err != nil || !safe {
-			return fmt.Errorf("%w: cutover role has unexpected capabilities: %v", mvutypes.ErrUpgradeFlowFailed, err)
-		}
-		for _, statement := range []string{"ALTER ROLE " + quotedRole + " PASSWORD " + passwordLiteral, "GRANT pg_read_all_stats TO " + quotedRole} {
-			if _, err := conn.Exec(ctx, statement); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *postgresSwitchoverSQL) installControlDatabase(ctx context.Context, conn pginfra.Conn, database string, id cutoverIdentity, writeSequences bool) error {

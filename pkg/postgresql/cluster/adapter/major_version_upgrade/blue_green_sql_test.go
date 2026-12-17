@@ -15,12 +15,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	clustercore "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	pginfra "github.com/splunk/splunk-operator/pkg/postgresql/shared/infrastructure/postgres"
 	"github.com/stretchr/testify/assert"
@@ -31,12 +33,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestEnsureReplicationRoleQuotesPassword(t *testing.T) {
+func TestEnsureReplicationRoleHashesPasswordAndQuotesRole(t *testing.T) {
 	conn := &preflightSQLTestConn{}
 	require.NoError(t, ensureReplicationRole(t.Context(), conn, `role"name`, `pa'ss\word`))
 	require.Len(t, conn.execs, 2)
-	assert.Equal(t, `CREATE ROLE "role""name" LOGIN REPLICATION PASSWORD E'pa''ss\\word'`, conn.execs[0])
-	assert.Equal(t, `ALTER ROLE "role""name" LOGIN REPLICATION PASSWORD E'pa''ss\\word'`, conn.execs[1])
+	assertUpgradePasswordStatements(t, conn.execs, `pa'ss\word`)
+	assert.True(t, strings.HasPrefix(conn.execs[0], `CREATE ROLE "role""name" LOGIN REPLICATION PASSWORD `))
+	assert.True(t, strings.HasPrefix(conn.execs[1], `ALTER ROLE "role""name" LOGIN REPLICATION PASSWORD `))
 }
 
 func TestCheckUnloggedTablesReadsActualRows(t *testing.T) {
@@ -65,6 +68,28 @@ func TestBlueGreenSQLAgainstPostgres(t *testing.T) {
 	defer pgconn.Close(t.Context())
 	t.Logf("PostgreSQL %s", pgconn.PgConn().ParameterStatus("server_version"))
 	conn := livePreflightSQLConn{Conn: pgconn}
+
+	t.Run("prepared synchronization satisfies readiness", func(t *testing.T) {
+		for _, extension := range []bool{false, true} {
+			spec := cnpgv1.ClusterSpec{PostgresConfiguration: cnpgv1.PostgresConfiguration{Parameters: map[string]string{"hot_standby_feedback": "off", "sync_replication_slots": "off"}}}
+			if extension {
+				spec.PostgresConfiguration.Parameters["pg_failover_slots.synchronize_slot_names"] = "name_like:%"
+			}
+			clustercore.SetBlueGreenLogicalSlotSynchronization(&spec)
+			for _, key := range []string{"hot_standby_feedback", "sync_replication_slots"} {
+				_, err := pgconn.Exec(t.Context(), fmt.Sprintf("ALTER SYSTEM SET %s = '%s'", key, spec.PostgresConfiguration.Parameters[key]))
+				require.NoError(t, err)
+			}
+			_, err := pgconn.Exec(t.Context(), "SELECT pg_reload_conf()")
+			require.NoError(t, err)
+			var ready bool
+			require.Eventually(t, func() bool {
+				ready, err = sourceLogicalSlotSettingsReady(t.Context(), conn, nil)
+				return err == nil && ready == (spec.PostgresConfiguration.Parameters["sync_replication_slots"] == "on")
+			}, 5*time.Second, 20*time.Millisecond, "extension=%t", extension)
+			require.True(t, ready, "prepared settings must satisfy the production readiness predicate")
+		}
+	})
 
 	suffix := time.Now().UnixNano()
 	role := fmt.Sprintf("bg_sql_test_%d", suffix)

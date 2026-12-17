@@ -17,33 +17,47 @@ limitations under the License.
 package majorupgradeadapter
 
 import (
-	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
-
-	pginfra "github.com/splunk/splunk-operator/pkg/postgresql/shared/infrastructure/postgres"
 )
 
 const scramSHA256 = "scram-sha-256"
 
-// withSCRAMPasswordEncoding lets PostgreSQL hash the upgrade passwords. Only
-// this preparation connection changes; restore its previous setting even when
-// preparation fails. The connection owner closes it if restoration fails.
-func withSCRAMPasswordEncoding(ctx context.Context, conn pginfra.Conn, prepare func() error) (resultErr error) {
-	var previousEncoding string
-	if err := queryOne(ctx, conn, &previousEncoding, "SHOW password_encryption"); err != nil {
-		return fmt.Errorf("reading upgrade password encoding: %w", err)
+// upgradePasswordLiteral builds the PostgreSQL SCRAM verifier (RFC 5802/7677)
+// before SQL is sent. Attempt passwords are generated as base64url ASCII;
+// reject other input rather than apply a different Unicode normalization.
+func upgradePasswordLiteral(password string) (string, error) {
+	if password == "" {
+		return "", errors.New("upgrade password is empty")
 	}
-	if previousEncoding == scramSHA256 {
-		return prepare()
-	}
-	if _, err := conn.Exec(ctx, "SET password_encryption = "+quoteSQLStringLiteral(scramSHA256)); err != nil {
-		return fmt.Errorf("selecting upgrade password encoding: %w", err)
-	}
-	defer func() {
-		if _, err := conn.Exec(ctx, "SET password_encryption = "+quoteSQLStringLiteral(previousEncoding)); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("restoring upgrade password encoding: %w", err))
+	for _, r := range password {
+		if r < 0x20 || r > 0x7e {
+			return "", errors.New("upgrade password must be printable ASCII")
 		}
-	}()
-	return prepare()
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", fmt.Errorf("generating upgrade password salt: %w", err)
+	}
+	return upgradePasswordLiteralFromSalt(password, salt)
+}
+
+func upgradePasswordLiteralFromSalt(password string, salt []byte) (string, error) {
+	salted, err := pbkdf2.Key(sha256.New, password, salt, 4096, sha256.Size)
+	if err != nil {
+		return "", errors.New("deriving upgrade password verifier failed")
+	}
+	key := func(label string) []byte {
+		mac := hmac.New(sha256.New, salted)
+		mac.Write([]byte(label))
+		return mac.Sum(nil)
+	}
+	stored := sha256.Sum256(key("Client Key"))
+	encode := base64.StdEncoding.EncodeToString
+	return quoteSQLStringLiteral(fmt.Sprintf("SCRAM-SHA-256$4096:%s$%s:%s", encode(salt), encode(stored[:]), encode(key("Server Key")))), nil
 }
