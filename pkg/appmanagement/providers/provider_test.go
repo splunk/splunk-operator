@@ -18,10 +18,12 @@ package providers
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
 	appsv1alpha1 "github.com/splunk/splunk-operator/api/apps/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestValidatePackagePath(t *testing.T) {
@@ -67,6 +69,7 @@ func TestDefaultFactoryNewValidation(t *testing.T) {
 		{name: "unsupported type", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "unknown"}}, want: `unsupported AppSource type "unknown"`},
 		{name: "missing S3 config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "s3"}}, want: "S3 configuration is missing"},
 		{name: "missing Git config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "git"}}, want: "git configuration is missing"},
+		{name: "missing Splunkbase config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "splunkbase"}}, want: "splunkbase configuration is missing"},
 		{name: "missing GCS config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "gcs"}}, want: "GCS configuration is missing"},
 		{name: "missing Azure config", src: &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{Type: "azureBlob"}}, want: "azure Blob configuration is missing"},
 	}
@@ -99,5 +102,49 @@ func TestDefaultFactoryNewGitProvider(t *testing.T) {
 	}
 	if err := gitProvider.Close(); err != nil {
 		t.Errorf("GitProvider.Close() returned error: %v", err)
+	}
+}
+
+func TestDefaultFactoryNewSplunkbaseProvider(t *testing.T) {
+	source := &appsv1alpha1.AppSource{Spec: appsv1alpha1.AppSourceSpec{
+		Type:       "splunkbase",
+		SplunkBase: &appsv1alpha1.AppSourceSplunkbaseSpec{},
+	}}
+	secret := &corev1.Secret{Data: map[string][]byte{
+		"username": []byte("test-user"),
+		"password": []byte("test-password"),
+	}}
+
+	// The constructor logs in using its own HTTP client, so mock its transport.
+	previousTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+	http.DefaultTransport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		switch request.Method + " " + request.URL.String() {
+		case "POST https://splunkbase.splunk.com/api/account:login/":
+			return response(http.StatusOK, "<response><id>test-token</id></response>", -1), nil
+		case "GET https://splunkbase.splunk.com/api/v1/app/?limit=10&offset=0":
+			if request.Header.Get("X-Auth-Token") != "test-token" {
+				t.Error("Check() request did not include the login response token")
+			}
+			return response(http.StatusOK, "{}", 2), nil
+		default:
+			t.Fatalf("unexpected request: %s %s", request.Method, request.URL)
+			return nil, nil
+		}
+	})
+
+	provider, err := (DefaultFactory{}).New(context.Background(), source, secret)
+	if err != nil {
+		t.Fatalf("DefaultFactory.New() returned error: %v", err)
+	}
+	splunkbaseProvider, ok := provider.(*SplunkbaseProvider)
+	if !ok {
+		t.Fatalf("DefaultFactory.New() returned %T, want *SplunkbaseProvider", provider)
+	}
+	if err := splunkbaseProvider.Check(context.Background()); err != nil {
+		t.Errorf("SplunkbaseProvider.Check() returned error: %v", err)
+	}
+	if err := splunkbaseProvider.Close(); err != nil {
+		t.Errorf("SplunkbaseProvider.Close() returned error: %v", err)
 	}
 }

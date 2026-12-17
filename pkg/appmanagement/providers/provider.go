@@ -99,6 +99,8 @@ func (DefaultFactory) New(
 
 	case "git":
 		return NewGitProvider(ctx, source, secret)
+	case "splunkbase":
+		return NewSplunkbaseProvider(ctx, source, secret)
 	default:
 		return nil, fmt.Errorf(
 			"unsupported AppSource type %q", source.Spec.Type,
