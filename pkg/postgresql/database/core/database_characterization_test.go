@@ -20,6 +20,7 @@ package core
 
 import (
 	"context"
+	dbcnpgadapter "github.com/splunk/splunk-operator/pkg/postgresql/database/adapter/cnpg"
 	"slices"
 	"testing"
 
@@ -70,6 +71,7 @@ func buildFreshDatabaseObjects(requestName types.NamespacedName, dbName string) 
 			ProvisionerRef: &corev1.ObjectReference{
 				APIVersion: cnpgv1.SchemeGroupVersion.String(), Kind: "Cluster",
 				Name: "primary-cnpg", Namespace: requestName.Namespace,
+				UID: "cnpg-cluster-uid",
 			},
 			Resources: &platformv1alpha1.PostgresClusterResources{
 				SuperUserSecretRef: &corev1.SecretKeySelector{
@@ -85,7 +87,7 @@ func buildFreshDatabaseObjects(requestName types.NamespacedName, dbName string) 
 	}
 
 	cnpgCluster := &cnpgv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "primary-cnpg", Namespace: requestName.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "primary-cnpg", Namespace: requestName.Namespace, UID: "cnpg-cluster-uid"},
 		Status: cnpgv1.ClusterStatus{
 			ManagedRolesStatus: cnpgv1.ManagedRoles{
 				ByStatus: map[cnpgv1.RoleStatus][]string{cnpgv1.RoleStatusReconciled: {adminRoleName(dbName), rwRoleName(dbName)}},
@@ -151,7 +153,7 @@ func TestSteadyStateReconcilePreservesEveryPublishedReadyStatus(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(20),
 		Metrics:             metrics,
 		ClusterReader:       dbadapter.NewClusterReader(c),
-		DatabaseProvisioner: testDatabaseProvisioner(c, scheme),
+		DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c),
 	}
 
 	// Settle first; this test pins only the steady-state pass below.
@@ -273,8 +275,9 @@ func TestSteadyStateReconcilePreservesEveryPublishedReadyStatus(t *testing.T) {
 				}
 				for i := range before.Databases {
 					before.Databases[i].Ready = false
+					before.Databases[i].DatabaseUID = ""
 				}
-				require.Equal(t, before.Databases, settled.Status.Databases, "failure must preserve cleanup references and UIDs")
+				require.Equal(t, before.Databases, settled.Status.Databases, "confirmed physical provider loss must preserve cleanup references and revoke bootstrap UIDs")
 			}
 			for _, status := range published {
 				require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(status.Conditions, string(clusterReady)).Status,
@@ -334,11 +337,14 @@ func TestCharacterization_CurrentTerminalFailureWritesNoStatus(t *testing.T) {
 	}
 
 	statusWrites := 0
-	parent := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: postgresDB.Spec.ClusterRef.Name, Namespace: postgresDB.Namespace}}
+	parent := &platformv1alpha1.PostgresCluster{
+		Name: postgresDB.Spec.ClusterRef.Name, Namespace: postgresDB.Namespace,
+		Status: platformv1alpha1.PostgresClusterStatus{Phase: new("Ready")},
+	}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&platformv1alpha1.PostgresDatabase{}).
-		WithObjects(postgresDB, parent).
+		WithObjects(postgresDB, parent, &cnpgv1.Cluster{Name: parent.Name, Namespace: parent.Namespace}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if subResourceName == "status" {
@@ -349,11 +355,11 @@ func TestCharacterization_CurrentTerminalFailureWritesNoStatus(t *testing.T) {
 		}).
 		Build()
 
-	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), ClusterReader: dbadapter.NewClusterReader(c)}
 	newDBRepo := func(_ context.Context, _, _, _ string) (ports.DBRepo, error) { return &stubDBRepo{}, nil }
 
-	// The first pass may publish custom metrics; the repeated pass below is the
-	// sticky failure path under test.
+	// The first pass may publish custom metrics and restore readiness conditions;
+	// the repeated pass below is the sticky failure path under test.
 	before := &platformv1alpha1.PostgresDatabase{}
 	require.NoError(t, c.Get(ctx, requestName, before))
 	result, err := PostgresDatabaseService(ctx, rc, before, newDBRepo)

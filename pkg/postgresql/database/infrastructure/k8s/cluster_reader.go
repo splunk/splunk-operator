@@ -31,6 +31,7 @@ type ClusterSnapshot struct {
 	Name      string
 	Namespace string
 	UID       types.UID
+	Deleting  bool
 
 	Phase          *string
 	Conditions     []metav1.Condition
@@ -65,6 +66,7 @@ func (r ClusterReader) Read(ctx context.Context, namespace, name string) (Cluste
 		Name:                   cluster.Name,
 		Namespace:              cluster.Namespace,
 		UID:                    cluster.UID,
+		Deleting:               cluster.DeletionTimestamp != nil,
 		Phase:                  status.Phase,
 		Conditions:             status.Conditions,
 		ProvisionerRef:         status.ProvisionerRef,

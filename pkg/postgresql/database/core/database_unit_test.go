@@ -92,7 +92,7 @@ type stubDatabaseProvisioner struct {
 }
 
 func (s *stubDatabaseProvisioner) Inspect(_ context.Context, _ dbtypes.ProvisionerTarget, _ []dbtypes.DatabaseIdentity) (dbtypes.Observation, error) {
-	return s.inspect, s.inspectErr
+	return validStubObservation(s.inspect), s.inspectErr
 }
 
 func (s *stubDatabaseProvisioner) Apply(_ context.Context, _ dbtypes.ProvisionerTarget, desired []dbtypes.DesiredDatabase) (dbtypes.ApplyResult, error) {
@@ -101,11 +101,46 @@ func (s *stubDatabaseProvisioner) Apply(_ context.Context, _ dbtypes.Provisioner
 }
 
 func (s *stubDatabaseProvisioner) Observe(_ context.Context, _ dbtypes.ProvisionerTarget, _ []dbtypes.ExpectedDatabase) (dbtypes.Observation, error) {
-	return s.observation, s.observeErr
+	return validStubObservation(s.observation), s.observeErr
+}
+
+func validStubObservation(observation dbtypes.Observation) dbtypes.Observation {
+	copy := dbtypes.Observation{Databases: append([]dbtypes.ObservedDatabase(nil), observation.Databases...)}
+	for i := range copy.Databases {
+		copy.Databases[i].IdentityValid = true
+	}
+	return copy
 }
 
 func testDatabaseProvisioner(c client.Client, scheme *runtime.Scheme) DatabaseProvisioner {
 	return dbcnpgadapter.NewDatabaseProvisioner(c, scheme)
+}
+
+type stubDatabaseCloser struct {
+	requests []dbtypes.CloseDatabase
+	result   dbtypes.CloseResult
+	err      error
+}
+
+func (s *stubDatabaseCloser) CloseExisting(_ context.Context, _ dbtypes.ProvisionerTarget, request dbtypes.CloseDatabase) (dbtypes.CloseResult, error) {
+	s.requests = append(s.requests, request)
+	return s.result, s.err
+}
+
+func stubClosureDependencies(db *platformv1alpha1.PostgresDatabase, provisioner *stubDatabaseProvisioner) *stubDatabaseCloser {
+	for _, definition := range db.Spec.Databases {
+		if definition.AllowConnections == nil || *definition.AllowConnections {
+			continue
+		}
+		uid := "owned-" + definition.Name
+		for _, row := range db.Status.Databases {
+			if row.Name == definition.Name && row.DatabaseUID != "" {
+				uid = string(row.DatabaseUID)
+			}
+		}
+		provisioner.inspect.Databases = append(provisioner.inspect.Databases, dbtypes.ObservedDatabase{Name: definition.Name, UID: uid, Found: true, IdentityValid: true, Owned: true})
+	}
+	return new(stubDatabaseCloser)
 }
 
 func (r *stubAcknowledgementRepository) Find(
@@ -210,7 +245,7 @@ func testClient(t *testing.T, scheme *runtime.Scheme, objs ...client.Object) cli
 	return builder.Build()
 }
 
-func TestValidateAuthoritativeProviderUID(t *testing.T) {
+func TestReadProviderRejectsStaleUID(t *testing.T) {
 	scheme := testScheme(t)
 	provider := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: "dbs", UID: "replacement-uid"}}
 	c := testClient(t, scheme, provider)
@@ -220,8 +255,10 @@ func TestValidateAuthoritativeProviderUID(t *testing.T) {
 		UID:       "recorded-uid",
 	}}
 
-	err := validateAuthoritativeProviderUID(t.Context(), c, authoritative)
+	r := &databaseReconciliation{rc: &ReconcileContext{Client: c, APIReader: c}}
+	destroyed, err := r.readProvider(t.Context(), dbclusterinfo.ResolvedClusterFacts{Cluster: &identitytypes.ClusterCard{Authoritative: authoritative}})
 
+	require.True(t, destroyed)
 	require.ErrorContains(t, err, "UID \"replacement-uid\" does not match resolved provider identity UID \"recorded-uid\"")
 }
 
@@ -387,7 +424,7 @@ func TestPostgresDatabaseServiceRequeuesOnConflict(t *testing.T) {
 
 			result, err := PostgresDatabaseService(
 				t.Context(),
-				&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme)},
+				&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c)},
 				postgresDB,
 				nil,
 			)
@@ -648,7 +685,7 @@ func TestPostgresDatabaseServiceTerminalOnMissingExternalSecret(t *testing.T) {
 	// any role is patched.
 	result, err := PostgresDatabaseService(
 		ctx,
-		&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme)},
+		&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c)},
 		postgresDB,
 		nil,
 	)
@@ -751,7 +788,7 @@ func TestDatabaseClusterNotReadyConditionReason(t *testing.T) {
 
 			result, err := PostgresDatabaseService(
 				ctx,
-				&ReconcileContext{Client: c, Scheme: scheme, Recorder: recorder, Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme)},
+				&ReconcileContext{Client: c, Scheme: scheme, Recorder: recorder, Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c)},
 				postgresDB,
 				nil,
 			)
@@ -841,7 +878,7 @@ func TestPostgresDatabaseServiceRequeuesWhenMissingSecretStatusWriteFailsTransie
 
 	result, err := PostgresDatabaseService(
 		ctx,
-		&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme)},
+		&ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c)},
 		postgresDB,
 		nil,
 	)
@@ -989,7 +1026,7 @@ func TestRoleNameOverridesPropagateToDatabaseModels(t *testing.T) {
 	assert.Equal(t, []string{"tenant_owner", "tenant_rw"}, getDesiredRoles(postgresDB))
 	assert.Equal(t, "payments", databaseForRole(postgresDB, "tenant_owner"))
 	assert.Equal(t, "payments", databaseForRole(postgresDB, "tenant_rw"))
-	desired := desiredDatabasesForProvisioning(postgresDB, nil, "")
+	desired := desiredDatabasesForProvisioning(postgresDB, postgresDB.Spec.Databases, nil, "")
 	require.Len(t, desired, 1)
 	assert.Equal(t, "tenant_owner", desired[0].Owner)
 
@@ -1905,8 +1942,8 @@ func TestReconcileDatabaseProvisioningClassifiesExactObservation(t *testing.T) {
 	}
 	const providerClusterName = "cnpg-primary"
 	expected := []dbtypes.ExpectedDatabase{
-		{Name: "payments", ResourceName: "primary-payments", Generation: 2},
-		{Name: "analytics", ResourceName: "primary-analytics", Generation: 4},
+		{Name: "payments", ResourceName: "primary-payments", UID: "payments-uid", Generation: 2},
+		{Name: "analytics", ResourceName: "primary-analytics", UID: "analytics-uid", Generation: 4},
 	}
 
 	tests := []struct {
@@ -1918,8 +1955,8 @@ func TestReconcileDatabaseProvisioningClassifiesExactObservation(t *testing.T) {
 		{
 			name: "converged exact generations",
 			observation: dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{
-				{Name: "payments", Found: true, Applied: true, ObservedGeneration: 2},
-				{Name: "analytics", Found: true, Applied: true, ObservedGeneration: 4},
+				{Name: "payments", UID: "payments-uid", Found: true, Applied: true, ObservedGeneration: 2},
+				{Name: "analytics", UID: "analytics-uid", Found: true, Applied: true, ObservedGeneration: 4},
 			}},
 			wantNotReady: nil,
 			wantReasons:  map[string]string{},
@@ -1927,7 +1964,7 @@ func TestReconcileDatabaseProvisioningClassifiesExactObservation(t *testing.T) {
 		{
 			name: "provider rejection and missing resource",
 			observation: dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{
-				{Name: "payments", Found: true, ObservedGeneration: 2, Message: "role does not exist"},
+				{Name: "payments", UID: "payments-uid", Found: true, ObservedGeneration: 2, Message: "role does not exist"},
 			}},
 			wantNotReady: []string{"payments", "analytics"},
 			wantReasons: map[string]string{
@@ -1938,8 +1975,8 @@ func TestReconcileDatabaseProvisioningClassifiesExactObservation(t *testing.T) {
 		{
 			name: "stale applied status is still configuring",
 			observation: dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{
-				{Name: "payments", Found: true, Applied: true, ObservedGeneration: 1},
-				{Name: "analytics", Found: true, Applied: true, ObservedGeneration: 4},
+				{Name: "payments", UID: "payments-uid", Found: true, Applied: true, ObservedGeneration: 1},
+				{Name: "analytics", UID: "analytics-uid", Found: true, Applied: true, ObservedGeneration: 4},
 			}},
 			wantNotReady: []string{"payments"},
 			wantReasons: map[string]string{
@@ -1955,7 +1992,9 @@ func TestReconcileDatabaseProvisioningClassifiesExactObservation(t *testing.T) {
 				applyResult: dbtypes.ApplyResult{Expected: expected},
 				observation: tst.observation,
 			}
-			got, err := reconcileDatabaseProvisioning(t.Context(), provisioner, postgresDB, providerClusterName, "")
+			current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(postgresDB, providerClusterName), databaseIdentities(postgresDB, ""))
+			require.NoError(t, inspectErr)
+			got, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, postgresDB, providerClusterName, "", current, postgresDB.Spec.Databases)
 			require.NoError(t, err)
 			assert.Equal(t, tst.wantNotReady, got.notReady)
 			assert.Equal(t, tst.wantReasons, got.reasons)
@@ -1979,7 +2018,7 @@ func TestDesiredDatabasesForProvisioningMapsOptionsAndEffectiveOwner(t *testing.
 		}}},
 	}
 
-	desired := desiredDatabasesForProvisioning(postgresDB, nil, "")
+	desired := desiredDatabasesForProvisioning(postgresDB, postgresDB.Spec.Databases, nil, "")
 
 	require.Len(t, desired, 1)
 	assert.Equal(t, "primary-payments", desired[0].ResourceName)
@@ -2017,7 +2056,7 @@ func TestDesiredDatabasesForProvisioningStagesOnlyNewClosedDatabases(t *testing.
 		}}},
 	}
 
-	desired := desiredDatabasesForProvisioning(postgresDB, map[string]bool{"established": true}, "")
+	desired := desiredDatabasesForProvisioning(postgresDB, postgresDB.Spec.Databases, map[string]bool{"established": true}, "")
 
 	require.Len(t, desired, 2)
 	require.NotNil(t, desired[0].Mutable.AllowConnections)
@@ -3755,9 +3794,8 @@ func TestPopulateDatabaseStatus(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-// TestPersistDatabaseMessages verifies the message overlay: a database named in reasons is
-// marked not-ready with its message, one absent from the map is cleared and restored to ready,
-// and Roles and the bootstrap identity are never touched.
+// TestPersistStatusOverlaysDatabaseReadiness publishes explicit positive and negative
+// evidence without changing roles or bootstrap identity.
 func TestPersistStatusOverlaysDatabaseReadiness(t *testing.T) {
 	scheme := testScheme(t)
 	ctx := t.Context()
@@ -3770,18 +3808,19 @@ func TestPersistStatusOverlaysDatabaseReadiness(t *testing.T) {
 			Spec:       platformv1alpha1.PostgresDatabaseSpec{Databases: []platformv1alpha1.DatabaseDefinition{{Name: "payments"}, {Name: "analytics"}}},
 			Status: platformv1alpha1.PostgresDatabaseStatus{
 				Databases: []platformv1alpha1.DatabaseInfo{
-					{Name: "payments", Ready: true, DatabaseRef: &corev1.LocalObjectReference{Name: "primary-payments"}, Message: "extension \"pgcrypto\": not available", Roles: []platformv1alpha1.DatabaseRoleInfo{{Name: "payments_admin"}, {Name: "payments_rw"}}},
+					{Name: "payments", Ready: false, DatabaseRef: &corev1.LocalObjectReference{Name: "primary-payments"}, Message: "extension \"pgcrypto\": not available", Roles: []platformv1alpha1.DatabaseRoleInfo{{Name: "payments_admin"}, {Name: "payments_rw"}}},
 					{Name: "analytics", Ready: true, DatabaseRef: &corev1.LocalObjectReference{Name: "primary-analytics"}, Roles: []platformv1alpha1.DatabaseRoleInfo{{Name: "analytics_admin"}, {Name: "analytics_rw"}}},
 				},
 			},
 		}
 	}
 
-	// payments absent from the map is cleared and stays ready; analytics is reasoned so it flips
-	// not-ready. Roles and DatabaseRef survive on both, so neither needs privilege bootstrap again.
+	// Explicit provider/bootstrap proof clears payments; analytics is still waiting.
+	// Roles and DatabaseRef survive on both, so neither repeats privilege bootstrap.
 	db := build()
 	c := testClient(t, scheme, db)
-	require.NoError(t, persistStatus(ctx, c, nil, db, false, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG, "Waiting for databases", provisioningDBPhase, map[string]string{"analytics": "Waiting for CNPG to apply the database"}))
+	require.NoError(t, persistStatusWithDatabaseReadiness(ctx, c, nil, db, false, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG, "Waiting for databases", provisioningDBPhase,
+		databaseReadiness{failures: map[string]string{"analytics": "Waiting for CNPG to apply the database"}, verified: map[string]bool{"payments": true}}))
 
 	updated := &platformv1alpha1.PostgresDatabase{}
 	require.NoError(t, c.Get(ctx, requestName, updated))
@@ -3795,13 +3834,12 @@ func TestPersistStatusOverlaysDatabaseReadiness(t *testing.T) {
 	assert.True(t, databaseProvisioned(updated.Status.Databases[0]))
 	assert.True(t, databaseProvisioned(updated.Status.Databases[1]))
 
-	// A nil map clears every message and restores readiness, even on an entry left not-ready by
-	// an earlier requeue — otherwise it could linger ready:false with no message once the
-	// aggregate DatabasesReady condition flips true.
+	// Positive evidence restores a previously false row in the same publication.
 	db2 := build()
 	db2.Status.Databases[0].Ready = false
 	c2 := testClient(t, scheme, db2)
-	require.NoError(t, persistStatus(ctx, c2, nil, db2, false, databasesReady, metav1.ConditionTrue, reasonDatabasesAvailable, "All databases ready", readyDBPhase, nil))
+	require.NoError(t, persistStatusWithDatabaseReadiness(ctx, c2, nil, db2, false, databasesReady, metav1.ConditionTrue, reasonDatabasesAvailable, "All databases ready", readyDBPhase,
+		databaseReadiness{verified: map[string]bool{"payments": true, "analytics": true}}))
 
 	cleared := &platformv1alpha1.PostgresDatabase{}
 	require.NoError(t, c2.Get(ctx, requestName, cleared))
@@ -3901,7 +3939,7 @@ func TestReconcileReplacesRecoveredMessageWhilePrivilegeBootstrapFails(t *testin
 	// CNPG database has recovered, but database readiness must remain false until
 	// privilege bootstrap has also completed.
 	cnpgDB := &cnpgv1.Database{
-		ObjectMeta: metav1.ObjectMeta{Name: cnpgDatabaseResourceName(postgresDB, "payments", "primary-cnpg"), Namespace: requestName.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: cnpgDatabaseResourceName(postgresDB, "payments", "primary-cnpg"), Namespace: requestName.Namespace, UID: "payments-provider-uid"},
 		Spec:       cnpgv1.DatabaseSpec{Name: "payments", ClusterRef: corev1.LocalObjectReference{Name: "primary-cnpg"}},
 		Status:     cnpgv1.DatabaseStatus{Applied: boolPtr(true)},
 	}
@@ -3921,7 +3959,7 @@ func TestReconcileReplacesRecoveredMessageWhilePrivilegeBootstrapFails(t *testin
 	newDBRepo := func(_ context.Context, _, _ string, _ string) (ports.DBRepo, error) {
 		return nil, fmt.Errorf("%w: password authentication failed", ErrTerminal)
 	}
-	_, err := PostgresDatabaseService(ctx, &ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme)}, postgresDB.DeepCopy(), newDBRepo)
+	_, err := PostgresDatabaseService(ctx, &ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), Metrics: &pgprometheus.NoopRecorder{}, ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c)}, postgresDB.DeepCopy(), newDBRepo)
 	require.NoError(t, err)
 
 	updated := &platformv1alpha1.PostgresDatabase{}
@@ -4024,7 +4062,7 @@ func TestDeletionTakesPrecedenceOverCurrentTerminalPrivilegesFailure(t *testing.
 			Recorder:            record.NewFakeRecorder(10),
 			Metrics:             &pgprometheus.NoopRecorder{},
 			ClusterReader:       dbadapter.NewClusterReader(c),
-			DatabaseProvisioner: testDatabaseProvisioner(c, scheme),
+			DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c),
 		},
 		postgresDB,
 		newDBRepo,
@@ -4178,6 +4216,7 @@ func TestPrivilegesTerminalFailureState(t *testing.T) {
 			},
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "primary-cnpg",
+				UID:       "primary-cnpg-uid",
 				Namespace: requestName.Namespace,
 			},
 			Status: cnpgv1.ClusterStatus{
@@ -4280,11 +4319,12 @@ func TestPrivilegesTerminalFailureState(t *testing.T) {
 			ctx,
 			&ReconcileContext{
 				Client:              c,
+				APIReader:           c,
 				Scheme:              scheme,
 				Recorder:            record.NewFakeRecorder(10),
 				Metrics:             metrics,
 				ClusterReader:       dbadapter.NewClusterReader(c),
-				DatabaseProvisioner: testDatabaseProvisioner(c, scheme),
+				DatabaseProvisioner: testDatabaseProvisioner(c, scheme), DatabaseCloser: dbcnpgadapter.NewDatabaseCloser(c, c),
 			},
 			before,
 			newDBRepo,
@@ -4807,10 +4847,14 @@ func TestPrivilegesTerminalFailureState(t *testing.T) {
 							postgresDB, ok := obj.(*platformv1alpha1.PostgresDatabase)
 							if ok {
 								condition := meta.FindStatusCondition(postgresDB.Status.Conditions, string(privilegesReady))
-								if condition != nil && condition.Reason == string(tst.statusUpdateErrOnReason) {
+								matchesReason := func(wanted conditionReasons) bool {
+									return condition != nil && wanted != "" && (condition.Reason == string(wanted) ||
+										(wanted == reasonPrivilegesTerminalFailure && isTerminalPrivilegesReason(condition.Reason)))
+								}
+								if matchesReason(tst.statusUpdateErrOnReason) {
 									return errors.New("apiserver timeout")
 								}
-								if condition != nil && condition.Reason == string(tst.statusUpdateConflictOnReason) {
+								if matchesReason(tst.statusUpdateConflictOnReason) {
 									return postgresDatabaseConflict(postgresDB.Name)
 								}
 							}

@@ -36,6 +36,8 @@ import (
 
 var errClosedDatabaseWithManagedExtensions = errors.New("CNPG cannot manage extensions while database connections are disabled")
 
+var errDatabaseTerminating = errors.New("CNPG Database is being deleted")
+
 type DatabaseProvisioner struct {
 	client client.Client
 	scheme *runtime.Scheme
@@ -58,6 +60,7 @@ func (p *DatabaseProvisioner) Apply(ctx context.Context, target dbtypes.Provisio
 		},
 	}
 
+	var applyErrors []error
 	result := dbtypes.ApplyResult{Expected: make([]dbtypes.ExpectedDatabase, 0, len(desired))}
 	for _, database := range desired {
 		applied, adopted, err := cnpginfra.ApplyDatabase(
@@ -71,17 +74,31 @@ func (p *DatabaseProvisioner) Apply(ctx context.Context, target dbtypes.Provisio
 			},
 		)
 		if err != nil {
-			return result, fmt.Errorf("reconciling CNPG Database %s: %w", database.ResourceName, err)
+			failure := fmt.Errorf("reconciling CNPG Database %s: %w", database.ResourceName, &dbtypes.DatabaseOperationError{Database: database.Name, Err: err})
+			if result.Failures == nil {
+				result.Failures = make(map[string]string)
+			}
+			result.Failures[database.Name] = failure.Error()
+			if blocked, ok := errors.AsType[*dbtypes.BootstrapInvalidationRequired](err); ok {
+				result.BootstrapInvalidations = append(result.BootstrapInvalidations, blocked.Instance)
+				applyErrors = append(applyErrors, failure)
+				continue
+			}
+			if errors.Is(err, errDatabaseTerminating) {
+				applyErrors = append(applyErrors, failure)
+				continue
+			}
+			return result, errors.Join(append(applyErrors, failure)...)
 		}
 		if adopted {
 			result.Adopted = append(result.Adopted, database.Name)
 			logging.FromContext(ctx).InfoContext(ctx, "CNPG Database re-adopted", "name", database.ResourceName)
 		}
 		result.Expected = append(result.Expected, dbtypes.ExpectedDatabase{
-			Name: database.Name, ResourceName: database.ResourceName, Generation: applied.Generation,
+			Name: database.Name, ResourceName: database.ResourceName, UID: string(applied.UID), Generation: applied.Generation,
 		})
 	}
-	return result, nil
+	return result, errors.Join(applyErrors...)
 }
 
 func (p *DatabaseProvisioner) Inspect(ctx context.Context, target dbtypes.ProvisionerTarget, identities []dbtypes.DatabaseIdentity) (dbtypes.Observation, error) {
@@ -98,6 +115,7 @@ func (p *DatabaseProvisioner) Observe(ctx context.Context, target dbtypes.Provis
 
 func (p *DatabaseProvisioner) observe(ctx context.Context, target dbtypes.ProvisionerTarget, expected []dbtypes.ExpectedDatabase) (dbtypes.Observation, error) {
 	result := dbtypes.Observation{Databases: make([]dbtypes.ObservedDatabase, 0, len(expected))}
+	var readErrors []error
 	for _, database := range expected {
 		observed := dbtypes.ObservedDatabase{
 			Name: database.Name, ResourceName: database.ResourceName,
@@ -110,19 +128,54 @@ func (p *DatabaseProvisioner) observe(ctx context.Context, target dbtypes.Provis
 			continue
 		}
 		if err != nil {
-			return result, fmt.Errorf("getting CNPG Database %s: %w", database.ResourceName, err)
+			readErrors = append(readErrors, fmt.Errorf("getting CNPG Database %s: %w", database.ResourceName, &dbtypes.DatabaseOperationError{Database: database.Name, Err: err}))
+			continue
 		}
-		observed.Found = true
-		observed.UID = string(actual.UID)
-		observed.ObservedGeneration = actual.Status.ObservedGeneration
-		observed.Applied = actual.Status.Applied != nil && *actual.Status.Applied
-		observed.Message = databaseMessage(actual)
+		observed = observeDatabase(actual, target, database.Name)
 		result.Databases = append(result.Databases, observed)
 	}
-	return result, nil
+	return result, errors.Join(readErrors...)
+}
+
+func observeDatabase(actual cnpgv1.Database, target dbtypes.ProvisionerTarget, name string) dbtypes.ObservedDatabase {
+	observed := dbtypes.ObservedDatabase{Name: name, ResourceName: actual.Name, Generation: actual.Generation, ResourceVersion: actual.ResourceVersion, IdentityValid: true, Terminating: actual.DeletionTimestamp != nil, ConnectionsClosed: connectionsDisabled(actual.Spec.AllowConnections)}
+	observed.Found = true
+	observed.UID = string(actual.UID)
+	observed.ObservedGeneration = actual.Status.ObservedGeneration
+	observed.Applied = actual.DeletionTimestamp == nil && actual.Status.Applied != nil && *actual.Status.Applied && actual.Status.ObservedGeneration == actual.Generation
+	observed.Message = databaseMessage(actual)
+	if actual.DeletionTimestamp != nil {
+		observed.Message = "CNPG Database is being deleted"
+	}
+	if actual.Spec.Ensure == cnpgv1.EnsureAbsent {
+		observed.RemovalRequested = true
+		observed.Applied, observed.Message = false, "CNPG Database is configured for removal"
+	}
+	if target.ProviderClusterName != "" && (actual.Spec.Name != name || actual.Spec.ClusterRef.Name != target.ProviderClusterName) {
+		observed.IdentityValid = false
+		observed.Applied, observed.Message = false, "CNPG Database has a conflicting database identity"
+	}
+	owner := metav1.GetControllerOf(&actual)
+	if owner != nil && target.PostgresDatabaseUID != "" &&
+		(owner.APIVersion != platformv1alpha1.GroupVersion.String() || owner.Kind != "PostgresDatabase" || owner.Name != target.PostgresDatabaseName || string(owner.UID) != target.PostgresDatabaseUID) {
+		observed.IdentityValid = false
+		observed.Applied, observed.Message = false, "CNPG Database is controlled by another resource"
+	}
+	if retainedFrom := actual.Annotations[cnpginfra.AnnotationRetainedFrom]; owner == nil && target.PostgresDatabaseName != "" && retainedFrom != "" && retainedFrom != target.PostgresDatabaseName {
+		observed.IdentityValid = false
+		observed.Applied, observed.Message = false, "CNPG Database is retained by another PostgresDatabase"
+	}
+	observed.Owned = owner != nil && observed.IdentityValid && target.PostgresDatabaseUID != ""
+	return observed
 }
 
 func buildDatabaseSpec(clusterName string, desired dbtypes.DesiredDatabase, existing cnpgv1.Database) (cnpgv1.DatabaseSpec, error) {
+	if existing.Spec.Ensure == cnpgv1.EnsureAbsent && desired.BootstrapUID != "" && desired.BootstrapUID == string(existing.UID) {
+		return cnpgv1.DatabaseSpec{}, &dbtypes.BootstrapInvalidationRequired{Instance: dbtypes.DatabaseInstance{Name: desired.Name, ResourceName: existing.Name, UID: string(existing.UID)}}
+	}
+	if existing.DeletionTimestamp != nil {
+		return cnpgv1.DatabaseSpec{}, errDatabaseTerminating
+	}
 	if connectionsDisabled(desired.Mutable.AllowConnections) && len(desired.Extensions) > 0 {
 		return cnpgv1.DatabaseSpec{}, fmt.Errorf("%w for database %q", errClosedDatabaseWithManagedExtensions, desired.Name)
 	}

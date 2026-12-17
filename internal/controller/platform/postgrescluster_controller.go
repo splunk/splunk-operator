@@ -79,6 +79,7 @@ type PostgresClusterReconciler struct {
 	// IdentityResolver is shared with the PostgresDatabase reconciler so both
 	// controllers resolve the same PostgresCluster identity contract.
 	IdentityResolver *identityadapter.IdentityResolver
+	CNPGAvailability cnpgDependency
 }
 
 // +kubebuilder:rbac:groups=platform.splunk.com,resources=postgresclusters,verbs=get;list;watch;create;update;patch;delete
@@ -110,6 +111,10 @@ type PostgresClusterReconciler struct {
 func (r *PostgresClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := slog.Default().With("controller", "PostgresCluster", "name", req.Name, "namespace", req.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
+	dependencyResult, blocked, dependencyErr := checkCNPGDependency(ctx, r.Client, r.CNPGAvailability, req.NamespacedName, &platformv1alpha1.PostgresCluster{})
+	if blocked {
+		return dependencyResult, dependencyErr
+	}
 	rc := &clustercore.ReconcileContext{
 		Finalizer:               majorupgradeadapter.NewClusterFinalizer(r.Client, r.APIReader, r.Recorder),
 		Client:                  r.Client,
@@ -126,6 +131,7 @@ func (r *PostgresClusterReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	result, err := clustercore.PostgresClusterService(ctx, rc, req, dbadapter.NewRoleSweeper,
 		cnpgadapter.NewBackupBackend(r.Client, r.Scheme),
 		newCustomMetricsFactory(r.Client, r.Scheme), cnpgadapter.NewRecoveryBackend())
+	err = combineCNPGDependencyError(dependencyErr, err)
 	if sharedreconcile.IsPureConflict(err) {
 		return ctrl.Result{Requeue: true}, nil
 	}
@@ -309,6 +315,14 @@ func (r *PostgresClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.enqueueClustersForCustomMetricsConfigMap),
 			builder.WithPredicates(customMetricsConfigMapPredicate()))
+
+	dependencyEvents, err := watchCNPGAvailability(mgr, r.CNPGAvailability, &platformv1alpha1.PostgresClusterList{})
+	if err != nil {
+		return err
+	}
+	if dependencyEvents != nil {
+		ctrlBuilder = ctrlBuilder.WatchesRawSource(dependencyEvents)
+	}
 
 	// The barman-cloud ObjectStore CRD is optional. Only register an owner watch when
 	// the CRD is installed — Owns() on an unregistered GVK would fail informer startup.

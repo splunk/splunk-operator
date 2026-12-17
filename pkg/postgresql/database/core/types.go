@@ -34,13 +34,14 @@ import (
 // ReconcileContext bundles infrastructure dependencies injected by the controller.
 type ReconcileContext struct {
 	Client client.Client
-	// APIReader bypasses the controller cache for endpoint-commit safety reads.
+	// APIReader bypasses the controller cache for physical identity and endpoint safety reads.
 	APIReader                           client.Reader
 	Scheme                              *runtime.Scheme
 	Recorder                            record.EventRecorder
 	Metrics                             ports.Recorder
 	ClusterReader                       dbclusterinfo.ClusterReader
 	DatabaseProvisioner                 DatabaseProvisioner
+	DatabaseCloser                      DatabaseCloser
 	EnvironmentRetirer                  EnvironmentRetirer
 	NewCustomMetricsAcknowledgementRepo func(*platformv1alpha1.CustomMetricsStatus) dbmetrics.AcknowledgementRepository
 }
@@ -106,37 +107,38 @@ const (
 	readyCondition     conditionTypes = "Ready"
 
 	// condition reasons
-	reasonDatabaseReady                  conditionReasons = "AllChecksPassed"
-	reasonClusterNotFound                conditionReasons = "ClusterNotFound"
-	reasonClusterProvisioning            conditionReasons = "ClusterProvisioning"
-	reasonClusterRecovery                conditionReasons = "ClusterRecovery"
-	reasonClusterInfoFetchFailed         conditionReasons = "ClusterInfoFetchNotPossible"
-	reasonClusterAvailable               conditionReasons = "ClusterAvailable"
-	reasonDatabasesAvailable             conditionReasons = "DatabasesAvailable"
-	reasonSecretsCreated                 conditionReasons = "SecretsCreated"
-	reasonSecretsCreationFailed          conditionReasons = "SecretsCreationFailed"
-	reasonManagedSecretMissing           conditionReasons = "ManagedSecretMissing"
-	reasonManagedSecretOwnershipConflict conditionReasons = "ManagedSecretOwnershipConflict"
-	reasonExternalSecretMissing          conditionReasons = "ExternalSecretMissing"
-	reasonExternalSecretInvalid          conditionReasons = "ExternalSecretInvalid"
-	reasonExternalSecretMissingData      conditionReasons = "ExternalSecretMissingData"
-	reasonExternalSecretMissingKeys      conditionReasons = "ExternalSecretMissingKeys"
-	reasonExternalSecretMissingLabel     conditionReasons = "ExternalSecretMissingReloadLabel"
-	reasonWaitingForCNPG                 conditionReasons = conditionReasons(reconciliationtypes.ReasonWaitingForCNPG)
-	reasonRolesAvailable                 conditionReasons = conditionReasons(reconciliationtypes.ReasonRolesAvailable)
-	reasonRoleConflict                   conditionReasons = conditionReasons(reconciliationtypes.ReasonRoleConflict)
-	reasonRoleReconcileFailed            conditionReasons = conditionReasons(reconciliationtypes.ReasonRoleReconcileFailed)
-	reasonRoleCleanupWaiting             conditionReasons = "RoleCleanupWaitingForCluster"
-	reasonRoleCleanupBlocked             conditionReasons = "RoleCleanupBlocked"
-	reasonConfigMapsCreationFailed       conditionReasons = "ConfigMapsCreationFailed"
-	reasonConfigMapsCreated              conditionReasons = "ConfigMapsCreated"
-	reasonDatabaseReconcileFailed        conditionReasons = "DatabaseReconcileFailed"
-	reasonPrivilegesGranted              conditionReasons = "PrivilegesGranted"
-	reasonPrivilegesGrantFailed          conditionReasons = "PrivilegesGrantFailed"
-	reasonPrivilegesTerminalFailure      conditionReasons = "PrivilegesTerminalFailure"
-	reasonCustomMetricsPending           conditionReasons = "CustomMetricsPending"
-	reasonCustomMetricsFailed            conditionReasons = "CustomMetricsFailed"
-	cnpgReasonRecovery                   conditionReasons = "CNPGClusterRecovery"
+	reasonDatabaseReady                   conditionReasons = "AllChecksPassed"
+	reasonClusterNotFound                 conditionReasons = "ClusterNotFound"
+	reasonClusterProvisioning             conditionReasons = "ClusterProvisioning"
+	reasonClusterRecovery                 conditionReasons = "ClusterRecovery"
+	reasonClusterInfoFetchFailed          conditionReasons = "ClusterInfoFetchNotPossible"
+	reasonClusterAvailable                conditionReasons = "ClusterAvailable"
+	reasonDatabasesAvailable              conditionReasons = "DatabasesAvailable"
+	reasonSecretsCreated                  conditionReasons = "SecretsCreated"
+	reasonSecretsCreationFailed           conditionReasons = "SecretsCreationFailed"
+	reasonManagedSecretMissing            conditionReasons = "ManagedSecretMissing"
+	reasonManagedSecretOwnershipConflict  conditionReasons = "ManagedSecretOwnershipConflict"
+	reasonExternalSecretMissing           conditionReasons = "ExternalSecretMissing"
+	reasonExternalSecretInvalid           conditionReasons = "ExternalSecretInvalid"
+	reasonExternalSecretMissingData       conditionReasons = "ExternalSecretMissingData"
+	reasonExternalSecretMissingKeys       conditionReasons = "ExternalSecretMissingKeys"
+	reasonExternalSecretMissingLabel      conditionReasons = "ExternalSecretMissingReloadLabel"
+	reasonWaitingForCNPG                  conditionReasons = conditionReasons(reconciliationtypes.ReasonWaitingForCNPG)
+	reasonRolesAvailable                  conditionReasons = conditionReasons(reconciliationtypes.ReasonRolesAvailable)
+	reasonRoleConflict                    conditionReasons = conditionReasons(reconciliationtypes.ReasonRoleConflict)
+	reasonRoleReconcileFailed             conditionReasons = conditionReasons(reconciliationtypes.ReasonRoleReconcileFailed)
+	reasonRoleCleanupWaiting              conditionReasons = "RoleCleanupWaitingForCluster"
+	reasonRoleCleanupBlocked              conditionReasons = "RoleCleanupBlocked"
+	reasonConfigMapsCreationFailed        conditionReasons = "ConfigMapsCreationFailed"
+	reasonConfigMapsCreated               conditionReasons = "ConfigMapsCreated"
+	reasonDatabaseReconcileFailed         conditionReasons = "DatabaseReconcileFailed"
+	reasonPrivilegesGranted               conditionReasons = "PrivilegesGranted"
+	reasonPrivilegesGrantFailed           conditionReasons = "PrivilegesGrantFailed"
+	reasonPrivilegesTerminalFailure       conditionReasons = "PrivilegesTerminalFailure"
+	reasonPrivilegesTerminalFailureScoped conditionReasons = "PrivilegesTerminalFailureScoped"
+	reasonCustomMetricsPending            conditionReasons = "CustomMetricsPending"
+	reasonCustomMetricsFailed             conditionReasons = "CustomMetricsFailed"
+	cnpgReasonRecovery                    conditionReasons = "CNPGClusterRecovery"
 
 	// Per-database DatabaseInfo.Message strings.
 	reasonCNPGDatabaseNotFound = "CNPG Database not found"

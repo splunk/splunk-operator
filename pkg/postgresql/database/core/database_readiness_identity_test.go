@@ -64,7 +64,7 @@ func TestProviderSwitchPreservesDatabaseIdentityUntilGreenBootstrap(t *testing.T
 		Databases: []platformv1alpha1.DatabaseInfo{{Name: "orders", Ready: true, DatabaseRef: blueRef, DatabaseUID: "blue-db-uid"}}}
 	provider := &stubDatabaseProvisioner{
 		inspect:     dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{{Name: "orders", UID: "blue-db-uid", Found: true}}},
-		applyResult: dbtypes.ApplyResult{Expected: []dbtypes.ExpectedDatabase{{Name: "orders", Generation: 1}}},
+		applyResult: dbtypes.ApplyResult{Expected: []dbtypes.ExpectedDatabase{{Name: "orders", UID: "blue-db-uid", Generation: 1}}},
 		observation: dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{{Name: "orders", UID: "blue-db-uid", Found: true, Applied: true, ObservedGeneration: 1}}},
 	}
 	switched, inspected, granted := false, false, false
@@ -130,6 +130,7 @@ func TestProviderSwitchPreservesDatabaseIdentityUntilGreenBootstrap(t *testing.T
 	parent.Status.ProvisionerRef.Name, parent.Status.ProvisionerRef.UID = green.Name, green.UID
 	require.NoError(t, rc.Client.Status().Update(t.Context(), parent))
 	provider.inspect.Databases[0].UID = "green-db-uid"
+	provider.applyResult.Expected[0].UID = "green-db-uid"
 	provider.observation.Databases[0].UID, provider.observation.Databases[0].Applied = "green-db-uid", false
 	switched, granted = true, false
 	for range 3 {
@@ -178,7 +179,7 @@ func TestRemovedDatabaseReadinessConvergesAcrossEveryPublication(t *testing.T) {
 				}}
 			provider := &stubDatabaseProvisioner{
 				inspect:     dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{{Name: "orders", UID: "orders-uid", Found: true}}},
-				applyResult: dbtypes.ApplyResult{Expected: []dbtypes.ExpectedDatabase{{Name: "orders", Generation: 1}}},
+				applyResult: dbtypes.ApplyResult{Expected: []dbtypes.ExpectedDatabase{{Name: "orders", UID: "orders-uid", Generation: 1}}},
 				observation: dbtypes.Observation{Databases: []dbtypes.ObservedDatabase{{Name: "orders", UID: "orders-uid", Found: true, ObservedGeneration: 1}}},
 			}
 			publications := 0
@@ -241,7 +242,9 @@ func TestCredentialPublicationPreservesOnlyMatchingProviderProof(t *testing.T) {
 			case "new generation":
 				generation = 1
 			}
-			status := platformv1alpha1.PostgresDatabaseStatus{ObservedGeneration: &generation, Databases: []platformv1alpha1.DatabaseInfo{row}}
+			status := platformv1alpha1.PostgresDatabaseStatus{Phase: new(string(provisioningDBPhase)), ObservedGeneration: &generation, Databases: []platformv1alpha1.DatabaseInfo{row},
+				Conditions: []metav1.Condition{{Type: string(readyCondition), Status: metav1.ConditionFalse, Reason: string(provisioningDBPhase), ObservedGeneration: generation}},
+			}
 			rc, db := newDatabaseReadinessFlow(t, []platformv1alpha1.DatabaseDefinition{{Name: "orders"}}, status, &stubDatabaseProvisioner{}, func(platformv1alpha1.PostgresDatabaseStatus) {})
 			require.NoError(t, persistDatabaseInfos(t.Context(), rc.Client, nil, db, rolesExist, environment))
 			require.Equal(t, row.DatabaseRef, db.Status.Databases[0].DatabaseRef, "credentials cannot create or retarget a bootstrap receipt")

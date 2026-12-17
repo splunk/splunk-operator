@@ -19,6 +19,7 @@ package core
 import (
 	"context"
 	"errors"
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"testing"
 
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -41,14 +42,18 @@ func TestGlobalReadinessFailuresWithdrawRowsInEveryPublication(t *testing.T) {
 		name string
 		fail func(*databaseReconciliation, context.Context, error) (ctrl.Result, error, bool)
 	}{
-		{"provider", (*databaseReconciliation).providerObservationFailed},
+		{"provider", func(r *databaseReconciliation, ctx context.Context, err error) (ctrl.Result, error, bool) {
+			return r.providerObservationFailed(ctx, err, false)
+		}},
 		{"endpoints", (*databaseReconciliation).handleEndpointResolutionFailure},
 		{"configmap", (*databaseReconciliation).handleConfigMapFailure},
-		{"provisioning", (*databaseReconciliation).handleDatabaseProvisioningError},
+		{"provisioning", func(r *databaseReconciliation, ctx context.Context, err error) (ctrl.Result, error, bool) {
+			return r.handleDatabaseProvisioningError(ctx, databaseProvisioningResult{}, err)
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := &platformv1alpha1.PostgresDatabase{
-				Name: "payments", Namespace: "dbs", Generation: 3,
+				Name: "payments", Namespace: "dbs", UID: "request-uid", Generation: 3,
 				Status: platformv1alpha1.PostgresDatabaseStatus{
 					Phase: new(string(readyDBPhase)), ObservedGeneration: new(int64(3)),
 					Databases: []platformv1alpha1.DatabaseInfo{{Name: "payments", Ready: true,
@@ -71,7 +76,7 @@ func TestGlobalReadinessFailuresWithdrawRowsInEveryPublication(t *testing.T) {
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(db), db))
 			rows := db.Status.DeepCopy().Databases
 			rows[0].Ready = false
-			r := &databaseReconciliation{db: db, wasReady: true, rc: &ReconcileContext{Client: c, Recorder: record.NewFakeRecorder(10)}}
+			r := &databaseReconciliation{db: db, wasReady: true, rc: &ReconcileContext{Client: c, APIReader: c, Recorder: record.NewFakeRecorder(10)}}
 			cause := errors.New("prerequisite unavailable")
 			_, err, stop := test.fail(r, t.Context(), cause)
 			require.ErrorIs(t, err, cause)
@@ -101,7 +106,7 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := &platformv1alpha1.PostgresDatabase{
-				Name: "payments", Namespace: "dbs", Generation: 3,
+				Name: "payments", Namespace: "dbs", UID: "request-uid", Generation: 3,
 				Spec: platformv1alpha1.PostgresDatabaseSpec{Databases: []platformv1alpha1.DatabaseDefinition{
 					{Name: "established", AllowConnections: new(false)},
 					{Name: "unready"},
@@ -114,7 +119,7 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 			for _, definition := range db.Spec.Databases {
 				db.Status.Databases = append(db.Status.Databases, platformv1alpha1.DatabaseInfo{
 					Name: definition.Name, Ready: definition.Name != "unready", Message: definition.Name + " prior message",
-					DatabaseRef: &corev1.LocalObjectReference{Name: definition.Name + "-database"}, DatabaseUID: "provider-" + types.UID(definition.Name),
+					DatabaseRef: &corev1.LocalObjectReference{Name: cnpgDatabaseResourceName(db, definition.Name, "")}, DatabaseUID: "provider-" + types.UID(definition.Name),
 					ConfigMapRef:    &corev1.LocalObjectReference{Name: definition.Name + "-config"},
 					RWUserSecretRef: &corev1.SecretKeySelector{Name: definition.Name + "-rw", Key: "password"},
 					Roles:           []platformv1alpha1.DatabaseRoleInfo{{Name: definition.Name + "_rw", Exists: true}},
@@ -123,7 +128,7 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 			before := db.Status.DeepCopy()
 			var published []platformv1alpha1.PostgresDatabaseStatus
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(db).
-				WithObjects(db, &corev1.Secret{Name: "superuser", Namespace: db.Namespace, Data: map[string][]byte{"password": []byte("secret")}}).
+				WithObjects(db, &cnpgv1.Cluster{Name: "provider", Namespace: db.Namespace, UID: "physical", Status: cnpgv1.ClusterStatus{WriteService: "provider-rw", ReadService: "provider-ro"}}, &corev1.Secret{Name: "superuser", Namespace: db.Namespace, Data: map[string][]byte{"password": []byte("secret")}}).
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceUpdate: func(ctx context.Context, next client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 						if current, ok := obj.(*platformv1alpha1.PostgresDatabase); ok && name == "status" {
@@ -139,15 +144,17 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 			}
 			var attempted []string
 			provisioner := &stubDatabaseProvisioner{}
+			closer := stubClosureDependencies(db, provisioner)
 			r := &databaseReconciliation{
-				db: db, wasReady: true, retryAfterStaleReconcileFailure: test.all,
-				rc:           &ReconcileContext{Client: c, Recorder: record.NewFakeRecorder(10), DatabaseProvisioner: provisioner},
+				db: db, wasReady: true, providerClusterName: "provider", retryAfterStaleReconcileFailure: test.all,
+				rc:           &ReconcileContext{Client: c, APIReader: c, Recorder: record.NewFakeRecorder(10), DatabaseProvisioner: provisioner, DatabaseCloser: closer},
 				clusterFacts: dbclusterinfo.ResolvedClusterFacts{SuperUserSecretRef: &corev1.SecretKeySelector{Name: "superuser", Key: "password"}},
 				newDBRepo: func(_ context.Context, _, name, _ string) (ports.DBRepo, error) {
 					attempted = append(attempted, name)
 					return &stubDBRepo{execErr: grantErr}, nil
 				},
 			}
+			seedClosureServingFacts(t, r, provisioner)
 			if !test.all {
 				r.provisioningResult.bootstrap = db.Spec.Databases[2:]
 			}
@@ -167,9 +174,10 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 			if test.terminal {
 				require.NoError(t, err)
 				require.Equal(t, reconcileFailurePrivileges, db.Status.ReconcileFailureType)
-				require.Len(t, provisioner.desired, 2)
-				for _, desired := range provisioner.desired {
-					require.Equal(t, new(false), desired.Mutable.AllowConnections, "terminal failure restores the requested closed state")
+				require.Len(t, closer.requests, 2)
+				require.Empty(t, provisioner.desired)
+				for _, closed := range closer.requests {
+					require.NotEmpty(t, closed.Instance.UID, "terminal closure targets a verified existing instance")
 				}
 			} else {
 				require.Error(t, err)
@@ -190,7 +198,7 @@ func TestPrivilegeFailuresPublishOnlyAttemptedRowsAtomically(t *testing.T) {
 }
 
 func TestPartialDatabaseWaitPublishesAffectedRowsWithTheCondition(t *testing.T) {
-	db := &platformv1alpha1.PostgresDatabase{Name: "payments", Namespace: "dbs", Generation: 3,
+	db := &platformv1alpha1.PostgresDatabase{Name: "payments", Namespace: "dbs", UID: "request-uid", Generation: 3,
 		Spec: platformv1alpha1.PostgresDatabaseSpec{Databases: []platformv1alpha1.DatabaseDefinition{{Name: "payments"}, {Name: "analytics"}}},
 		Status: platformv1alpha1.PostgresDatabaseStatus{Phase: new(string(readyDBPhase)), ObservedGeneration: new(int64(3)),
 			Databases: []platformv1alpha1.DatabaseInfo{
@@ -209,7 +217,7 @@ func TestPartialDatabaseWaitPublishesAffectedRowsWithTheCondition(t *testing.T) 
 				return next.Status().Update(ctx, obj, opts...)
 			},
 		}).Build()
-	r := &databaseReconciliation{db: db, wasReady: true, rc: &ReconcileContext{Client: c, Recorder: record.NewFakeRecorder(10)}}
+	r := &databaseReconciliation{db: db, wasReady: true, rc: &ReconcileContext{Client: c, APIReader: c, Recorder: record.NewFakeRecorder(10)}}
 	for _, waiting := range []string{"analytics", "payments"} {
 		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(db), db))
 		published = nil
@@ -217,6 +225,7 @@ func TestPartialDatabaseWaitPublishesAffectedRowsWithTheCondition(t *testing.T) 
 			// Keep the aggregate message unchanged on the second pass: only the
 			// row proof changes, and must still be persisted atomically.
 			notReady: []string{"provider"}, reasons: map[string]string{waiting: "Waiting for CNPG"},
+			ready: map[string]bool{"payments": waiting != "payments", "analytics": waiting != "analytics"},
 		})
 		require.NoError(t, err)
 		require.True(t, stop)

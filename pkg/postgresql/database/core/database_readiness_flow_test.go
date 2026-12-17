@@ -60,7 +60,7 @@ func newDatabaseReadinessFlow(t *testing.T, definitions []platformv1alpha1.Datab
 	// Supply every existing credential before the checked full reconcile paths.
 	require.NoError(t, reconcileRoleSecrets(t.Context(), c, scheme, db, nil))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(db), db))
-	return &ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(100), ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: provisioner}, db
+	return &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(100), ClusterReader: dbadapter.NewClusterReader(c), DatabaseProvisioner: provisioner, DatabaseCloser: new(stubDatabaseCloser)}, db
 }
 
 func TestHealthyCredentialRefreshPreservesIndependentRowProofs(t *testing.T) {
@@ -107,7 +107,7 @@ func TestHealthyCredentialRefreshPreservesIndependentRowProofs(t *testing.T) {
 	db.Spec.Databases[0].ConnectionLimit = new(int32(12))
 	require.NoError(t, rc.Client.Update(t.Context(), db))
 	refresh() // Generation changes still invalidate existing row proof atomically.
-	_, err, stop := r.providerObservationFailed(t.Context(), errors.New("provider unavailable"))
+	_, err, stop := r.providerObservationFailed(t.Context(), errors.New("provider unavailable"), false)
 	require.Error(t, err)
 	require.True(t, stop)
 	refresh() // Healthy credentials cannot undo a global failure at this generation.
@@ -133,7 +133,8 @@ func TestMixedDatabaseReadinessAcrossEveryPublicationAndGrantRecovery(t *testing
 					row.Message = "provider rejected database configuration"
 				}
 				status.Databases = append(status.Databases, row)
-				observation := dbtypes.ObservedDatabase{Name: definition.Name, UID: definition.Name + "-uid", Found: true, Applied: true, ObservedGeneration: 1}
+				observation := dbtypes.ObservedDatabase{Name: definition.Name, UID: definition.Name + "-uid", Found: true, Applied: true, Owned: true, ObservedGeneration: 1}
+				observation.ConnectionsClosed = definition.Name == "established"
 				if definition.Name == "recreated" {
 					observation.UID = "replacement-uid"
 				}
@@ -143,7 +144,7 @@ func TestMixedDatabaseReadinessAcrossEveryPublicationAndGrantRecovery(t *testing
 				}
 				provider.inspect.Databases = append(provider.inspect.Databases, observation)
 				provider.observation.Databases = append(provider.observation.Databases, observation)
-				provider.applyResult.Expected = append(provider.applyResult.Expected, dbtypes.ExpectedDatabase{Name: definition.Name, Generation: 1})
+				provider.applyResult.Expected = append(provider.applyResult.Expected, dbtypes.ExpectedDatabase{Name: definition.Name, UID: observation.UID, Generation: 1})
 			}
 			partialProvider := true
 			generationEdited := false
@@ -257,7 +258,7 @@ func TestStaleTerminalGrantRetryKeepsEveryTargetUnreadyUntilSuccessfulRetry(t *t
 				observation := dbtypes.ObservedDatabase{Name: definition.Name, UID: definition.Name + "-uid", Found: true, Applied: true, ObservedGeneration: 1}
 				provider.inspect.Databases = append(provider.inspect.Databases, observation)
 				provider.observation.Databases = append(provider.observation.Databases, observation)
-				provider.applyResult.Expected = append(provider.applyResult.Expected, dbtypes.ExpectedDatabase{Name: definition.Name, Generation: 1})
+				provider.applyResult.Expected = append(provider.applyResult.Expected, dbtypes.ExpectedDatabase{Name: definition.Name, UID: observation.UID, Generation: 1})
 			}
 			success := false
 			granted := make(map[string]bool)

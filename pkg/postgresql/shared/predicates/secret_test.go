@@ -64,6 +64,16 @@ func TestExternalSecret(t *testing.T) {
 		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}))
 	})
 
+	t.Run("Update fires when deletion starts and suppresses subsequent metadata churn", func(t *testing.T) {
+		old := &corev1.Secret{ResourceVersion: "1", Finalizers: []string{"test.example/hold"}}
+		deleting := old.DeepCopy()
+		deleting.ResourceVersion, deleting.DeletionTimestamp = "2", new(metav1.Now())
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: deleting}))
+		unchanged := deleting.DeepCopy()
+		unchanged.ResourceVersion = "3"
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: deleting, ObjectNew: unchanged}))
+	})
+
 	t.Run("Update suppresses annotation-only churn", func(t *testing.T) {
 		old := &corev1.Secret{Data: map[string][]byte{"password": []byte("p")}}
 		updated := old.DeepCopy()

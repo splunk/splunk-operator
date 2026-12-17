@@ -62,6 +62,7 @@ type PostgresDatabaseReconciler struct {
 	// IdentityResolver is shared with the PostgresCluster reconciler so both
 	// controllers derive provider identity from one resolver contract.
 	IdentityResolver *identityadapter.IdentityResolver
+	CNPGAvailability cnpgDependency
 }
 
 const (
@@ -72,7 +73,8 @@ const (
 	// A single key covers both admin and rw refs because Secret events arrive
 	// by-name and we only need to know "which PostgresDatabase cares about
 	// this Secret", not which role-side it sits on.
-	indexExternalRoleSecrets = "spec.databases.passwordConfig.externalSecretRefs"
+	indexExternalRoleSecrets     = "spec.databases.passwordConfig.externalSecretRefs"
+	indexPublishedDatabaseBundle = "status.databases.bundleResources"
 )
 
 //+kubebuilder:rbac:groups=platform.splunk.com,resources=postgresdatabases,verbs=get;list;watch;create;update;patch;delete
@@ -91,6 +93,10 @@ const (
 func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := slog.Default().With("controller", "PostgresDatabase", "name", req.Name, "namespace", req.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
+	dependencyResult, blocked, dependencyErr := checkCNPGDependency(ctx, r.Client, r.CNPGAvailability, req.NamespacedName, &platformv1alpha1.PostgresDatabase{})
+	if blocked {
+		return dependencyResult, dependencyErr
+	}
 
 	postgresDB := &platformv1alpha1.PostgresDatabase{}
 	if err := r.Get(ctx, req.NamespacedName, postgresDB); err != nil {
@@ -98,7 +104,7 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			logger.InfoContext(ctx, "PostgresDatabase resource not found, ignoring")
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, combineCNPGDependencyError(dependencyErr, err)
 	}
 
 	rc := &dbcore.ReconcileContext{
@@ -109,12 +115,14 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		Metrics:             r.Metrics,
 		ClusterReader:       dbadapter.NewClusterReader(r.Client, r.IdentityResolver),
 		DatabaseProvisioner: dbcnpgadapter.NewDatabaseProvisioner(r.Client, r.Scheme),
+		DatabaseCloser:      dbcnpgadapter.NewDatabaseCloser(r.Client, r.APIReader),
 		EnvironmentRetirer:  dbcnpgadapter.NewEnvironmentRetirer(r.Client, r.APIReader),
 		NewCustomMetricsAcknowledgementRepo: func(status *platformv1alpha1.CustomMetricsStatus) dbmetrics.AcknowledgementRepository {
 			return dbmetricsadapter.NewAcknowledgementRepository(status)
 		},
 	}
 	result, err := dbcore.PostgresDatabaseService(ctx, rc, postgresDB, dbadapter.NewDBRepository)
+	err = combineCNPGDependencyError(dependencyErr, err)
 	if sharedreconcile.IsPureConflict(err) {
 		return ctrl.Result{Requeue: true}, nil
 	}
@@ -157,24 +165,47 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&platformv1alpha1.PostgresDatabase{},
+		indexPublishedDatabaseBundle,
+		extractPublishedDatabaseBundle,
+	); err != nil {
+		return err
+	}
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&platformv1alpha1.PostgresDatabase{},
 		platformv1alpha1.PostgresDatabaseClusterRefNameField,
 		extractPostgresDatabaseClusterRefName,
 	); err != nil {
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		WithEventFilter(predicate.Funcs{GenericFunc: func(event.GenericEvent) bool { return false }}).
 		For(&platformv1alpha1.PostgresDatabase{}, builder.WithPredicates(postgresDatabasePredicator())).
-		Owns(&cnpgv1.Database{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&cnpgv1.Database{}, builder.WithPredicates(cnpgDatabasePredicator())).
 		Owns(&corev1.Secret{}, builder.WithPredicates(databaseSecretPredicator())).
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueuePostgresDatabasesForPublishedBundle),
+			builder.WithPredicates(databaseSecretPredicator())).
+		Watches(&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueuePostgresDatabasesForPublishedBundle),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&platformv1alpha1.PostgresCluster{},
 			handler.EnqueueRequestsFromMapFunc(r.enqueuePostgresDatabasesForCluster),
 			builder.WithPredicates(postgresClusterForDatabasePredicator())).
 		Watches(&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.enqueuePostgresDatabasesForExternalSecret),
-			builder.WithPredicates(predicates.ExternalSecret())).
+			builder.WithPredicates(predicates.ExternalSecret()))
+	dependencyEvents, err := watchCNPGAvailability(mgr, r.CNPGAvailability, &platformv1alpha1.PostgresDatabaseList{})
+	if err != nil {
+		return err
+	}
+	if dependencyEvents != nil {
+		ctrlBuilder = ctrlBuilder.WatchesRawSource(dependencyEvents)
+	}
+	return ctrlBuilder.
 		Named("postgresdatabase").
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: DatabaseTotalWorker,
@@ -182,12 +213,35 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// databaseSecretPredicator triggers only on deletion to recreate missing role secrets.
-// Updates are suppressed — reconcileRoleSecrets only touches ownership, never secret data.
+func cnpgDatabasePredicator() predicate.Predicate {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		oldDatabase, oldOK := e.ObjectOld.(*cnpgv1.Database)
+		newDatabase, newOK := e.ObjectNew.(*cnpgv1.Database)
+		if !oldOK || !newOK || oldDatabase == nil || newDatabase == nil {
+			return false
+		}
+		return oldDatabase.Generation != newDatabase.Generation ||
+			!equality.Semantic.DeepEqual(oldDatabase.DeletionTimestamp, newDatabase.DeletionTimestamp) ||
+			!equality.Semantic.DeepEqual(oldDatabase.OwnerReferences, newDatabase.OwnerReferences) ||
+			!equality.Semantic.DeepEqual(oldDatabase.Status.Applied, newDatabase.Status.Applied) ||
+			oldDatabase.Status.ObservedGeneration != newDatabase.Status.ObservedGeneration ||
+			oldDatabase.Status.Message != newDatabase.Status.Message ||
+			!equality.Semantic.DeepEqual(oldDatabase.Status.Extensions, newDatabase.Status.Extensions)
+	}}
+}
+
+// databaseSecretPredicator reacts to deletion and controller ownership changes.
+// Ordinary updates stay suppressed because credential data is not rewritten.
 func databaseSecretPredicator() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return false },
-		UpdateFunc: func(event.UpdateEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSecret, oldOK := e.ObjectOld.(*corev1.Secret)
+			newSecret, newOK := e.ObjectNew.(*corev1.Secret)
+			return oldOK && newOK && oldSecret != nil && newSecret != nil &&
+				(!equality.Semantic.DeepEqual(oldSecret.DeletionTimestamp, newSecret.DeletionTimestamp) ||
+					!equality.Semantic.DeepEqual(metav1.GetControllerOf(oldSecret), metav1.GetControllerOf(newSecret)))
+		},
 	}
 }
 
@@ -220,6 +274,9 @@ func postgresClusterForDatabasePredicator() predicate.Predicate {
 			if !oldOK || !newOK {
 				return false
 			}
+			if !equality.Semantic.DeepEqual(oldCluster.DeletionTimestamp, newCluster.DeletionTimestamp) {
+				return true
+			}
 			if !equality.Semantic.DeepEqual(oldCluster.Status.ConnectionPoolerStatus, newCluster.Status.ConnectionPoolerStatus) {
 				return true
 			}
@@ -237,7 +294,7 @@ func postgresClusterForDatabasePredicator() predicate.Predicate {
 			}
 			return roUnavailable(oldCluster.Status.ReadyInstances) != roUnavailable(newCluster.Status.ReadyInstances)
 		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
@@ -318,6 +375,73 @@ func extractExternalRoleSecretNames(obj client.Object) []string {
 		}
 	}
 	return names
+}
+
+func databaseBundleResourceKey(kind, name string) string {
+	if name == "" {
+		return ""
+	}
+	return kind + "/" + name
+}
+
+func extractPublishedDatabaseBundle(obj client.Object) []string {
+	database, ok := obj.(*platformv1alpha1.PostgresDatabase)
+	if !ok || database == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var keys []string
+	add := func(kind, name string) {
+		key := databaseBundleResourceKey(kind, name)
+		if key != "" && !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	for _, row := range database.Status.Databases {
+		if row.AdminUserSecretRef != nil {
+			add("Secret", row.AdminUserSecretRef.Name)
+		}
+		if row.RWUserSecretRef != nil {
+			add("Secret", row.RWUserSecretRef.Name)
+		}
+		if row.ConfigMapRef != nil {
+			add("ConfigMap", row.ConfigMapRef.Name)
+		}
+	}
+	return keys
+}
+
+func (r *PostgresDatabaseReconciler) enqueuePostgresDatabasesForPublishedBundle(ctx context.Context, obj client.Object) []reconcile.Request {
+	var kind string
+	switch resource := obj.(type) {
+	case *corev1.Secret:
+		if resource == nil {
+			return nil
+		}
+		kind = "Secret"
+	case *corev1.ConfigMap:
+		if resource == nil {
+			return nil
+		}
+		kind = "ConfigMap"
+	default:
+		return nil
+	}
+	if obj.GetNamespace() == "" || obj.GetName() == "" {
+		return nil
+	}
+	var databases platformv1alpha1.PostgresDatabaseList
+	if err := r.Client.List(ctx, &databases, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{indexPublishedDatabaseBundle: databaseBundleResourceKey(kind, obj.GetName())}); err != nil {
+		logging.FromContext(ctx).ErrorContext(ctx, "failed to list PostgresDatabases for published bundle resource", "kind", kind, "name", obj.GetName(), "error", err)
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(databases.Items))
+	for i := range databases.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&databases.Items[i])})
+	}
+	return requests
 }
 
 // enqueuePostgresDatabasesForExternalSecret maps a Secret event to every

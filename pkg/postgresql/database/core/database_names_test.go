@@ -51,7 +51,9 @@ func TestGeneratedNameCollisionPreservesOriginalResources(t *testing.T) {
 			require.NoError(t, reconcileRoleSecrets(t.Context(), c, scheme, owner, nil))
 			require.NoError(t, reconcileRoleConfigMaps(t.Context(), c, scheme, owner, endpoints))
 			provisioner := testDatabaseProvisioner(c, scheme)
-			_, err := reconcileDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "")
+			current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, "cluster"), databaseIdentities(owner, ""))
+			require.NoError(t, inspectErr)
+			_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "", current, owner.Spec.Databases)
 			require.NoError(t, err)
 			objects := []client.Object{
 				&corev1.Secret{Name: "a-b-c-admin", Namespace: "dbs"},
@@ -75,7 +77,10 @@ func TestGeneratedNameCollisionPreservesOriginalResources(t *testing.T) {
 			}
 			assert.Error(t, reconcileRoleSecrets(t.Context(), c, scheme, other, nil))
 			assert.Error(t, reconcileRoleConfigMaps(t.Context(), c, scheme, other, endpoints))
-			_, err = reconcileDatabaseProvisioning(t.Context(), provisioner, other, "cluster", "")
+			conflicting, conflictingInspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(other, "cluster"), databaseIdentities(other, ""))
+			require.NoError(t, conflictingInspectErr)
+			require.False(t, conflicting.Databases[0].IdentityValid, "inspection reports the conflicting identity without adopting it")
+			_, err = reconcileObservedDatabaseProvisioning(t.Context(), provisioner, other, "cluster", "", conflicting, other.Spec.Databases)
 			assert.Error(t, err)
 			for range 2 {
 				require.NoError(t, deleteCNPGDatabases(t.Context(), c, other, other.Spec.Databases))
@@ -109,7 +114,9 @@ func TestHyphenatedDatabaseIdentityAndRetainRecreate(t *testing.T) {
 	for range 2 {
 		require.NoError(t, reconcileRoleSecrets(t.Context(), c, scheme, owner, nil))
 		require.NoError(t, reconcileRoleConfigMaps(t.Context(), c, scheme, owner, endpoints))
-		_, err := reconcileDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "")
+		current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, "cluster"), databaseIdentities(owner, ""))
+		require.NoError(t, inspectErr)
+		_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "", current, owner.Spec.Databases)
 		require.NoError(t, err)
 	}
 	adminName, rwName := ResolveSecretNames(owner.Name, owner.Spec.Databases[0])
@@ -133,7 +140,9 @@ func TestHyphenatedDatabaseIdentityAndRetainRecreate(t *testing.T) {
 	owner.UID = types.UID("recreated-uid")
 	require.NoError(t, reconcileRoleSecrets(t.Context(), c, scheme, owner, nil))
 	require.NoError(t, reconcileRoleConfigMaps(t.Context(), c, scheme, owner, endpoints))
-	_, err := reconcileDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "")
+	current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, "cluster"), databaseIdentities(owner, ""))
+	require.NoError(t, inspectErr)
+	_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, "cluster", "", current, owner.Spec.Databases)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(admin), admin))
 	assert.Equal(t, password, string(admin.Data[secretKeyPassword]))
@@ -259,14 +268,19 @@ func TestProviderNameCollisionWithinOneOwnerPreservesDatabaseIdentity(t *testing
 		},
 	}
 	provisioner := testDatabaseProvisioner(c, scheme)
-	_, err := reconcileDatabaseProvisioning(t.Context(), provisioner, owner, "primary", "")
+	current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, "primary"), databaseIdentities(owner, ""))
+	require.NoError(t, inspectErr)
+	_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, "primary", "", current, owner.Spec.Databases)
 	require.NoError(t, err)
 	key := client.ObjectKey{Namespace: owner.Namespace, Name: cnpgDatabaseName(owner.Name, environmentName+"-c")}
 	require.Equal(t, key.Name, cnpgDatabaseResourceName(owner, "c", environmentName))
 	original := &cnpgv1.Database{}
 	require.NoError(t, c.Get(t.Context(), key, original))
 	for range 2 {
-		_, err := reconcileDatabaseProvisioning(t.Context(), provisioner, owner, environmentName, environmentName)
+		conflicting, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, environmentName), databaseIdentities(owner, environmentName))
+		require.NoError(t, inspectErr)
+		require.False(t, conflicting.Databases[0].IdentityValid, "inspection preserves the same-owner identity conflict")
+		_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, environmentName, environmentName, conflicting, owner.Spec.Databases)
 		require.ErrorContains(t, err, "conflicting database identity")
 		got := &cnpgv1.Database{}
 		require.NoError(t, c.Get(t.Context(), key, got))
@@ -288,7 +302,10 @@ func TestSameOwnerCleanupKeepsDeletionPoliciesSeparate(t *testing.T) {
 			},
 		},
 	}
-	_, err := reconcileDatabaseProvisioning(t.Context(), testDatabaseProvisioner(c, scheme), owner, "primary", "")
+	provisioner := testDatabaseProvisioner(c, scheme)
+	current, inspectErr := provisioner.Inspect(t.Context(), databaseProvisionerTarget(owner, "primary"), databaseIdentities(owner, ""))
+	require.NoError(t, inspectErr)
+	_, err := reconcileObservedDatabaseProvisioning(t.Context(), provisioner, owner, "primary", "", current, owner.Spec.Databases)
 	require.NoError(t, err)
 	plan := buildDeletionPlan(owner.Spec.Databases)
 	require.NoError(t, orphanRetainedResources(t.Context(), c, owner, plan.retained))

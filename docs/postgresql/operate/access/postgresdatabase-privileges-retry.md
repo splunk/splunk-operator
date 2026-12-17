@@ -115,6 +115,8 @@ Apply the manifest through your normal deployment workflow.
 
 ## What the operator does
 
+During a terminal failure, SOK can enforce `allowConnections: false` on an existing database it owns. It does not create, adopt or restore databases, or reopen a closed database for extension cleanup. Those operations require normal reconciliation after the failure is corrected and the spec changes.
+
 - If the resource is in a current terminal failure, the operator does not retry the same failed operation.
 - If the `PostgresDatabase` spec changes, the operator treats the stale marker as a retry signal.
 - If recovery succeeds, the operator clears `status.reconcileFailureType`.
