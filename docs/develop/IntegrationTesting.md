@@ -884,7 +884,7 @@ Tests run automatically on:
 
 For integration test workflows, CI provisions or reuses a provider-specific cluster, builds and pushes operator images, then runs the selected suite. Smoke tests run on existing CI infrastructure or an ephemeral Kraken vCluster.
 
-Kraken smoke uses a 30-minute readiness budget, including queue time (`KRAKEN_WAIT_TIMEOUT`, seconds), with terminal-state failure and cleanup on timeout. Jobs reserve readiness, tests and 15 minutes of setup/cleanup, with longer leases; CI renews and exports AWS sessions before tests. PostgreSQL smoke waits up to two minutes for each remaining test namespace/class to disappear; persistent leaks, read errors, and suite failures still fail the job.
+Kraken smoke uses a 30-minute readiness budget, including queue time (`KRAKEN_WAIT_TIMEOUT`, seconds), with terminal-state failure and cleanup on timeout. Jobs reserve readiness, tests and 15 minutes of setup/cleanup, with longer leases; CI renews the runner session without replacing workload AWS credentials and validates both identities before tests. PostgreSQL smoke waits up to two minutes for each remaining test namespace/class to disappear; persistent leaks, read errors, and suite failures still fail the job.
 
 For integration workflows, cleanup failures are emitted as warnings and
 recorded in the job's cleanup log, while test and setup failures still control
