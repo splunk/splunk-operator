@@ -127,11 +127,11 @@ earlier pass has. A gate nothing sets keeps its default.
 {{- $flags := deepCopy ($values.splunkOperator.featureGates | default dict) -}}
 {{- $passes := list $legacy $env $flags -}}
 {{- $required := dict -}}
-{{- if $values.sharedKVService.enabled -}}
+{{- if ($values.sharedKVService | default dict).enabled -}}
 {{- $_ := set $required "KVService" "sharedKVService" -}}
 {{- $_ := set $required "PostgresController" "sharedKVService" -}}
 {{- end -}}
-{{- if $values.sharedPostgres.enabled -}}
+{{- if ($values.sharedPostgres | default dict).enabled -}}
 {{- $_ := set $required "PostgresController" "sharedPostgres" -}}
 {{- end -}}
 {{- range $gate, $workload := $required -}}
@@ -191,7 +191,8 @@ nothing but complete PEM certificate blocks whose bodies are base64-encoded DER.
 A bundle the API server cannot use would block every write the webhooks match.
 */}}
 {{- define "splunk-operator.webhookCABundle" -}}
-{{- $ca := .Values.splunkOperator.webhook.caBundle | default "" | replace "\r\n" "\n" | trim -}}
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
+{{- $ca := $webhook.caBundle | default "" | replace "\r\n" "\n" | trim -}}
 {{- if not $ca -}}
 {{- fail "splunkOperator.webhook.caBundle is required when splunkOperator.webhook.useCertManager is false: pass the PEM CA that signed the serving certificate, e.g. --set-file splunkOperator.webhook.caBundle=ca.crt" -}}
 {{- end -}}
@@ -275,6 +276,21 @@ its configuration and webhook Service independently.
 {{- end -}}
 {{- end -}}
 
+{{/* Resolve serving material only for explicitly enabled metrics TLS. */}}
+{{- define "splunk-operator.metricsSecretName" -}}
+{{- $webhook := .Values.splunkOperator.webhook | default dict -}}
+{{- $tls := (.Values.splunkOperator.metrics | default dict).tls | default dict -}}
+{{- $managedWebhook := dig "useCertManager" true $webhook -}}
+{{- if and (not $tls.secretName) (not $managedWebhook) -}}
+{{- fail "splunkOperator.metrics.tls.secretName is required when metrics TLS is enabled and webhook.useCertManager is false" -}}
+{{- end -}}
+{{- $name := $tls.secretName | default (printf "%s-metrics-cert" (include "splunk-operator.operator.fullname" .)) -}}
+{{- if and $managedWebhook (eq $name ($webhook.certSecretName | default "webhook-server-cert")) -}}
+{{- fail "metrics TLS Secret must differ from webhook.certSecretName when webhook.useCertManager is true" -}}
+{{- end -}}
+{{- $name -}}
+{{- end }}
+
 {{/* PostgreSQL RBAC follows its gate, independent of bundling. */}}
 {{- define "splunk-operator.postgresEnabled" -}}
 {{- include "splunk-operator.featureGateEnabled" (dict "ctx" . "gate" "PostgresController" "stage" "Alpha" "default" false) -}}
@@ -308,6 +324,37 @@ its configuration and webhook Service independently.
 - apiGroups: [networking.k8s.io]
   resources: [networkpolicies]
   verbs: [get, list, watch]
+{{- end }}
+
+{{/* Rules for NACK v0.24.0 in control-loop mode. The subchart calls this with its own values. */}}
+{{- define "splunk-operator.nackRuntimeRules" -}}
+rules:
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create, update, patch]
+- apiGroups: [jetstream.nats.io]
+  resources: [streams, consumers, accounts]
+  verbs: [get, list, watch, update]
+- apiGroups: [jetstream.nats.io]
+  resources: [streams/status, consumers/status, accounts/status]
+  verbs: [get, update]
+- apiGroups: [jetstream.nats.io]
+  resources: [keyvalues, objectstores]
+  verbs: [get, list, watch]
+{{- end }}
+
+{{/* SOK management access to NACK resources, separate from the NACK runtime role. */}}
+{{- define "splunk-operator.nackResourceEnabled" -}}
+{{- if ((.Values.messaging).nackResourceAccess).enabled -}}true{{- end -}}
+{{- end }}
+
+{{- define "splunk-operator.nackResourceRules" -}}
+- apiGroups: [jetstream.nats.io]
+  resources: [accounts, streams, consumers]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [jetstream.nats.io]
+  resources: [accounts/status, streams/status, consumers/status]
+  verbs: [get]
 {{- end }}
 
 {{- define "splunk-operator.postgresClusterRules" -}}

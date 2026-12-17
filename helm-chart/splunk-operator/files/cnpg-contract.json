@@ -1,0 +1,9 @@
+{
+  "builds": [
+    {
+      "version": "1.30.1",
+      "chartVersion": "0.29.1-splunk.1.p44483704.g4591179d9060",
+      "digest": "sha256:d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e055da59ace4064bf20"
+    }
+  ]
+}

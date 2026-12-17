@@ -52,6 +52,8 @@ type (
 	RecoveryTargetStatus                              = platform.RecoveryTargetStatus
 	RestoreCredentialSweepStatus                      = platform.RestoreCredentialSweepStatus
 	PostgresMajorUpgradeStatus                        = platform.PostgresMajorUpgradeStatus
+	PostgresBlueGreenReadinessStatus                  = platform.PostgresBlueGreenReadinessStatus
+	BlueGreenPublisherStatus                          = platform.BlueGreenPublisherStatus
 	PostgresBlueGreenUpgradeStatus                    = platform.PostgresBlueGreenUpgradeStatus
 	BlueGreenEndpointProtocolStatus                   = platform.BlueGreenEndpointProtocolStatus
 	BlueGreenEnvironmentStatus                        = platform.BlueGreenEnvironmentStatus

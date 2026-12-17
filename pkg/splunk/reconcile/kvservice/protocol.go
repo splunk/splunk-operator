@@ -18,7 +18,7 @@ import (
 	"context"
 	"fmt"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
@@ -30,7 +30,7 @@ const clientConfigurationReady = "ClientConfigurationReady"
 
 // Client configuration is diagnostic: a mismatch must not suspend databases,
 // authentication publication or serving for other namespaces.
-func setClientProtocolCondition(cr *enterpriseApi.KVService, result tenantPostgresResult) {
+func setClientProtocolCondition(cr *servicesApi.KVService, result tenantPostgresResult) {
 	condition := metav1.Condition{Type: clientConfigurationReady, ObservedGeneration: cr.Generation,
 		Status: metav1.ConditionUnknown, Reason: "DiscoveryPending", Message: "Namespace client protocols have not been evaluated"}
 	if result.clientProtocolChecked {
@@ -51,7 +51,7 @@ func setClientProtocolCondition(cr *enterpriseApi.KVService, result tenantPostgr
 }
 
 // Emit diagnostics only after status persistence and only on transitions.
-func recordClientProtocolEvent(ctx context.Context, publisher splcommon.EventPublisher, cr *enterpriseApi.KVService, previous []metav1.Condition) {
+func recordClientProtocolEvent(ctx context.Context, publisher splcommon.EventPublisher, cr *servicesApi.KVService, previous []metav1.Condition) {
 	current := meta.FindStatusCondition(cr.Status.Conditions, clientConfigurationReady)
 	if current == nil {
 		return

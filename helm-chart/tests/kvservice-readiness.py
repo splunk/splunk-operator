@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RESOURCES = {
     "postgresclusters.platform.splunk.com": ("platform.splunk.com", "v1alpha1", "PostgresCluster", "postgres"),
-    "kvservices.enterprise.splunk.com": ("enterprise.splunk.com", "v4", "KVService", "kvservice"),
+    "kvservices.services.splunk.com": ("services.splunk.com", "v1", "KVService", "kvservice"),
 }
 
 

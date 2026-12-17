@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,7 +103,7 @@ func TestWithLegacyKVStoreDefaultOverrides(t *testing.T) {
 }
 
 func TestGetStandardK8sServiceForKVServiceDeployment(t *testing.T) {
-	cr := &enterpriseApi.KVService{
+	cr := &servicesApi.KVService{
 		TypeMeta: metav1.TypeMeta{
 			Kind: "KVService",
 		},
@@ -118,12 +119,12 @@ func TestGetStandardK8sServiceForKVServiceDeployment(t *testing.T) {
 		},
 	}
 	cr.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "enterprise.splunk.com",
-		Version: "v4",
+		Group:   "services.splunk.com",
+		Version: "v1",
 		Kind:    "KVService",
 	})
 
-	spec := &enterpriseApi.KVServiceSpec{
+	spec := &servicesApi.KVServiceSpec{
 		CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
 			Spec: enterpriseApi.Spec{
 				ServiceTemplate: corev1.Service{
@@ -178,7 +179,7 @@ func TestGetStandardK8sServiceForKVServiceDeployment(t *testing.T) {
 }
 
 func TestKVServicePodSettings(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test", Annotations: map[string]string{"sidecar.istio.io/inject": "true", "parent": "kept"}}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test", Annotations: map[string]string{"sidecar.istio.io/inject": "true", "parent": "kept"}}}
 	cr.Spec.PodAnnotations = map[string]string{"sidecar.istio.io/inject": "false", "custom": "value"}
 	cr.Spec.LivenessInitialDelaySeconds = 90
 	cr.Spec.ReadinessInitialDelaySeconds = 75
@@ -215,7 +216,7 @@ func TestKVServicePodSettings(t *testing.T) {
 }
 
 func TestKVServiceDeploymentVolumesPortsAndSecurity(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "test"}}
 	mode := int32(0400)
 	cr.Spec.Volumes = []corev1.Volume{
 		{Name: "db-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "db-tls"}}},
@@ -276,7 +277,7 @@ func TestKVServiceTLSProtocolMetadata(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cr := &enterpriseApi.KVService{Name: "kv", Namespace: "test"}
+			cr := &servicesApi.KVService{Name: "kv", Namespace: "test"}
 			cr.Spec.Certs = tt.certs
 			cr.Spec.Scheme = tt.scheme
 			service := GetKVServiceService(cr, &cr.Spec)
@@ -308,7 +309,7 @@ func TestKVServiceTLSProtocolMetadata(t *testing.T) {
 // A RuntimeClassName set on the KVService spec must reach the Deployment pod template so
 // kubelet runs the pods under that runtime.
 func TestKVServiceDeploymentSetsRuntimeClassName(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "runtimeclass", Namespace: "test"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "runtimeclass", Namespace: "test"}}
 	cr.Spec.RuntimeClassName = ptr.To("isolated-sandbox")
 
 	deployment := NewKVServiceDeployment(cr)
@@ -321,7 +322,7 @@ func TestKVServiceDeploymentSetsRuntimeClassName(t *testing.T) {
 // An unset RuntimeClassName must leave the pod template field nil so the cluster's default
 // runtime handler is used.
 func TestKVServiceDeploymentLeavesRuntimeClassNameUnset(t *testing.T) {
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "runtimeclass", Namespace: "test"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "runtimeclass", Namespace: "test"}}
 
 	deployment := NewKVServiceDeployment(cr)
 

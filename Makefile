@@ -165,7 +165,7 @@ scheck: ## Run static check against code
 vet: setup/ginkgo	 ## Run go vet against code.
 	go vet ./...
 
-UNIT_TEST_PACKAGES ?= ./pkg/... ./internal/controller/... ./test/postgrescontrollers/helpers
+UNIT_TEST_PACKAGES ?= ./api/... ./pkg/... ./internal/controller/... ./test/postgrescontrollers/helpers
 
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	REPORT_FILE="$${UNIT_TEST_REPORT_FILE:-unit_test.xml}"; \
@@ -178,6 +178,11 @@ test-testenv: setup/ginkgo ## Run Ginkgo tests for shared integration-test helpe
 .PHONY: test-noah-framework
 test-noah-framework: setup/ginkgo ## Discover the attached Noah Ginkgo suite without requiring a cluster.
 	"$(GOBIN)/ginkgo" --dry-run -v --trace ./test/noah
+
+.PHONY: test-rbac-authorization
+test-rbac-authorization: helm-dependencies kustomize setup-envtest ## Check rendered operator RBAC in an isolated envtest API server.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
+		SOK_RBAC_TEST_KUSTOMIZE=$(KUSTOMIZE) go test -count=1 -v ./test/authorization
 
 .PHONY: test-scs-sanity
 test-scs-sanity: ## Run cluster-free SCS sanity unit tests, skipping the live-cluster Ginkgo entry point.
@@ -198,12 +203,37 @@ docs-preview: ## Preview documentation locally with Jekyll (requires Ruby and bu
 HELM_OPERATOR_CHART = helm-chart/splunk-operator
 HELM_UF_CHART = helm-chart/splunk-universalforwarder
 HELM_ENTERPRISE_CHART = helm-chart/splunk-enterprise
-POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-11-27/release-manifest.json
+POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-12-03/release-manifest.json
+NACK_RELEASE_MANIFEST ?= docs/messaging/nack/release-manifest.json
+NACK_CHART_CACHE ?= $(subst ",,$(LOCALBIN))/nack-crds
+
+# The released SOK chart bundles this local dependency. Customers use Helm only.
+.PHONY: helm-nack-dependency
+helm-nack-dependency: ## Prepare the pinned NACK dependency for Helm packaging
+	@set -e; \
+	locked_version=$$(awk '$$1 == "-" && $$2 == "name:" {found=($$3 == "nack")} found && $$1 == "version:" {print $$2; exit}' "$(HELM_OPERATOR_CHART)/Chart.lock"); \
+	package_version=$$(jq -er .chart.packageVersion "$(NACK_RELEASE_MANIFEST)"); \
+	[ "$$locked_version" = "$$package_version" ] || { echo "NACK catalog and Chart.lock versions disagree" >&2; exit 1; }; \
+	bash tools/messaging/package-nack-chart.sh "$(NACK_RELEASE_MANIFEST)" "$(NACK_CHART_CACHE)" "$(HELM_OPERATOR_CHART)/../nack"
+
+.PHONY: helm-cnpg-contract
+helm-cnpg-contract: ## Refresh the chart-owned CNPG allowlist from the tested release
+	@mkdir -p "$(HELM_OPERATOR_CHART)/files"
+	@set -e; contract=$$(mktemp); trap 'rm -f "$$contract"' EXIT; \
+	jq -ef tools/helm/cnpg-contract.jq \
+	  "$(POSTGRES_RELEASE_MANIFEST)" > "$$contract"; \
+	cp "$$contract" "$(HELM_OPERATOR_CHART)/files/cnpg-contract.json"
 
 .PHONY: helm-dependencies
-helm-dependencies: ## Build and verify locked operator chart dependencies
-	@set -e; if [ -n "$${HELM_DEPENDENCY_FETCHER:-}" ]; then \
-	  sh "$${HELM_DEPENDENCY_FETCHER}" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; exit; fi; \
+helm-dependencies: helm-cnpg-contract ## Build and verify locked operator chart dependencies
+	@set -e; fetcher="$${HELM_DEPENDENCY_FETCHER:-}"; \
+	if [ -n "$$fetcher" ]; then \
+	  sh "$$fetcher" "$(HELM_OPERATOR_CHART)" "$(POSTGRES_RELEASE_MANIFEST)"; \
+	fi; \
+	$(MAKE) --no-print-directory helm-nack-dependency; \
+	if [ -n "$$fetcher" ]; then \
+	  rm -f "$(HELM_OPERATOR_CHART)"/charts/nack-*.tgz; \
+	  helm package "$(HELM_OPERATOR_CHART)/../nack" --destination "$(HELM_OPERATOR_CHART)/charts"; exit; fi; \
 	helm_repo_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$helm_repo_dir"' EXIT; \
 	export HELM_REPOSITORY_CONFIG="$$helm_repo_dir/repositories.yaml" HELM_REPOSITORY_CACHE="$$helm_repo_dir/cache"; \

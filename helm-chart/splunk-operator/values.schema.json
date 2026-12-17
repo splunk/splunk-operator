@@ -2,9 +2,39 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "cnpgController": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "namespace": {"type": "string"},
+            "version": {"type": "string", "pattern": "^(v?[0-9]+\\.[0-9]+\\.[0-9]+)?$"}
+          }
+        }
+      }
+    },
     "splunkOperator": {
       "type": "object",
       "properties": {
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            },
+            "serviceMonitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            }
+          }
+        },
         "webhook": {
           "type": "object",
           "properties": {
@@ -349,6 +379,109 @@
                 "type": "string",
                 "minLength": 1
               }
+            }
+          }
+        }
+      }
+    },
+    "nack": {
+      "type": "object",
+      "properties": {
+        "crds": {
+          "type": "object",
+          "properties": {
+            "create": {
+              "type": "boolean"
+            }
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "namespaced": {
+          "type": "boolean"
+        },
+        "credentialSecrets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "name"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+              }
+            }
+          }
+        },
+        "namespaceOverride": {
+          "type": "string"
+        },
+        "useLegacyNames": {
+          "type": "boolean"
+        },
+        "jetstream": {
+          "type": "object",
+          "properties": {
+            "image": {
+              "type": "object",
+              "properties": {
+                "repository": {
+                  "type": "string"
+                },
+                "tag": {
+                  "type": "string"
+                }
+              }
+            },
+            "nats": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "controlLoop": {
+              "type": "boolean"
+            },
+            "additionalArgs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "rbacRules": {
+          "type": "string"
+        }
+      }
+    },
+    "messaging": {
+      "type": "object",
+      "properties": {
+        "nackResourceAccess": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
             }
           }
         }

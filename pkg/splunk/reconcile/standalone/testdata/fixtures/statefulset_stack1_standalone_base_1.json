@@ -69,6 +69,10 @@
               "secretName": "splunk-stack1-standalone-secret-v1",
               "defaultMode": 420
             }
+          },
+          {
+            "name": "operator-staging",
+            "emptyDir": {}
           }
         ],
         "containers": [
@@ -141,6 +145,15 @@
               {
                 "name": "SPLUNK_NODE_SIDECAR_POSTGRES_DISABLED",
                 "value": "true"
+              },
+              {
+                "name": "AWS_ZONE",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['topology.kubernetes.io/zone']"
+                  }
+                }
               }
             ],
             "resources": {
@@ -169,6 +182,10 @@
               {
                 "name": "mnt-splunk-secrets",
                 "mountPath": "/mnt/splunk-secrets"
+              },
+              {
+                "name": "operator-staging",
+                "mountPath": "/operator-staging/"
               }
             ],
             "livenessProbe": {

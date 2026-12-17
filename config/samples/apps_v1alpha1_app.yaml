@@ -1,0 +1,33 @@
+apiVersion: apps.splunk.com/v1alpha1
+kind: App
+metadata:
+  labels:
+    app.kubernetes.io/name: splunk-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: app-sample
+spec:
+  appID: sample-app
+  version: "1.0.0"
+  targetRef:
+    kind: Standalone
+    name: stdln
+  sourceRef:
+      name: appsource-sample-s3
+  package:
+    path: apps/sample-app.tgz
+
+---
+apiVersion: apps.splunk.com/v1alpha1
+kind: App
+metadata:
+  name: splunkbase-app-sample
+spec:
+  # appID is the [id].name value from the app's default/app.conf.
+  appID: Splunk_TA_windows
+  version: "9.1.0"
+  targetRef:
+    kind: Standalone
+    name: stdln
+  sourceRef:
+    name: appsource-sample-splunkbase
+  # Splunkbase resolves the package URL from appID and version.

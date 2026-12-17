@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 
+	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/jackc/pgx/v5/pgconn"
 	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
@@ -122,7 +124,7 @@ func TestCandidateReadyRejectsUnexpectedSourceLogicalSlot(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source, verifier, _ := sourceInventoryTestFixture(t, test.slots, false)
-			ready, err := verifier.verifySourceSlotInventory(t.Context(), source, []declaredDatabase{{name: "orders"}})
+			ready, err := verifier.verifySourceSlotInventory(t.Context(), source, []declaredDatabase{{name: "orders"}}, "legacy")
 			if test.fail {
 				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
 			} else {
@@ -141,10 +143,10 @@ func TestCandidateReadyRequiresHealthySourceFailoverTopology(t *testing.T) {
 			InstancesStatus: map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {"source-1", "source-2", "source-3"}},
 		},
 	}
-	assert.True(t, sourceReadyForFailover(source))
+	assert.True(t, clusterCnpg.SourceReadyForFailover(source))
 	source.Status.ReadyInstances = 1
 	source.Status.InstancesStatus[cnpgv1.PodHealthy] = []string{"source-1"}
-	assert.False(t, sourceReadyForFailover(source), "a healthy primary alone is not a failover-safe source")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "a healthy primary alone is not a failover-safe source")
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{DatabaseReplication: []platformv1alpha1.BlueGreenDatabaseReplicationStatus{{
 		DatabaseName: "orders", SlotHealthy: new(true), ReplicaSlots: []platformv1alpha1.BlueGreenReplicaSlotStatus{{ReplicaName: "source-1"}},
 	}}}
@@ -158,9 +160,9 @@ func TestCandidateReadyRequiresHealthySourceFailoverTopology(t *testing.T) {
 	assert.Equal(t, new(false), status.DatabaseReplication[0].SlotHealthy)
 	assert.Empty(t, status.DatabaseReplication[0].ReplicaSlots)
 	source.Status.ReadyInstances = 3
-	assert.False(t, sourceReadyForFailover(source), "a stale ready count does not prove replica health")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "a stale ready count does not prove replica health")
 	source.Status.InstancesStatus[cnpgv1.PodHealthy] = []string{"source-2", "source-3", "source-4"}
-	assert.False(t, sourceReadyForFailover(source), "the current primary must be in the healthy set")
+	assert.False(t, clusterCnpg.SourceReadyForFailover(source), "the current primary must be in the healthy set")
 }
 
 func TestCandidateSamplesBlueWALPosition(t *testing.T) {
@@ -249,12 +251,13 @@ func TestSourceSlotReadinessRequiresRunningNativeSettingsOnEveryInstance(t *test
 				connections[instance] = conn
 				return conn, nil
 			}}
-			proofs, ready, err := v.slotState(t.Context(), source, "orders", "0/16B6C50", instances, pods)
+			const attempt = "s2-verifier-test"
+			proofs, ready, err := v.slotState(t.Context(), source, &platformv1alpha1.BlueGreenDatabaseReplicationStatus{DatabaseName: "orders"}, "0/16B6C50", instances, pods, attempt)
 			require.NoError(t, err)
 			assert.Equal(t, pendingInstance == "", ready)
 			require.Len(t, proofs, 2)
 			for _, proof := range proofs {
-				assert.Equal(t, replicationSlotName("orders", "orders"), proof.SlotName)
+				assert.Equal(t, attemptReplicationSlotName("orders", "orders", attempt), proof.SlotName)
 				assert.Equal(t, proof.ReplicaName != pendingInstance, *proof.Valid)
 				if proof.ReplicaName == pendingInstance {
 					require.NotNil(t, proof.Failure)
@@ -297,10 +300,13 @@ func TestSubscriptionStateRequiresRunningCaughtUpApplyWorkerAndEveryTableCopied(
 			verifier.connect = func(context.Context, string, string, string, string, []byte) (pginfra.Conn, error) {
 				return subscriptionStateConn{applyErrors: test.applyErrors, applyWorker: test.applyWorker, caughtUp: test.caughtUp, tablesCopied: test.tablesCopied, t: t}, nil
 			}
-			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, "orders", "0/16B6C50")
+			replication := &platformv1alpha1.BlueGreenDatabaseReplicationStatus{DatabaseName: "orders"}
+			applyWorker, tablesCopied, err := verifier.subscriptionState(t.Context(), target, replication, "0/16B6C50", "legacy")
 			if test.applyErrors > 0 {
 				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
-				assert.ErrorContains(t, err, "transport", "an aggregate worker error must not be represented as proof of a conflict")
+				require.NotNil(t, replication.Failure)
+				assert.Equal(t, err.Error(), *replication.Failure)
+				assert.ErrorContains(t, err, "without enough detail to prove replication continuity")
 				report := mvutypes.ReportFromError(err)
 				assert.Equal(t, mvutypes.ReasonCandidateRebuildRequired, report.Reason)
 				assert.False(t, report.Retry)
@@ -334,7 +340,14 @@ func (c subscriptionStateConn) Query(_ context.Context, sql string, args ...any)
 		assert.Contains(c.t, sql, "sub.subslotname = $2")
 		assert.Contains(c.t, sql, "worker.latest_end_lsn >= $3::pg_lsn")
 		assert.Equal(c.t, []any{subscriptionName("orders", "orders"), replicationSlotName("orders", "orders"), "0/16B6C50"}, args)
-		return &sourceInventoryRows{values: []any{c.applyWorker && c.caughtUp}}, nil
+		var progress int64
+		if c.applyWorker {
+			progress = 1
+			if c.caughtUp {
+				progress = 2
+			}
+		}
+		return &sourceInventoryRows{values: []any{progress}}, nil
 	case strings.Contains(sql, "pg_subscription_rel"):
 		assert.Contains(c.t, sql, "rel.srrelid = c.oid")
 		assert.Contains(c.t, sql, "rel.srsubstate = 'r'")

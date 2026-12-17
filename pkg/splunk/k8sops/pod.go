@@ -23,11 +23,25 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 )
+
+// PatchPodLabel sets one label using the observed Pod's resource version.
+func PatchPodLabel(ctx context.Context, c splcommon.ControllerClient, pod *corev1.Pod, key, value string) error {
+	if current, found := pod.Labels[key]; found && current == value {
+		return nil
+	}
+	before := pod.DeepCopy()
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string)
+	}
+	pod.Labels[key] = value
+	return c.Patch(ctx, pod, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
 
 // SortPodSlices sorts required slices in a Pod spec
 func SortPodSlices(ctx context.Context, current *corev1.PodSpec, name string) error {

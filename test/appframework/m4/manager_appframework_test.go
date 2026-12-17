@@ -65,7 +65,7 @@ var _ = Describe("m4appfw test", func() {
 	})
 
 	Context("Multisite Indexer Cluster with Search Head Cluster (M4) with App Framework", func() {
-		It("can deploy a M4 SVA with App Framework enabled, install apps and upgrade them", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "variant:manager", "feature:appframework"), NodeTimeout(testenv.MediumLongTimeout), func(ctx SpecContext) {
+		It("can deploy a M4 SVA with App Framework enabled, install apps and upgrade them", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.MediumLongTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ##################
@@ -1429,7 +1429,7 @@ var _ = Describe("m4appfw test", func() {
 	})
 
 	Context("Single Site Indexer Cluster with Search Head Cluster (M4) and App Framework", func() {
-		It("can deploy a M4, add new apps to app source while install is in progress and have all apps installed cluster-wide", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "variant:manager", "feature:appframework"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
+		It("can deploy a M4, add new apps to app source while install is in progress and have all apps installed cluster-wide", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ####################
@@ -2318,7 +2318,7 @@ var _ = Describe("m4appfw test", func() {
 	})
 
 	Context("Multisite Indexer Cluster with Search Head Cluster (m4) with App Framework", func() {
-		It("can deploy a M4 SVA with App Framework enabled, install apps and check IsDeploymentInProgress for CM and SHC CR's", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
+		It("can deploy a M4 SVA with App Framework enabled, install apps and check IsDeploymentInProgress for CM and SHC CR's", Label("tier:e2e-pr", "sva:m4", "cloud:aws", "cloud:kraken", "variant:manager", "feature:appframework"), NodeTimeout(testenv.LongTimeout), func(ctx SpecContext) {
 
 			/* Test Steps
 			   ################## SETUP ##################

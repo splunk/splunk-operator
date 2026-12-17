@@ -105,8 +105,11 @@ helm upgrade -f new_values.yaml <RELEASE_NAME> splunk/splunk-operator -n <RELEAS
 
 ### PostgreSQL backend controllers
 
-CNPG and Barman dependencies are **disabled by default**. Enable them with the
-alpha PostgreSQL controller gate:
+The pinned CNPG controller is **opt-in** while its controller resource budget
+is being validated. Barman is also opt-in and requires cert-manager.
+Their switches are independent of shared
+PostgreSQL/KVService provisioning, which stays off by default. To enable SOK's
+PostgreSQL controller and bundle CNPG and Barman:
 
 ```yaml
 splunkOperator:
@@ -129,8 +132,114 @@ release-owned PostgreSQL backend. Configure backups, or explicitly set
 For setup and readiness checks, see [Enable shared PostgreSQL](../postgresql/deploy/provision.md#enable-the-shared-helm-cluster).
 PG17/PG18/PgBouncer runtime compatibility remains subject to installation validation.
 
-For existing compatible controllers, leave their dependencies disabled and enable
-only the PostgreSQL gate. Enterprise-only installs need no backend overrides.
+For an existing compatible controller, set `cloudnative-pg.enabled=false`,
+enable the PostgreSQL gate, and select its Deployment explicitly:
+
+```yaml
+postgresql:
+  cnpgController:
+    name: cnpg-cloudnative-pg
+    namespace: cnpg-system
+```
+
+For an Enterprise-only installation using separately managed controllers, disable
+the dependencies without enabling PostgreSQL or selecting an external Deployment:
+
+```yaml
+cloudnative-pg: {enabled: false}
+plugin-barman-cloud: {enabled: false}
+```
+
+Under the Enterprise umbrella chart, nest these switches under `splunk-operator`,
+for example `--set splunk-operator.cloudnative-pg.enabled=false`.
+
+For enabled bundles, Helm requires cluster-wide Deployment `list` and dependency
+CRD `get` permissions. Controllers must match the rendered name/namespace; both
+controllers and existing CRDs must carry this release's name, release namespace
+and `app.kubernetes.io/managed-by: Helm` ownership. Conflicts identify the dependency
+to disable, even with `crds.create=false`. Retained owned CRDs can be reused;
+foreign resources are never adopted or deleted automatically. Both switches false
+skips discovery. Use server dry-run to check the cluster; client-only rendering
+cannot detect existing installations.
+
+With external cert-manager, Barman requires the Certificate API and, when creating
+its Issuer, the Issuer API. Offline rendering can advertise these with
+`--api-versions cert-manager.io/v1/Certificate --api-versions cert-manager.io/v1/Issuer`,
+or enable bundled cert-manager. API presence does not verify controller health.
+
+Explicit `false` values remain opt-outs on upgrade. `--reuse-values` can retain old
+defaults; `--reset-then-reuse-values` applies new defaults then prior user values,
+preserving explicit opt-outs. Review `helm get values` and pass intended switches
+without resetting unrelated settings. Missing boolean switches fail with a hint.
+Existing installations using bundled CNPG must explicitly retain
+`cloudnative-pg.enabled=true` when upgrading to these opt-in defaults. Disabling
+the controller requires a deliberate management handoff as described below.
+
+Dependency opt-outs remove controllers while retaining CRDs through
+`helm.sh/resource-policy: keep`, shared PostgreSQL/KVService and database data.
+Management stops until an external controller takes over. PostgreSQL-enabled
+upgrades must select a separately managed controller through the contract below,
+rather than the bundled Deployment being removed. Keep `sharedPostgres.enabled=true`
+for already provisioned shared databases.
+
+With PostgreSQL enabled, Helm checks CNPG before applying release resources.
+This release supports CNPG **1.30.1**, recorded in the chart's
+`files/cnpg-contract.json` from the PostgreSOK release manifest. External
+controllers may use upstream or customer-provided images from any registry.
+Their version is identified by an exact `1.30.1`/`v1.30.1` image tag, or by a
+known qualified image digest. Older and newer, untested versions are rejected.
+Bundled chart/image pairs retain their qualified digests; mirrors may change
+the registry while preserving the bundled image bytes.
+
+For custom tags or unknown digest-only external images, declare the underlying
+CNPG version with `postgresql.cnpgController.version: "1.30.1"`. This declaration
+applies to both the controller and its bootstrap image, and must agree with any
+version identified from their references. The declaration is the customer's
+assertion, not binary attestation. Helm does not execute the external image or
+inspect a registry to establish its actual binary version. Use immutable image
+references and validate custom builds before installation; accepting an external
+image does not give it PostgreSOK's signing, security or qualification evidence.
+
+An external controller must have completed rollout, have at least one replica,
+and watch every namespace watched by SOK. For all-namespace SOK, CNPG must also
+watch all namespaces. The check reads the `manager` container's explicit
+`/manager controller` command, image and environment, plus its ConfigMap selected
+with `--config-map-name`. `OPERATOR_NAMESPACE` must identify the Deployment's
+namespace; `WATCH_NAMESPACE` may be empty (all) or a comma-separated list.
+The bootstrap `OPERATOR_IMAGE_NAME` must also identify a supported CNPG version
+(or retain the qualified digest for a bundled controller).
+Opaque `envFrom`, Secret-based configuration, and unresolved environment
+references are rejected. Use explicit values or `metadata.namespace` field
+references for these settings. Both environment and ConfigMap settings must
+cover SOK's namespace scope.
+Configure SOK's scope through `splunkOperator.watchNamespaces/clusterWideAccess`;
+an `extraEnvs.WATCH_NAMESPACE` override is rejected because it bypasses that scope.
+
+Two additional [CNPG controller settings](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.1/docs/src/operator_conf.md)
+are checked in both bundled and external configurations:
+
+- `KUBERNETES_CLUSTER_DOMAIN` must resolve to `cluster.local` (the upstream
+  default), because PostgreSOK generates service endpoints and TLS names using
+  that suffix. An explicitly empty ConfigMap value is also rejected.
+- `INCLUDE_PLUGINS` must contain no plugin names. CNPG adds these plugins to
+  every cluster, bypassing PostgreSOK's per-cluster backup/plugin configuration.
+  Clear the setting and configure backups through PostgreSOK instead.
+
+ConfigMap entries override environment values, including empty strings. Other
+CNPG tuning settings, such as rollout delays, label inheritance and in-place
+instance-manager updates, retain their upstream behavior.
+
+The Helm identity needs `get` access to the selected Deployment and its
+configuration ConfigMap. A forbidden lookup stops rendering; grant that read
+access before retrying. Client-only `helm template` cannot verify an external
+controller: use `helm template --dry-run=server` with the target kubeconfig to
+preview the check, or render with the bundled controller enabled. No cluster
+access is needed to validate the bundled defaults. This is an installation-time
+check, so later controller/configuration changes require operational validation.
+PostgreSQL-disabled, Enterprise-only installs skip this contract entirely.
+
+When updating the qualified release manifest, run `make helm-cnpg-contract`
+(also run by `make helm-dependencies`) and include the regenerated contract.
 
 Avoid overlapping CNPG controllers; Helm cannot adopt another release's resources.
 Restart SOK if Barman is installed later, so its ObjectStore watch registers.
@@ -167,6 +276,41 @@ Helm updates templated backend CRDs on upgrade and retains them on disable/unins
 (`helm.sh/resource-policy: keep`). Removing a controller stops its management of
 existing databases. Coordinate ownership before reinstalling; do not delete CRDs
 to resolve conflicts. Dependency switches provide no data-retention/recovery policy.
+
+### NACK (NATS JetStream controller)
+
+NACK and its CRD installation are disabled by default. Enable both to run one
+controller with cluster-wide JetStream watches and register the APIs through the
+Splunk Operator Helm release. The chart includes the pinned NACK dependency.
+
+```yaml
+nack:
+  enabled: true
+  crds:
+    create: true
+  namespaceOverride: splunk-operator
+  credentialSecrets:
+    - namespace: splunk-operator
+      name: broker-login-0
+    - namespace: splunk-operator
+      name: broker-login-1
+```
+
+If another installation owns any of the five required CRDs, keep `nack.crds.create: false`.
+Helm updates release-owned CRDs on upgrade and retains them on uninstall.
+Leave the bundled controller disabled if another installation already runs
+a controller, and coordinate with its owner before making changes.
+
+`namespaceOverride` places the Deployment and ServiceAccount. Each
+`credentialSecrets` entry mounts the named Secret from that namespace. Use the
+names assigned by broker provisioning. Kubernetes can start NACK before
+those optional Secrets exist and expose their files when they are created.
+A Stream or Consumer uses a NACK Account in its own namespace. That Account
+points to files mounted in the NACK Pod. For the Enterprise chart, nest these
+values under `splunk-operator:`.
+
+See [NACK CRD setup](../messaging/nack/crds.md) and the
+[NACK quickstart](../messaging/nack/quickstart.md) for installation and checks.
 
 ### Configuring Splunk Operator deployments
 
@@ -213,6 +357,48 @@ splunk-operator-controller-manager-545cccf79f-9xpll   2/2     Running   0       
 ```
 The ```helm list``` command can be used to retrieve all deployed releases.
 
+### Upgrading older charts
+
+Charts predating the bundled PostgreSQL controllers have no settings for them in
+their retained values. Helm enables dependencies when their condition flags are
+missing, so the chart requires explicit boolean values for
+`cloudnative-pg.enabled` and `plugin-barman-cloud.enabled`.
+
+Choose the target chart version and look up its operator image:
+
+```sh
+helm show values splunk/splunk-operator --version <TARGET_CHART_VERSION>
+```
+
+Use the full image reference under `splunkOperator.image.repository`, or the
+equivalent image in your registry. Set it explicitly because `--reuse-values`
+can retain an older image that cannot serve the target chart's webhooks or honor
+its metrics reader grants.
+
+Set `cert-manager.enabled` explicitly. Use `false` when cert-manager is managed
+separately or you supply your own webhook certificates. Keep `true` if this
+release already manages cert-manager. To bundle it for the first time, use
+`true` only when the cluster has no cert-manager installation.
+
+This example uses separately managed cert-manager and leaves both PostgreSQL
+controllers disabled:
+
+```sh
+helm upgrade <RELEASE_NAME> splunk/splunk-operator -n <RELEASE_NAMESPACE> \
+  --version <TARGET_CHART_VERSION> \
+  --reuse-values \
+  --set cert-manager.enabled=false \
+  --set-string splunkOperator.image.repository='<COMPATIBLE_OPERATOR_IMAGE>' \
+  --set cloudnative-pg.enabled=false \
+  --set plugin-barman-cloud.enabled=false
+```
+
+If you already use bundled controllers (E.G. PostgreSQL), retain their existing enabled values.
+Missing FIPS and shared PostgreSQL sections default to disabled. Missing metrics,
+profiling and webhook settings follow the compatibility defaults described in
+[Operator metrics](../operate/OperatorMetrics.md#native-tls-and-optional-servicemonitor).
+Existing Service port lists remain unchanged.
+
 By default, the Splunk Operator has cluster-wide access. Let's upgrade the ```splunk-operator-test``` release by revoking cluster-wide access:
 ```
 helm upgrade --set splunkOperator.clusterWideAccess=false splunk-operator-test splunk/splunk-operator -n splunk-operator
@@ -236,6 +422,9 @@ release "splunk-operator-test" uninstalled
 ## Splunk Enterprise deployments
 
 The Splunk Enterprise chart allows you to install and configure Splunk Enterprise custom resources. The ```splunk/splunk-enterprise``` chart has the ```splunk/splunk-operator``` chart as a dependency by default.
+
+To configure KVService for supported Enterprise resources in a workload namespace, see
+[Connect a Splunk Enterprise release to KVService](../operate/KVServiceHelm.md#connect-a-splunk-enterprise-release-to-kvservice).
 
 If the operator is already installed then you will need to disable the dependency:
 ```

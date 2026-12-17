@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,6 +58,10 @@ func (s *accessSQLStub) VerifyRetainedSourceFence(context.Context, *cnpgv1.Clust
 	s.retainedCalls++
 	return s.fenceReady, s.verifyError
 }
+func (s *accessSQLStub) VerifyRestoredBlue(ctx context.Context, blue *cnpgv1.Cluster, identity cutoverIdentity, roles []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error) {
+	return s.VerifyOpen(ctx, blue, identity, roles)
+}
+
 func (s *accessSQLStub) VerifyOpen(context.Context, *cnpgv1.Cluster, cutoverIdentity, []platformv1alpha1.BlueGreenRoleLoginStatus) (bool, error) {
 	return s.openReady, s.verifyError
 }
@@ -75,6 +80,7 @@ func accessFixture(t *testing.T) (*blueGreenAccess, *cnpgv1.Cluster, *cnpgv1.Clu
 			Managed:               &cnpgv1.ManagedConfiguration{Roles: []cnpgv1.RoleConfiguration{{Name: "admin", Login: true, PasswordSecret: &cnpgv1.LocalObjectReference{Name: "admin-secret"}}, {Name: "writer", Login: false}}},
 		},
 	}
+	reportTestPublisher(blue, blue.Name+"-1", 1)
 	green := blue.DeepCopy()
 	green.Name, green.UID = "orders-green", "green-uid"
 	green.Labels = map[string]string{blueGreenAttemptLabel: "attempt-1"}
@@ -82,7 +88,8 @@ func accessFixture(t *testing.T) (*blueGreenAccess, *cnpgv1.Cluster, *cnpgv1.Clu
 	green.Spec.Managed.Roles[1].Login = true
 	databases := []declaredDatabase{{name: "orders", definition: platformv1alpha1.DatabaseDefinition{Name: "orders", AdminRoleName: "admin", RWRoleName: "writer"}}}
 	status := &platformv1alpha1.PostgresBlueGreenUpgradeStatus{
-		AttemptID: "attempt-1", Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1},
+		AttemptID: "attempt-1", SubscriptionCreationAuthorized: new(true),
+		SubscriptionPublisher: &platformv1alpha1.BlueGreenPublisherStatus{Primary: blue.Status.CurrentPrimary, Timeline: 1}, Switchover: &platformv1alpha1.BlueGreenSwitchoverStatus{Sequence: 1},
 		Blue:  &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{APIVersion: cnpgv1.SchemeGroupVersion.String(), Kind: "Cluster", Namespace: blue.Namespace, Name: blue.Name, UID: blue.UID}},
 		Green: &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{APIVersion: cnpgv1.SchemeGroupVersion.String(), Kind: "Cluster", Namespace: green.Namespace, Name: green.Name, UID: green.UID}},
 	}
@@ -358,4 +365,57 @@ func TestRetryFenceGreenPreservesWritableBlue(t *testing.T) {
 	require.NoError(t, a.client.Get(t.Context(), client.ObjectKeyFromObject(green), green))
 	assert.True(t, accessMatches(green, status, sideGreen, fenceApplied))
 	assert.True(t, accessMatches(blue, status, sideBlue, fenceOpen))
+}
+
+func TestFenceUsesPublisherAndResourceVersionFromWriteRead(t *testing.T) {
+	for _, scenario := range []string{"promotion at the fence read", "promotion between read and update"} {
+		t.Run(scenario, func(t *testing.T) {
+			access, blue, green, databases, status, _ := accessFixture(t)
+			require.NoError(t, access.Snapshot(t.Context(), blue, green, databases, status))
+			require.NoError(t, access.PrepareControl(t.Context(), blue, green, databases, status))
+			blueKey := client.ObjectKeyFromObject(blue)
+			base := access.client.(client.WithWatch)
+			promote := func(ctx context.Context) error {
+				current := new(cnpgv1.Cluster)
+				if err := base.Get(ctx, blueKey, current); err != nil {
+					return err
+				}
+				reportTestPublisher(current, blue.Name+"-2", 2)
+				return base.Update(ctx, current)
+			}
+			attemptedFenceWrites := 0
+			atWrite := scenario == "promotion between read and update"
+			fenceClient := interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if key == blueKey && !atWrite {
+						require.NoError(t, promote(ctx))
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					attemptedFenceWrites++
+					if client.ObjectKeyFromObject(obj) == blueKey && atWrite {
+						require.NoError(t, promote(ctx))
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			access.client, access.reader = fenceClient, fenceClient
+			err := access.ApplyFence(t.Context(), blue, green, status)
+			if atWrite {
+				require.True(t, apierrors.IsConflict(err), "the exact resourceVersion must protect the fence write")
+				assert.Equal(t, 1, attemptedFenceWrites, "green must not be updated after a stale blue write")
+				require.ErrorIs(t, access.ApplyFence(t.Context(), blue, green, status), mvutypes.ErrCandidateInvalid)
+				assert.Equal(t, 1, attemptedFenceWrites)
+			} else {
+				require.ErrorIs(t, err, mvutypes.ErrCandidateInvalid)
+				assert.Zero(t, attemptedFenceWrites)
+			}
+			for _, environment := range []*cnpgv1.Cluster{blue, green} {
+				live := new(cnpgv1.Cluster)
+				require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(environment), live))
+				assert.Equal(t, environment.Spec, live.Spec)
+			}
+		})
+	}
 }

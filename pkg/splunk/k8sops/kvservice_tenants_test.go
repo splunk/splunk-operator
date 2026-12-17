@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/stretchr/testify/require"
@@ -83,7 +84,7 @@ func TestDiscoverKVServiceTenants(t *testing.T) {
 			// An unrelated ConfigMap must never influence namespace discovery.
 			unrelatedMapping := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "tenant-map", Namespace: "shared"}, Data: map[string]string{"stale": "old"}}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, unrelatedMapping).Build()
-			cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
+			cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
 			cr.Spec.Scheme = test.scheme
 			mapping, err := DiscoverKVServiceTenants(context.Background(), c, cr)
 			if test.err != "" {
@@ -114,7 +115,7 @@ func TestDiscoverKVServiceRejectsDuplicateTenants(t *testing.T) {
 		}, Annotations: map[string]string{splcommon.AnnotationKVServiceAddr: "splunk-kvs-kvservice-service.shared:8066"}}})
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}}
 	discovery, err := DiscoverKVServiceTenants(context.Background(), c, cr)
 	require.NoError(t, err)
 	require.Len(t, discovery.Blocked, 2)
@@ -127,7 +128,7 @@ func (c tenantListFailure) List(context.Context, client.ObjectList, ...client.Li
 }
 
 func TestDiscoverKVServiceDoesNotTreatReadFailureAsEmptyMembership(t *testing.T) {
-	_, err := DiscoverKVServiceTenants(context.Background(), tenantListFailure{}, &enterpriseApi.KVService{})
+	_, err := DiscoverKVServiceTenants(context.Background(), tenantListFailure{}, &servicesApi.KVService{})
 	require.ErrorContains(t, err, "namespace list unavailable")
 }
 
@@ -136,7 +137,7 @@ func TestKVServiceRuntimeConfigOwnershipAndRepair(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared", UID: "owner"}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared", UID: "owner"}}
 	mapping := map[string]string{"alpha": "tenant1"}
 	config, err := ApplyKVServiceTenantConfig(ctx, c, cr, mapping)
 	require.NoError(t, err)
@@ -161,7 +162,7 @@ func TestInvalidUnselectedAddressDoesNotSuspendOtherTenantNamespaces(t *testing.
 	selected := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant1", Labels: map[string]string{splcommon.LabelKVService: "enabled"}, Annotations: map[string]string{splcommon.AnnotationKVServiceAddr: "splunk-kvs-kvservice-service.shared:8066"}}}
 	invalid := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Labels: map[string]string{splcommon.LabelKVService: "enabled"}, Annotations: map[string]string{splcommon.AnnotationKVServiceAddr: "https://"}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(selected, invalid).Build()
-	mapping, err := DiscoverKVServiceTenants(t.Context(), c, &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}})
+	mapping, err := DiscoverKVServiceTenants(t.Context(), c, &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}})
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"tenant1": "tenant1"}, mapping.Members)
 }
@@ -172,7 +173,7 @@ func TestTenantDiscoveryMessageIncludesNamespaceAndRepair(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-one", Labels: map[string]string{splcommon.LabelKVService: "enabled", splcommon.LabelTenant: "invalid-tenant"}, Annotations: map[string]string{splcommon.AnnotationKVServiceAddr: "splunk-kvs-kvservice-service.shared:8066"}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns).Build()
-	discovery, err := DiscoverKVServiceTenants(t.Context(), c, &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}})
+	discovery, err := DiscoverKVServiceTenants(t.Context(), c, &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs", Namespace: "shared"}})
 	require.NoError(t, err)
 	require.Len(t, discovery.Blocked, 1)
 	require.Equal(t, "tenant-one", discovery.Blocked[0].Namespace)
@@ -201,7 +202,7 @@ func TestKVServiceAddressContractAcrossConsumers(t *testing.T) {
 			_, found, err := GetKVServiceSettings(t.Context(), c, &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name}}, SplunkStandalone)
 			require.Equal(t, tc.allowed, found)
 			require.Equal(t, tc.allowed, err == nil, "settings error: %v", err)
-			mapping, err := DiscoverKVServiceTenants(t.Context(), c, &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: tc.namespace}})
+			mapping, err := DiscoverKVServiceTenants(t.Context(), c, &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: tc.namespace}})
 			require.NoError(t, err)
 			mapper := KVServicePostgresMapper{Client: c}
 			requests := mapper.MapTenantNamespaceSecret(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: splcommon.GetNamespaceScopedSecretName(ns.Name)}})

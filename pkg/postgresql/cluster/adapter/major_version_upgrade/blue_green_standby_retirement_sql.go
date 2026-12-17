@@ -29,7 +29,7 @@ const controlRetireStandbySlotFunction = "cutover_retire_standby_slot"
 // cannot adopt or remove. Keep this capability separate from the existing
 // persisted helper so older attempts can still verify their access fences.
 func retireStandbySlotHelper(id cutoverIdentity, database string) cutoverHelper {
-	return cutoverHelper{controlRetireStandbySlotFunction, `DECLARE slot text := ` + quoteSQLStringLiteral(replicationSlotName(id.LogicalName, database)) + `; BEGIN
+	return cutoverHelper{controlRetireStandbySlotFunction, `DECLARE slot text := ` + quoteSQLStringLiteral(attemptReplicationSlotName(id.LogicalName, database, id.AttemptID)) + `; BEGIN
 IF session_user <> ` + quoteSQLStringLiteral(id.Role) + ` THEN RAISE EXCEPTION 'invalid cutover identity'; END IF;
 IF NOT pg_catalog.pg_is_in_recovery() THEN RETURN false; END IF;
 IF EXISTS (SELECT 1 FROM pg_catalog.pg_replication_slots WHERE database=pg_catalog.current_database() AND slot_name ~ '^pg_[0-9]+_sync_[0-9]+_[0-9]+$') THEN RETURN false; END IF;
@@ -55,7 +55,7 @@ func retireStandbySlot(ctx context.Context, conn pginfra.Conn, id cutoverIdentit
 	}
 	if !exists {
 		var localSlot bool
-		if err := queryOne(ctx, conn, &localSlot, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name=$1 AND NOT synced)`, replicationSlotName(id.LogicalName, database)); err != nil {
+		if err := queryOne(ctx, conn, &localSlot, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name=$1 AND NOT synced)`, attemptReplicationSlotName(id.LogicalName, database, id.AttemptID)); err != nil {
 			return false, err
 		}
 		if localSlot {

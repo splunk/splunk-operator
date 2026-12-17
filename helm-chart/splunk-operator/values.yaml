@@ -16,12 +16,13 @@ cert-manager:
   crds:
     enabled: true
 
-# Optional bundled PostgreSQL controllers. Enable only when not already installed.
+# CNPG remains opt-in until its controller resource budget is validated.
 cloudnative-pg:
   enabled: false
   image:
     repository: registry-1.docker.io/splunk/postgresok-cnpg
 
+# Barman remains opt-in and requires cert-manager, independently of CNPG.
 plugin-barman-cloud:
   enabled: false
   image:
@@ -30,6 +31,57 @@ plugin-barman-cloud:
   sidecarImage:
     registry: registry-1.docker.io
     repository: splunk/postgresok-plugin-barman-cloud-sidecar
+
+# Optional NACK (NATS JetStream controller), disabled by default. The SOK Helm release
+# owns the controller and its runtime permissions. Control-loop can start before
+# NATS or its credentials exist. Broker provisioning later configures each Account.
+# See docs/messaging/nack/quickstart.md.
+#
+# Enabling requires nack.namespaceOverride for the Deployment and ServiceAccount.
+# NACK watches JetStream resources across the cluster.
+# Helm manages the JetStream CRDs when crds.create is enabled and retains them on uninstall.
+nack:
+  # Enable only when this release owns the JetStream CRDs.
+  crds:
+    create: false
+  enabled: false
+  # Upstream chart setting. SOK uses cluster-wide watches whenever NACK is enabled.
+  namespaced: false
+  # Mount the named credential Secrets from the controller namespace.
+  credentialSecrets: []
+  # Set the controller's Deployment namespace when enabling NACK.
+  namespaceOverride: ""
+  useLegacyNames: false
+  jetstream:
+    image:
+      repository: natsio/jetstream-controller
+      # Tag plus digest, recorded in docs/messaging/nack/release-manifest.json.
+      tag: "0.24.0@sha256:58862daca582c990dcc7d3ca4449d2d9b194dc24e3359a9c3ca6a3320cddc77d"
+    nats:
+      # The pinned chart uses -crd-connect to allow startup without a global URL.
+      url: ""
+    controlLoop: true
+    additionalArgs: []
+  # The NACK subchart renders these rules in its controller ClusterRole.
+  rbacRules: '{{ include "splunk-operator.nackRuntimeRules" . }}'
+
+# Management access for future SOK controllers that write NACK Accounts, Streams and
+# Consumers. Separate from the NACK runtime role above and never granted to applications.
+# Kustomize (config/rbac/role.yaml) grants these unconditionally, like PostgreSQL; Helm
+# grants them only when enabled.
+messaging:
+  nackResourceAccess:
+    enabled: false
+
+# Required when PostgreSQL is enabled and cloudnative-pg.enabled is false.
+# Helm verifies this external controller before applying release resources.
+postgresql:
+  cnpgController:
+    name: ""
+    namespace: ""
+    # CNPG version declaration for custom tags/digest-only external images.
+    # Applies to controller and bootstrap; exact upstream tags need no override.
+    version: ""
 
 # Splunk Operator configurations
 splunkOperator:
@@ -162,6 +214,28 @@ splunkOperator:
   # bearer token; grant access to it by listing readers below rather than
   # disabling authentication.
   metrics:
+    # Enable to serve metrics over HTTPS. Both HTTP and HTTPS require auth.
+    # Leaving secretName empty means cert-manager will create a separate metrics cert
+    # using the existing chart Issuer.
+    tls:
+      enabled: false
+      secretName: ""
+    # Requires an installed Prometheus Operator ServiceMonitor CRD when enabled.
+    serviceMonitor:
+      enabled: false
+      # Allow HTTP scraping when TLS is disabled.
+      # Sends access token and metrics unencrypted.
+      allowInsecureHTTP: false
+      labels: {}
+      port: http-metrics
+      # Optional ConfigMap with ca.crt in the operator namespace.
+      caConfigMapName: ""
+      interval: 30s
+      scrapeTimeout: 10s
+      # File must exist inside Prometheus and be allowed by its platform policy.
+      bearerTokenFile: ""
+      # Alternatively: {credentials: {name: existing-token-secret, key: token}}
+      authorization: {}
     # In namespace mode, let this chart create cluster-scoped auth review
     # permissions. If false, an administrator must provision them separately.
     delegatedAuth:
@@ -300,9 +374,9 @@ sharedPostgres:
     tolerations: []
   images:
     postgresql:
-      "17": registry-1.docker.io/splunk/postgresok-postgresql:17.12-splunk.4-ci.e3f9db841236@sha256:60301caf5317a74aaa2d5847fcd329da9d532419e08b70aefb2794d82c1c8bce
-      "18": registry-1.docker.io/splunk/postgresok-postgresql:18.1-splunk.4-ci.e3f9db841236@sha256:70d8e6c26d459bf5ad8821b815a3a594997e0d7bca7f4e9364ede8e34a683881
-    pgbouncer: registry-1.docker.io/splunk/postgresok-pgbouncer:pgbouncer-1-26-0-splunk.4-ci.e3f9db841236@sha256:f8af01929141923be0c77ad27ce83099eff305a921717c396bf5e7817ef1c4e2
+      "17": registry-1.docker.io/splunk/postgresok-postgresql:17.12-splunk.4-ci.4591179d9060@sha256:9a82a35a8647069b0b76a97e6f412710e7ec355d9fec372c04b3c7e15f661afd
+      "18": registry-1.docker.io/splunk/postgresok-postgresql:18.7-splunk.5-ci.4591179d9060@sha256:a7b07b5ecf967140687460feef00a6c6a35f08f848247c07290fa22a100797f2
+    pgbouncer: registry-1.docker.io/splunk/postgresok-pgbouncer:pgbouncer-1-26-0-splunk.4-ci.4591179d9060@sha256:899a39062ea0e804455fdf7329afa4d5df92fb608498ac98a4c44b3755cab775
     imagePullSecrets: []
   connectionPooler:
     enabled: true
@@ -315,7 +389,8 @@ sharedPostgres:
   monitoring:
     postgresqlMetrics: true
     connectionPoolerMetrics: true
-  postgresqlConfig: {}
+  postgresqlConfig:
+    track_commit_timestamp: "on"
   pgHBA:
     - hostnossl all all 0.0.0.0/0 reject
     - hostnossl all all ::/0 reject
@@ -369,7 +444,7 @@ sharedKVService:
     # Total budget for PostgreSQL and KVService, not a separate budget per stage.
     timeoutSeconds: 900
     # Override for your Kubernetes version or an air-gapped mirror.
-    image: registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788
+    image: registry.k8s.io/kubectl:v1.37.4@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21
     imagePullSecrets: []
     # Override numeric IDs for namespace-specific policies such as OpenShift SCCs.
     securityContext:

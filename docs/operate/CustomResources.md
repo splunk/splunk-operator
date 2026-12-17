@@ -127,6 +127,18 @@ configuration parameters:
 | serviceTemplate              | [Service](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.17/#service-v1-core)                           | Template used to create Kubernetes [Services](https://kubernetes.io/docs/concepts/services-networking/service/)                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | topologySpreadConstraint     | [TopologySpreadConstraint](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)          | Template used to create Kubernetes [TopologySpreadConstraint](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)                                                                                                                                                                                                                                                                                                                                                                                    |
 
+### AWS Availability Zone
+
+SOK sets `AWS_ZONE` in managed Splunk StatefulSet containers using the Downward
+API field `metadata.labels['topology.kubernetes.io/zone']`. Kubernetes resolves
+the value from each pod's label when its container starts. If the label is
+absent or empty, `AWS_ZONE` is an empty string. The label must be present on the
+pod; SOK does not look up the node's zone or wait for the label to appear.
+
+An explicit `AWS_ZONE` entry in `spec.extraEnv` overrides this default, including
+an empty value or another `valueFrom` source. Label changes do not update the
+environment of an already running container.
+
 ### Postgres Node Sidecar
 
 Starting with Splunk Enterprise 10.6, SOK disables the Postgres node sidecar by default on all managed pods by injecting `SPLUNK_NODE_SIDECAR_POSTGRES_DISABLED=true`. No SOK-supported use case requires the sidecar on Kubernetes (DMX, SPL2, and Data Orchestrator are unsupported on CMP-K), and on 10.4+ it would otherwise silently start a database accumulating data in an unsupported configuration.
@@ -593,6 +605,7 @@ spec:
 
 SOK reads each referenced Secret and writes the users into the CR's credentials Secret (`sok-ingestorcluster-creds-<hash>`), which is mounted into the pods and appended last to `SPLUNK_DEFAULTS_URL`. splunk-ansible then creates or updates each user through the splunkd REST API after splunkd starts.
 
+- This functionality is only available starting in Splunk Version `10.8.0.1`.
 - SOK only reads the referenced Secrets. It does not add owner references to them, modify them, or delete them.
 - Changing a password, the roles, or the list of users produces a new credentials Secret, so the ingestor pods roll and pick up the change.
 - The roles in `spec.users` replace the user's roles on every pod start. Changes made outside the CR, for example in Splunk Web, are reverted the next time the pods roll.

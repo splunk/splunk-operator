@@ -63,6 +63,8 @@ func TestKVServicePackagedOperatorPermissions(t *testing.T) {
 				group = "events.k8s.io"
 			} else if resource == "namespaces" {
 				group = ""
+			} else if strings.HasPrefix(resource, "kvservices") {
+				group = "services.splunk.com"
 			} else if strings.HasPrefix(resource, "postgres") {
 				group = "platform.splunk.com"
 			}

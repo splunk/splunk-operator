@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - endpoints
   - events
   - persistentvolumeclaims
   - pods
@@ -67,6 +66,18 @@ rules:
   - update
   - watch
 - apiGroups:
+  - apps.splunk.com
+  resources:
+  - apps
+  verbs:
+  - list
+- apiGroups:
+  - apps.splunk.com
+  resources:
+  - appsources
+  verbs:
+  - get
+- apiGroups:
   - autoscaling
   resources:
   - horizontalpodautoscalers
@@ -111,13 +122,20 @@ rules:
   - list
   - watch
 - apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - enterprise.splunk.com
   resources:
   - clustermanagers
   - clustermasters
   - indexerclusters
   - ingestorclusters
-  - kvservices
   - licensemanagers
   - licensemasters
   - monitoringconsoles
@@ -140,7 +158,6 @@ rules:
   - clustermasters/finalizers
   - indexerclusters/finalizers
   - ingestorclusters/finalizers
-  - kvservices/finalizers
   - licensemanagers/finalizers
   - licensemasters/finalizers
   - monitoringconsoles/finalizers
@@ -157,7 +174,6 @@ rules:
   - clustermasters/status
   - indexerclusters/status
   - ingestorclusters/status
-  - kvservices/status
   - licensemanagers/status
   - licensemasters/status
   - monitoringconsoles/status
@@ -184,6 +200,28 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - jetstream.nats.io
+  resources:
+  - accounts
+  - consumers
+  - streams
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - jetstream.nats.io
+  resources:
+  - accounts/status
+  - consumers/status
+  - streams/status
+  verbs:
+  - get
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -277,6 +315,32 @@ rules:
   - subscriptions/status
   verbs:
   - get
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - services.splunk.com
+  resources:
+  - kvservices/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - snapshot.storage.k8s.io
   resources:

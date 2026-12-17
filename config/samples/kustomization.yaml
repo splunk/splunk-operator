@@ -14,11 +14,13 @@ resources:
 - enterprise_v4_clustermanager.yaml
 - enterprise_v4_licensemanager.yaml
 - enterprise_v4_ingestorcluster.yaml
-- enterprise_v4_kvservice.yaml
+- services_v1_kvservice.yaml
 - enterprise_v4_queue.yaml
 - enterprise_v4_objectstorage.yaml
 - enterprise_v4_noahcluster.yaml
 - platform_v1alpha1_postgresdatabase.yaml
 - platform_v1alpha1_postgresclusterclass_dev.yaml
 - platform_v1alpha1_postgrescluster_dev.yaml
+- apps_v1alpha1_appsource.yaml
+- apps_v1alpha1_app.yaml
 #+kubebuilder:scaffold:manifestskustomizesamples

@@ -11,13 +11,15 @@ resources:
 - bases/enterprise.splunk.com_searchheadclusters.yaml
 - bases/enterprise.splunk.com_standalones.yaml
 - bases/enterprise.splunk.com_ingestorclusters.yaml
-- bases/enterprise.splunk.com_kvservices.yaml
+- bases/services.splunk.com_kvservices.yaml
 - bases/enterprise.splunk.com_queues.yaml
 - bases/enterprise.splunk.com_objectstorages.yaml
 - bases/enterprise.splunk.com_noahclusters.yaml
 - bases/platform.splunk.com_postgresdatabases.yaml
 - bases/platform.splunk.com_postgresclusterclasses.yaml
 - bases/platform.splunk.com_postgresclusters.yaml
+- bases/apps.splunk.com_appsources.yaml
+- bases/apps.splunk.com_apps.yaml
 #+kubebuilder:scaffold:crdkustomizeresource
 
 

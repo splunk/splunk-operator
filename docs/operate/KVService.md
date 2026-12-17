@@ -10,6 +10,11 @@ Deployment and Service on port 8066. Before creating a KVService:
   all namespaces. Each tenant namespace needs `splunk-<namespace>-secret` with a
   non-empty `pass4SymmKey`.
 
+KVService uses `apiVersion: services.splunk.com/v1` and the namespaced CRD
+`kvservices.services.splunk.com`. Enterprise and PostgreSQL resources retain
+their own API groups. Existing development KVService manifests must use this API;
+the unreleased `enterprise.splunk.com/v4` KVService API is not served.
+
 ## Enterprise client configuration
 
 Namespace labels and an address annotation select KVService for v4 Standalone,
@@ -76,6 +81,46 @@ enablement flag to `false`:
 defaultKVStoreType = local
 postgresMigrateOnStartup = false
 ```
+
+### Inputlookup cursor default and customer override
+
+For KVService-enabled workloads other than IndexerCluster, SOK supplies this default in
+`$SPLUNK_HOME/etc/apps/100-sok/local/limits.conf`:
+
+```ini
+[inputlookup]
+inputlookup_cursor = false
+```
+
+Active inputlookup cursor state is held in memory inside one KVService pod.
+Subsequent batches must reach that same pod; ordinary multi-replica Service routing does not
+guarantee this. Streaming and prefetch settings are unchanged.
+
+Customers can override the default through the existing Enterprise CR
+`spec.defaults` field. Merge the following into any existing defaults on the
+relevant SearchHeadCluster or Standalone CR:
+
+```yaml
+spec:
+  defaults: |
+    splunk:
+      conf:
+        limits:
+          directory: /opt/splunk/etc/system/local
+          content:
+            inputlookup:
+              inputlookup_cursor: true
+```
+
+Ansible writes the explicit value to `system/local/limits.conf`, which has
+higher precedence than the managed `100-sok` default. Setting it to `false`
+explicitly is also supported. Enable cursor mode only when reliable cursor
+routing is provided. IndexerCluster does not receive this cursor override; its
+existing KVService connection settings are unchanged.
+
+Disabling KVService removes the managed cursor default while preserving customer
+`system/local` overrides. Make configuration changes through the Enterprise CR;
+do not edit the generated file or defaults ConfigMap directly.
 
 ## Configuration and health
 
@@ -233,7 +278,7 @@ A zero-downtime cutover needs a stable gateway or a separate parallel-backend de
 the KVService's hosting namespace. For example:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: services.splunk.com/v1
 kind: KVService
 metadata:
   name: kvs2
@@ -278,6 +323,18 @@ password Secret and namespace authentication key are usable. KVService initializ
 its schema independently and retries failures; an API request may also complete
 initialization. Service credentials are never used for tenant operations. Use a
 KVService image supporting independent startup and tenant-local credential retries.
+
+The system-database password is mounted read-only at
+`/var/run/kvservice/service-password/password` with mode `0440`, readable by the
+KVService pod's configured filesystem group. Only its path is passed through
+`KVSERVICE_CMPK_SERVICE_PASSWORD_FILE`; neither `KVSERVICE_DB_PASSWORD` nor
+`KVSERVICE_DB_SERVICE_PASSWORD` is injected. Tenant passwords keep their separate
+Secret-file mounts. Directory mounts allow projected Secret updates, and existing
+Secret watches and revision annotations continue to trigger managed rollouts.
+Use a KVService image with the matching CMP-K password-file support. CMP-K does
+not fall back to environment passwords when the file path is unset or invalid.
+Files do not prevent credentials from entering process memory; protect diagnostics
+and core dumps.
 
 ### Authentication-key rotation
 
@@ -350,7 +407,7 @@ errors emit Warning `Stalled`; recovery clears the condition and emits
 Operator logs identify the tenant, namespace, Secret name and underlying error for
 failed authentication reads other than a Secret not yet existing.
 
-Set `kvservice.enterprise.splunk.com/paused: "true"` to pause reconciliation.
+Set `kvservice.services.splunk.com/paused: "true"` to pause reconciliation.
 Removing it or using another value resumes reconciliation. An initially paused
 resource reports `Pending` and `Paused=True`; an existing phase is preserved.
 
@@ -364,7 +421,7 @@ omitted, the operator does not create an HPA and `spec.replicas` remains the
 manually managed replica count.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: services.splunk.com/v1
 kind: KVService
 metadata:
   name: kvservice-sample

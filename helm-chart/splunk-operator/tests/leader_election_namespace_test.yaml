@@ -1,0 +1,15 @@
+suite: leader election namespace regression
+templates:
+  - templates/rbac/leader_election_role.yaml
+  - templates/rbac/leader_election_role_binding.yaml
+release:
+  namespace: release-ns
+set:
+  namespaceOverride: operator-ns
+  splunkOperator.clusterWideAccess: true
+tests:
+  - it: places both Lease resources alongside the operator rather than the release
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: operator-ns

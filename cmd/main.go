@@ -54,12 +54,13 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	appsv1alpha1 "github.com/splunk/splunk-operator/api/apps/v1alpha1"
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	enterpriseController "github.com/splunk/splunk-operator/internal/controller/enterprise"
 	platformController "github.com/splunk/splunk-operator/internal/controller/platform"
-	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
 	pgprometheus "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/prometheus"
 	//+kubebuilder:scaffold:imports
 	//extapi "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -81,11 +82,13 @@ const webhookCertDir = "/tmp/k8s-webhook-server/serving-certs"
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApi.AddToScheme(scheme))
+	utilruntime.Must(servicesApi.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApiV3.AddToScheme(scheme))
 	utilruntime.Must(platformApi.AddToScheme(scheme))
 	utilruntime.Must(cnpgv1.AddToScheme(scheme))
 	utilruntime.Must(snapshotv1.AddToScheme(scheme))
 	utilruntime.Must(cmapi.AddToScheme(scheme))
+	utilruntime.Must(appsv1alpha1.AddToScheme(scheme))
 	//+kubebuilder:scaffold:scheme
 	//utilruntime.Must(extapi.AddToScheme(scheme))
 }
@@ -357,31 +360,8 @@ func main() {
 	}
 
 	if config.DefaultMutableFeatureGate.Enabled(config.PostgresController) {
-		identityResolver := identityadapter.NewIdentityResolver()
-		if err := mgr.Add(pgprometheus.NewFleetCollector(mgr.GetClient(), pgMetricsRecorder)); err != nil {
-			setupLog.Error(err, "unable to register PostgreSQL fleet metrics collector")
-			os.Exit(1)
-		}
-
-		if err := (&platformController.PostgresDatabaseReconciler{
-			Client:           mgr.GetClient(),
-			Scheme:           mgr.GetScheme(),
-			Recorder:         mgr.GetEventRecorderFor("postgresdatabase-controller"),
-			Metrics:          pgMetricsRecorder,
-			IdentityResolver: identityResolver,
-		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create controller", "controller", "PostgresDatabase")
-			os.Exit(1)
-		}
-
-		if err := (&platformController.PostgresClusterReconciler{
-			Client:           mgr.GetClient(),
-			Scheme:           mgr.GetScheme(),
-			Recorder:         mgr.GetEventRecorderFor("postgrescluster-controller"),
-			Metrics:          pgMetricsRecorder,
-			IdentityResolver: identityResolver,
-		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create controller", "controller", "PostgresCluster")
+		if err := platformController.SetupPostgresControllers(mgr, pgMetricsRecorder); err != nil {
+			setupLog.Error(err, "unable to register PostgreSQL controllers")
 			os.Exit(1)
 		}
 	}

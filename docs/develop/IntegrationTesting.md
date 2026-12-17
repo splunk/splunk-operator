@@ -24,8 +24,22 @@ Use the lowest level that can prove the behavior:
 | Controller envtest | Reconciliation against the envtest API server and etcd; no workload pods | `make test-integration` |
 | In-cluster E2E | A built operator, real CRDs, storage, images, and Splunk Enterprise workloads on Kubernetes | Compile with `go test -run '^$' ./test/<suite>`; execute the selected suite as described below |
 
-`make test` is the combined package and controller test set. Do not use
-in-cluster E2E to prove behavior that unit or envtest coverage can establish.
+`make test` combines API schema, package and controller tests. API tests use
+envtest to check admission, defaults and subresources, including KVService at
+`services.splunk.com/v1`. The shared `test/testenv/` framework registers this API
+alongside the Enterprise and PostgreSQL APIs. Do not use in-cluster E2E to prove
+behavior that unit or envtest coverage can establish.
+
+### Rendered operator RBAC
+
+`make test-rbac-authorization` renders the default namespace-scoped and
+cluster-scoped installs with both Helm and Kustomize. Each profile uses its own
+local envtest API server to check selected permissions for the rendered
+operator ServiceAccount, including cross-namespace Secret GET and all-namespace
+Secret LIST. The target requires Helm and jq and uses the repository's locked
+chart dependencies, Kustomize and envtest assets. The `helm-chart-tests` CI job
+runs this target. Controller denial and recovery specs run with
+`make test-integration`.
 
 ### Shared PostgreSQL Helm lifecycle
 
@@ -83,7 +97,7 @@ Pooler pods. Synthetic unit/envtest fixture images
 are intentionally not published and must never be used for live tests.
 
 EKS and Kraken PostgreSQL CI resolve these inputs from the checked-in
-[public release catalog](../postgresql/releases/postgresok-2026-11-27/release-manifest.json)
+[public release catalog](../postgresql/releases/postgresok-2026-12-03/release-manifest.json)
 before provisioning. `POSTGRES_RELEASE_MANIFEST` selects another reviewed catalog;
 explicit `TEST_PG*_IMAGE` variables override workload defaults. The shared CI
 helper verifies the public CNPG chart's archive checksum and installs it with the
@@ -99,7 +113,7 @@ API from completed Pods owned by the client Job. Namespace teardown removes succ
 Jobs; failure preservation keeps them for diagnostics. Cluster/database Delete
 specs check published child resources and cluster PVC removal before teardown.
 
-`CLUSTER_PROVIDER` controls shell provider defaults; `TEST_CLUSTER_PLATFORM` selects cluster setup and Go test provider behavior. Kraken sets both to `kraken`.
+`CLUSTER_PROVIDER` controls shell provider defaults; `TEST_CLUSTER_PLATFORM` selects cluster setup and Go test provider behavior. Kraken is an internal CI infrastructure provider; references to it in test labels and CI describe internal test environments.
 
 ## Nightly artifact inputs in CI
 
@@ -131,6 +145,14 @@ relying on a copied inventory.
 Declarative E2E scenarios live in `kuttl/tests/` and use
 [KUTTL](https://kuttl.dev/). They primarily validate Helm and Splunk Validated
 Architecture scenarios.
+
+General Enterprise, SVA, upgrade and UF Helm cases use the published chart defaults,
+which leave bundled CNPG and Barman disabled. Successive releases therefore do not
+compete for retained cluster-scoped backend CRDs. The isolated
+`kuttl/kuttl-test-helm-postgresql.yaml` suite explicitly enables both dependencies
+on a fresh disposable cluster; run it separately from the general Helm cases.
+Focused rendering regressions cover default-off behavior, explicit opt-ins and
+retained CRD ownership for both the Operator and Enterprise charts.
 
 ---
 
@@ -1031,7 +1053,7 @@ kubectl get all,pvc --all-namespaces -o json | \
 | `SPLUNK_OPERATOR_IMAGE` | `splunk/splunk-operator:latest` | Operator image used in tests |
 | `SPLUNK_ENTERPRISE_IMAGE` | `splunk/splunk:latest` | Splunk Enterprise image |
 | `CLUSTER_PROVIDER` | `eks` | Cluster type: `kind`, `eks`, `azure`, `gcp` |
-| `PRIVATE_REGISTRY` | `localhost:5000` (kind) | Registry the cluster pulls images from |
+| `PRIVATE_REGISTRY` | Provider registry, or `localhost:5000` for kind | Registry the cluster pulls images from. `test/env.sh` resolves it from the provider settings when unset. |
 | `DEPLOYMENT_TYPE` | `manifest` | `manifest` or `helm` |
 
 ### Test Selection
@@ -1046,6 +1068,8 @@ kubectl get all,pvc --all-namespaces -o json | \
 ### Cloud Provider Credentials
 
 Cloud provider variables below are used to create Kubernetes Secrets in each test namespace for SmartStore, App Framework, and index tests. In CI, these are populated from repository secrets. For local runs, export them in your shell or source them from a `.env` file.
+
+Disposable EKS, GKE, and AKS test clusters use the Kubernetes minor defaults in `test/env.sh`. CI can override each provider independently with `PIPELINE_EKS_CLUSTER_K8_VERSION`, `PIPELINE_GKE_CLUSTER_K8_VERSION`, or `PIPELINE_AKS_CLUSTER_K8_VERSION`.
 
 Credential validation runs whenever a `TestCaseEnv` is created with `CLUSTER_PROVIDER=eks`, `azure`, or `gcp`, regardless of which test suite is running. This means that even a smoke suite fails during setup when its selected cloud provider's required credentials are missing. Tests using `CLUSTER_PROVIDER=kind` (or another non-cloud provider) do not create these cloud Secrets and can leave the variables unset.
 

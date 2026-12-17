@@ -43,7 +43,7 @@ SELECT oid,subowner,subenabled,subslotname,subpublications INTO sub FROM pg_cata
 WHERE subname=` + quoteSQLStringLiteral(subscriptionName(id.LogicalName, database)) + ` AND subdbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database());
 IF NOT FOUND THEN RETURN true; END IF;
 IF sub.subowner<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='postgres') OR
- (sub.subslotname IS NOT NULL AND sub.subslotname<>` + quoteSQLStringLiteral(replicationSlotName(id.LogicalName, database)) + `) OR
+ (sub.subslotname IS NOT NULL AND sub.subslotname<>` + quoteSQLStringLiteral(attemptReplicationSlotName(id.LogicalName, database, id.AttemptID)) + `) OR
  sub.subpublications<>ARRAY[` + quoteSQLStringLiteral(publicationName(id.LogicalName, database)) + `]::text[] THEN RAISE EXCEPTION 'subscription identity changed'; END IF;
 IF sub.subenabled THEN EXECUTE ` + quoteSQLStringLiteral("ALTER SUBSCRIPTION "+pginfra.QuoteIdentifier(subscriptionName(id.LogicalName, database))+" DISABLE") + `; RETURN false; END IF;
 IF EXISTS (SELECT 1 FROM pg_catalog.pg_stat_subscription WHERE subid=sub.oid AND pid IS NOT NULL) THEN RETURN false; END IF;

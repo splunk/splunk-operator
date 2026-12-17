@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
@@ -91,22 +92,50 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 		return nil, fmt.Errorf("%w: blue/green candidate wiring is incomplete", mvutypes.ErrUpgradeFlowFailed)
 	}
 	status := previousBlueGreenStatus(intent)
+	// A retry retains its candidate identity and data progress, but must earn
+	// fresh availability and endpoint receipts before publishing them again.
+	if status != nil {
+		status.CandidateEndpoints = nil
+		if status.Green != nil {
+			status.Green.AvailableAt = nil
+		}
+	}
 	if status == nil || status.AttemptID != intent.AttemptID || status.SourcePreparation == nil ||
 		status.SourcePreparation.CompletedAt == nil || status.Blue == nil ||
 		status.Blue.Ref.Name == "" || status.SourceConfigurationFingerprint == nil {
 		return status, fmt.Errorf("%w: completed blue/green source preparation is required before creating green", mvutypes.ErrUpgradeFlowFailed)
 	}
-	source := &cnpgv1.Cluster{}
-	sourceKey := types.NamespacedName{Namespace: status.Blue.Ref.Namespace, Name: status.Blue.Ref.Name}
-	if sourceKey.Namespace == "" {
-		sourceKey.Namespace = p.key.Namespace
+	source, err := p.readPreparedSource(ctx, status.Blue.Ref)
+	if err != nil {
+		return status, err
 	}
-	if err := p.client.Get(ctx, sourceKey, source); err != nil {
-		return status, fmt.Errorf("reading prepared blue CNPG Cluster: %w", err)
+
+	candidate := new(cnpgv1.Cluster)
+	candidateKey := types.NamespacedName{Namespace: p.key.Namespace, Name: candidateClusterName(p.key.Name, intent.AttemptID)}
+	err = p.client.Get(ctx, candidateKey, candidate)
+	candidateExists := err == nil
+	// A missing authorization on an old attempt cannot prove replication
+	// never started. It must already have a publisher binding to continue.
+	creationAuthorized := status.SubscriptionCreationAuthorized == nil || *status.SubscriptionCreationAuthorized
+	switch {
+	case err == nil:
+		if err := p.validateCandidateIdentity(candidate, status); err != nil {
+			return status, err
+		}
+		if creationAuthorized {
+			if err := verifySourcePublisher(source, status); err != nil {
+				return status, err
+			}
+			if err := recordedReplicationFailure(status); err != nil {
+				return status, err
+			}
+		}
+	case !apierrors.IsNotFound(err):
+		return status, fmt.Errorf("reading green CNPG Cluster: %w", err)
+	case status.Green != nil || creationAuthorized:
+		return status, fmt.Errorf("%w: recorded green CNPG Cluster %q is missing", mvutypes.ErrCandidateInvalid, candidateKey.Name)
 	}
-	if status.Blue.Ref.UID != "" && source.UID != status.Blue.Ref.UID {
-		return status, fmt.Errorf("%w: prepared blue CNPG Cluster UID changed", mvutypes.ErrCandidateInvalid)
-	}
+
 	databases, err := listManagedDatabases(ctx, p.client, p.key)
 	if err != nil {
 		return status, err
@@ -134,23 +163,13 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 		}
 	}
 
-	candidate := &cnpgv1.Cluster{}
-	err = p.client.Get(ctx, client.ObjectKeyFromObject(desired), candidate)
-	if apierrors.IsNotFound(err) {
+	if !candidateExists {
 		if err := p.client.Create(ctx, desired); err != nil {
 			return status, fmt.Errorf("creating green CNPG Cluster: %w", err)
 		}
 		candidate = desired
-	} else if err != nil {
-		return status, fmt.Errorf("reading green CNPG Cluster: %w", err)
-	} else if err := p.validateCandidate(candidate, desired, source, intent.AttemptID); err != nil {
+	} else if err := p.validateCandidate(candidate, desired, source); err != nil {
 		return status, err
-	}
-
-	if status.Green != nil && (status.Green.Ref.Name != candidate.Name ||
-		status.Green.Ref.Namespace != candidate.Namespace ||
-		(status.Green.Ref.UID != "" && status.Green.Ref.UID != candidate.UID)) {
-		return status, fmt.Errorf("%w: recorded green CNPG Cluster does not match this attempt", mvutypes.ErrCandidateInvalid)
 	}
 	status.Green = &platformv1alpha1.BlueGreenEnvironmentStatus{
 		Ref: corev1.ObjectReference{
@@ -166,9 +185,23 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	if err := p.verifier.VerifyAndGuard(ctx, candidate, databases, status); err != nil {
 		return status, err
 	}
-	if status.SubscriptionCreationAuthorized != nil && !*status.SubscriptionCreationAuthorized {
+	// Schema and guard verification can overlap a CNPG promotion. Refresh
+	// blue at the boundary that binds or starts replication.
+	publisherSource, err := p.readPreparedSource(ctx, status.Blue.Ref)
+	if err != nil {
+		return status, err
+	}
+	if !creationAuthorized {
+		publisher, err := observeSourcePublisher(publisherSource)
+		if err != nil {
+			return status, err
+		}
+		status.SubscriptionPublisher = &publisher
 		status.SubscriptionCreationAuthorized = new(true)
 		return status, fmt.Errorf("%w: recording subscription creation authorization", mvutypes.ErrUpgradeFlowPending)
+	}
+	if err := verifySourcePublisher(publisherSource, status); err != nil {
+		return status, err
 	}
 	subscriptionsReady, err := p.reconcileSubscriptions(ctx, candidate, databases, intent.AttemptID, status)
 	if err != nil {
@@ -184,21 +217,121 @@ func (p *BlueGreenCandidatePreparer) PrepareCandidate(ctx context.Context, inten
 	if !topologyReady {
 		return status, fmt.Errorf("%w: waiting for green candidate topology to scale", mvutypes.ErrUpgradeFlowPending)
 	}
-	endpointsReady, err := p.reconcileCandidateEndpoints(ctx, source, candidate, intent.AttemptID, status)
+	// Discovery can create Poolers, but its endpoint facts remain private until
+	// replication and the final shared endpoint proof both succeed.
+	endpointsReady, err := p.reconcileCandidateEndpoints(ctx, source, candidate, intent.AttemptID, status.DeepCopy())
 	if err != nil {
 		return status, err
 	}
 	if !endpointsReady {
 		return status, fmt.Errorf("%w: waiting for green candidate endpoints", mvutypes.ErrUpgradeFlowPending)
 	}
-	replicationReady, err := p.verifier.VerifyReplication(ctx, source, candidate, databases, status)
-	if err != nil {
+	if err := p.verifyCandidateReplication(ctx, publisherSource, candidate, databases, status); err != nil {
 		return status, err
 	}
-	if !replicationReady {
-		return status, fmt.Errorf("%w: waiting for green initial-copy and logical-slot verification", mvutypes.ErrUpgradeFlowPending)
+	return status, p.revalidateCandidateReadiness(ctx, source, candidate, desired, intent.AttemptID, status)
+}
+
+func (p *BlueGreenCandidatePreparer) verifyCandidateReplication(ctx context.Context, source, candidate *cnpgv1.Cluster, databases []declaredDatabase, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	ready, err := p.verifier.VerifyReplication(ctx, source, candidate, databases, status)
+	readSource := func(ctx context.Context) (*cnpgv1.Cluster, error) {
+		return p.readPreparedSource(ctx, status.Blue.Ref)
 	}
-	return status, nil
+	if err != nil {
+		return classifyReplicationIntegrityFailure(ctx, status, err, readSource)
+	}
+	if !ready {
+		return fmt.Errorf("%w: waiting for green initial-copy and logical-slot verification", mvutypes.ErrUpgradeFlowPending)
+	}
+	return refreshSourcePublisher(ctx, status, readSource)
+}
+
+// A replication integrity failure stays actionable while the operator is
+// waiting for a consistent publisher report, including across restarts.
+func recordedReplicationFailure(status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	for _, database := range status.DatabaseReplication {
+		if database.Failure != nil {
+			return fmt.Errorf("%w: %s", mvutypes.ErrCandidateInvalid, *database.Failure)
+		}
+	}
+	return nil
+}
+
+func (p *BlueGreenCandidatePreparer) readPreparedSource(ctx context.Context, reference corev1.ObjectReference) (*cnpgv1.Cluster, error) {
+	source := new(cnpgv1.Cluster)
+	key := types.NamespacedName{Namespace: reference.Namespace, Name: reference.Name}
+	if key.Namespace == "" {
+		key.Namespace = p.key.Namespace
+	}
+	if err := p.client.Get(ctx, key, source); err != nil {
+		return nil, fmt.Errorf("reading prepared blue CNPG Cluster: %w", err)
+	}
+	if source.DeletionTimestamp != nil || reference.UID != "" && source.UID != reference.UID {
+		return nil, fmt.Errorf("%w: prepared blue CNPG Cluster was replaced or is deleting", mvutypes.ErrCandidateInvalid)
+	}
+	return source, nil
+}
+
+func (p *BlueGreenCandidatePreparer) validateCandidateIdentity(candidate *cnpgv1.Cluster, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	if candidate.DeletionTimestamp != nil || candidate.Labels[blueGreenAttemptLabel] != status.AttemptID || !metav1.IsControlledBy(candidate, p.cluster) {
+		return fmt.Errorf("%w: green CNPG Cluster %q is deleting or belongs to another attempt", mvutypes.ErrCandidateInvalid, candidate.Name)
+	}
+	if status.Green != nil && (status.Green.Ref.Name != candidate.Name ||
+		status.Green.Ref.Namespace != candidate.Namespace ||
+		(status.Green.Ref.UID != "" && status.Green.Ref.UID != candidate.UID)) {
+		return fmt.Errorf("%w: recorded green CNPG Cluster does not match this attempt", mvutypes.ErrCandidateInvalid)
+	}
+	return nil
+}
+
+// Replication can wait while Kubernetes resources change. Refresh green's
+// complete proof before its readiness can authorize a switchover.
+func (p *BlueGreenCandidatePreparer) revalidateCandidateReadiness(ctx context.Context, source, candidate, desired *cnpgv1.Cluster, attemptID string, status *platformv1alpha1.PostgresBlueGreenUpgradeStatus) error {
+	fresh := &cnpgv1.Cluster{}
+	if err := p.client.Get(ctx, client.ObjectKeyFromObject(candidate), fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: green CNPG Cluster disappeared during replication verification", mvutypes.ErrUpgradeFlowPending)
+		}
+		return fmt.Errorf("refreshing green CNPG Cluster after replication verification: %w", err)
+	}
+	if fresh.UID != candidate.UID {
+		return fmt.Errorf("%w: green CNPG Cluster UID changed during replication verification", mvutypes.ErrCandidateInvalid)
+	}
+	if fresh.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: green CNPG Cluster is terminating", mvutypes.ErrUpgradeFlowPending)
+	}
+	if err := p.validateCandidateIdentity(fresh, status); err != nil {
+		return err
+	}
+	if err := p.validateCandidate(fresh, desired, source); err != nil {
+		return err
+	}
+	ready, err := p.reconcileCandidateTopology(ctx, fresh, source)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: green topology changed during replication verification", mvutypes.ErrUpgradeFlowPending)
+	}
+	if _, _, err := healthyInstancePods(ctx, p.client, fresh); err != nil {
+		return err
+	}
+	validated := status.DeepCopy()
+	ready, err = p.reconcileCandidateEndpoints(ctx, source, fresh, attemptID, validated)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return fmt.Errorf("%w: green endpoints changed during replication verification", mvutypes.ErrUpgradeFlowPending)
+	}
+	// Preparation must prove the same Service routing and Pooler topology that
+	// cutover requires before publishing the refreshed availability receipt.
+	if _, _, err := (&EndpointProofResolver{Reader: p.client}).ResolveGreen(ctx, p.cluster, validated); err != nil {
+		return fmt.Errorf("%w: green endpoints changed during replication verification: %w", mvutypes.ErrUpgradeFlowPending, err)
+	}
+	status.Green.AvailableAt = validated.Green.AvailableAt
+	status.CandidateEndpoints = validated.CandidateEndpoints
+	return nil
 }
 
 // verifyFrozenSource is read-only. The source remains production while green
@@ -381,10 +514,7 @@ func candidatePublisherShadowSQL(role string) string {
 	return "CREATE ROLE " + pginfra.QuoteIdentifier(role) + " NOLOGIN NOREPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT CONNECTION LIMIT -1 PASSWORD NULL"
 }
 
-func (p *BlueGreenCandidatePreparer) validateCandidate(candidate, desired, source *cnpgv1.Cluster, attemptID string) error {
-	if candidate.Labels[blueGreenAttemptLabel] != attemptID || !metav1.IsControlledBy(candidate, p.cluster) {
-		return fmt.Errorf("%w: green CNPG Cluster %s belongs to another attempt", mvutypes.ErrCandidateInvalid, candidate.Name)
-	}
+func (p *BlueGreenCandidatePreparer) validateCandidate(candidate, desired, source *cnpgv1.Cluster) error {
 	if candidate.Spec.Instances != 1 && candidate.Spec.Instances != p.plan.TargetInstances {
 		return fmt.Errorf("%w: green CNPG Cluster %s has unexpected topology", mvutypes.ErrCandidateInvalid, candidate.Name)
 	}
@@ -440,6 +570,9 @@ func (p *BlueGreenCandidatePreparer) reconcileCandidateEndpoints(ctx context.Con
 			return false, nil
 		}
 		return false, fmt.Errorf("reading green direct Service: %w", err)
+	}
+	if direct.DeletionTimestamp != nil {
+		return false, nil
 	}
 	endpoints := &platformv1alpha1.BlueGreenCandidateEndpointsStatus{DirectService: serviceReference(direct)}
 	poolerReady, poolerService, err := p.reconcileCandidatePoolers(ctx, source, candidate, attemptID)
@@ -607,7 +740,7 @@ func (p *BlueGreenCandidatePreparer) buildCandidateSubscription(candidateName, d
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: p.key.Namespace, Labels: map[string]string{blueGreenAttemptLabel: attemptID}, OwnerReferences: p.ownerReferences()},
 		Spec: cnpgv1.SubscriptionSpec{
 			ClusterRef: candidateRef(candidateName), Name: name, DBName: databaseName,
-			Parameters:      map[string]string{"copy_data": "true", "create_slot": "true", "enabled": "true", "failover": "true", "slot_name": replicationSlotName(p.key.Name, databaseName)},
+			Parameters:      map[string]string{"copy_data": "true", "create_slot": "true", "enabled": "true", "failover": "true", "slot_name": attemptReplicationSlotName(p.key.Name, databaseName, attemptID)},
 			PublicationName: publicationName(p.key.Name, databaseName), PublicationDBName: databaseName,
 			ExternalClusterName: candidateSourceExternalClusterName, ReclaimPolicy: cnpgv1.SubscriptionReclaimDelete,
 		},
@@ -731,7 +864,12 @@ func subscriptionName(clusterName, databaseName string) string {
 
 // PostgreSQL slot names have a stricter alphabet than Kubernetes object and
 // quoted SQL subscription names. Keep their identities separate.
-func replicationSlotName(clusterName, databaseName string) string {
-	digest := sha256.Sum256([]byte(clusterName + "/" + databaseName))
+func attemptReplicationSlotName(clusterName, databaseName string, attempt string) string {
+	identity := clusterName + "/" + databaseName
+	// Persisted older attempt IDs retain their original SQL/helper contracts.
+	if strings.HasPrefix(attempt, attemptSlotPrefix) {
+		identity += "/" + attempt
+	}
+	digest := sha256.Sum256([]byte(identity))
 	return fmt.Sprintf("sok_bg_%x", digest[:12])
 }

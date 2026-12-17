@@ -1,0 +1,37 @@
+{{- $gw := .Values.otelGateway | default dict -}}
+{{- $k8s := $gw.k8sattributes | default dict -}}
+{{- if and ($gw.enabled | default false) ($k8s.enabled | default false) }}
+# Namespaced (not cluster-wide) read access so the k8sattributes processor can resolve pod
+# metadata for workloads in the tenant namespace. replicasets is needed to derive
+# k8s.deployment.name from a pod's owner chain.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+  namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+  labels:
+    {{- include "splunk-enterprise.otelGateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+  namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+  labels:
+    {{- include "splunk-enterprise.otelGateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "splunk-enterprise.otelGateway.name" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "splunk-enterprise.otelGateway.name" . }}
+    namespace: {{ include "splunk-enterprise.otelGateway.namespace" . }}
+{{- end }}

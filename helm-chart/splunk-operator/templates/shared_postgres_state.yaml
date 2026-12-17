@@ -1,5 +1,6 @@
 {{/* Keep opt-in state in the release namespace, independent of namespaceOverride. */}}
-{{- if .Values.sharedPostgres.enabled }}
+{{- $cfg := .Values.sharedPostgres | default dict -}}
+{{- if $cfg.enabled }}
 apiVersion: v1
 kind: Secret
 metadata:

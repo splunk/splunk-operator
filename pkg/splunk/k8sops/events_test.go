@@ -21,6 +21,7 @@ import (
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,7 +43,8 @@ func TestK8EventPublisherWithEventsRecorder(t *testing.T) {
 	require.NoError(t, broadcaster.StartRecordingToSinkWithContext(ctx))
 	scheme := runtime.NewScheme()
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
-	cr := &enterpriseApi.KVService{
+	require.NoError(t, servicesApi.AddToScheme(scheme))
+	cr := &servicesApi.KVService{
 		ObjectMeta: metav1.ObjectMeta{Name: "kvservice", Namespace: "test", UID: types.UID("kvservice-uid")},
 	}
 	recorder := broadcaster.NewRecorder(scheme, "kvservice-controller")

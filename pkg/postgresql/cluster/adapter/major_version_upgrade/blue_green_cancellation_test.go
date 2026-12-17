@@ -354,6 +354,7 @@ func TestCancellationDuringOpenWindowCompletesThroughPriorityRecovery(t *testing
 type rejectingCancellationStatusClient struct {
 	client.Client
 	reject   bool
+	slotLoss bool
 	failures int
 }
 
@@ -383,13 +384,43 @@ func (w rejectingCancellationStatusWriter) Update(ctx context.Context, object cl
 func (c *rejectingCancellationStatusClient) rejectReceipt(object client.Object) error {
 	if parent, ok := object.(*platformv1alpha1.PostgresCluster); ok && c.reject {
 		for _, entry := range parent.Status.PostgresMajorUpgradeStatus {
-			if entry.BlueGreen != nil && entry.BlueGreen.Gates != nil && entry.BlueGreen.Gates.Cancellation != nil && entry.BlueGreen.Gates.Cancellation.GreenReplicationRemovedAt != nil {
+			if entry.BlueGreen == nil || entry.BlueGreen.Gates == nil || entry.BlueGreen.Gates.Cancellation == nil {
+				continue
+			}
+			cancellation := entry.BlueGreen.Gates.Cancellation
+			if c.slotLoss && cancellation.ReplicationRemovedAt != nil || !c.slotLoss && cancellation.GreenReplicationRemovedAt != nil {
 				c.failures++
 				return errors.New("receipt status write failed")
 			}
 		}
 	}
 	return nil
+}
+
+func TestCancellationResumesAfterLostSlotReceipt(t *testing.T) {
+	f, rc, source, _, _ := cancellationOrchestrationFixture(t, subscriptionSQLFunc(func(context.Context, *cnpgv1.Cluster, *platformv1alpha1.PostgresBlueGreenUpgradeStatus) (bool, error) {
+		return true, nil
+	}))
+	writer := &rejectingCancellationStatusClient{Client: f.runtime.client, reject: true, slotLoss: true}
+	f.runtime.client, rc.Client = writer, writer
+	reconcile := func() {
+		_, _ = clustercore.PostgresClusterService(t.Context(), rc, ctrl.Request{NamespacedName: f.runtime.key}, nil, nil, nil, nil)
+	}
+	for range 12 {
+		reconcile()
+		if writer.failures > 0 {
+			break
+		}
+	}
+	require.Positive(t, writer.failures)
+	assert.Nil(t, f.status().Gates.Cancellation.ReplicationRemovedAt)
+	assert.Empty(t, source.roleCalls, "a lost slot receipt must preserve credentials")
+	writer.reject = false
+	for range 8 {
+		reconcile()
+	}
+	require.NotNil(t, f.status().Gates.Cancellation.CompletedAt)
+	assert.NotEmpty(t, source.roleCalls)
 }
 
 func TestCancellationSubscriberProofMustPersistBeforeSourceEffects(t *testing.T) {

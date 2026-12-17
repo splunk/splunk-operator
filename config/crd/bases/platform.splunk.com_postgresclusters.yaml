@@ -609,6 +609,58 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              blueGreenReadiness:
+                description: |-
+                  BlueGreenReadiness is an expiring advisory observation for the next supported major.
+                  It does not authorize an upgrade or change operational readiness.
+                properties:
+                  lastCheckedAt:
+                    description: |-
+                      LastCheckedAt is the last completed attempt, including unavailable observations.
+                      Input invalidation does not advance this timestamp.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is a bounded explanation and never includes
+                      raw transport errors or credentials.
+                    maxLength: 1024
+                    type: string
+                  observedGeneration:
+                    description: ObservedGeneration is the parent generation inspected.
+                    format: int64
+                    type: integer
+                  observedProvisionerUID:
+                    description: ObservedProvisionerUID binds the observation to the
+                      actual provider inspected.
+                    type: string
+                  reason:
+                    description: Reason is a stable, safe explanation of the observation.
+                    maxLength: 128
+                    type: string
+                  sourceVersion:
+                    description: SourceVersion is the observed authoritative PostgreSQL
+                      major.
+                    type: string
+                  state:
+                    description: State is the result of the completed observation,
+                      subject to expiry and receipts.
+                    enum:
+                    - Ready
+                    - NotReady
+                    - Unknown
+                    type: string
+                  targetVersion:
+                    description: TargetVersion is the next operator-supported major,
+                      independent of image mappings.
+                    type: string
+                  validUntil:
+                    description: ValidUntil is the expiry of this observation and
+                      can precede the next due attempt.
+                    format: date-time
+                    type: string
+                required:
+                - state
+                type: object
               conditions:
                 description: Conditions represent the latest available observations
                   of the PostgresCluster's state.
@@ -2125,6 +2177,22 @@ spec:
                             SubscriptionCreationAuthorized is false for new attempts until a status
                             write authorizes creating subscriptions. Omission identifies legacy attempts.
                           type: boolean
+                        subscriptionPublisher:
+                          description: |-
+                            SubscriptionPublisher identifies the blue primary and timeline authorized
+                            to seed this attempt's logical subscriptions. It is recorded together with
+                            SubscriptionCreationAuthorized and is immutable for the attempt.
+                          properties:
+                            primary:
+                              minLength: 1
+                              type: string
+                            timeline:
+                              minimum: 1
+                              type: integer
+                          required:
+                          - primary
+                          - timeline
+                          type: object
                         switchover:
                           description: Switchover records the latched timeout and
                             the durable handoff milestones.
@@ -3276,6 +3344,58 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              blueGreenReadiness:
+                description: |-
+                  BlueGreenReadiness is an expiring advisory observation for the next supported major.
+                  It does not authorize an upgrade or change operational readiness.
+                properties:
+                  lastCheckedAt:
+                    description: |-
+                      LastCheckedAt is the last completed attempt, including unavailable observations.
+                      Input invalidation does not advance this timestamp.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is a bounded explanation and never includes
+                      raw transport errors or credentials.
+                    maxLength: 1024
+                    type: string
+                  observedGeneration:
+                    description: ObservedGeneration is the parent generation inspected.
+                    format: int64
+                    type: integer
+                  observedProvisionerUID:
+                    description: ObservedProvisionerUID binds the observation to the
+                      actual provider inspected.
+                    type: string
+                  reason:
+                    description: Reason is a stable, safe explanation of the observation.
+                    maxLength: 128
+                    type: string
+                  sourceVersion:
+                    description: SourceVersion is the observed authoritative PostgreSQL
+                      major.
+                    type: string
+                  state:
+                    description: State is the result of the completed observation,
+                      subject to expiry and receipts.
+                    enum:
+                    - Ready
+                    - NotReady
+                    - Unknown
+                    type: string
+                  targetVersion:
+                    description: TargetVersion is the next operator-supported major,
+                      independent of image mappings.
+                    type: string
+                  validUntil:
+                    description: ValidUntil is the expiry of this observation and
+                      can precede the next due attempt.
+                    format: date-time
+                    type: string
+                required:
+                - state
+                type: object
               conditions:
                 description: Conditions represent the latest available observations
                   of the PostgresCluster's state.
@@ -4792,6 +4912,22 @@ spec:
                             SubscriptionCreationAuthorized is false for new attempts until a status
                             write authorizes creating subscriptions. Omission identifies legacy attempts.
                           type: boolean
+                        subscriptionPublisher:
+                          description: |-
+                            SubscriptionPublisher identifies the blue primary and timeline authorized
+                            to seed this attempt's logical subscriptions. It is recorded together with
+                            SubscriptionCreationAuthorized and is immutable for the attempt.
+                          properties:
+                            primary:
+                              minLength: 1
+                              type: string
+                            timeline:
+                              minimum: 1
+                              type: integer
+                          required:
+                          - primary
+                          - timeline
+                          type: object
                         switchover:
                           description: Switchover records the latched timeout and
                             the durable handoff milestones.

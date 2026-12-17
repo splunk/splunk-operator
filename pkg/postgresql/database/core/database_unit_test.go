@@ -1314,6 +1314,50 @@ func TestSetStatus(t *testing.T) {
 	assert.Equal(t, postgresDB.Status.Conditions, got.Status.Conditions)
 }
 
+func TestSuccessfulIntermediateChecksPreserveOnlyCurrentGenerationReadiness(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		change    func(*platformv1alpha1.PostgresDatabase)
+		condition metav1.ConditionStatus
+		phase     reconcileDBPhases
+		wantReady bool
+	}{
+		{name: "successful revalidation", condition: metav1.ConditionTrue, phase: provisioningDBPhase, wantReady: true},
+		{name: "real blocker", condition: metav1.ConditionFalse, phase: provisioningDBPhase},
+		{name: "unknown health", condition: metav1.ConditionUnknown, phase: provisioningDBPhase},
+		{name: "pending", condition: metav1.ConditionTrue, phase: pendingDBPhase},
+		{name: "failed", condition: metav1.ConditionFalse, phase: failedDBPhase},
+		{name: "new generation", change: func(db *platformv1alpha1.PostgresDatabase) { db.Generation++ }, condition: metav1.ConditionTrue, phase: provisioningDBPhase},
+		{name: "missing observed generation", change: func(db *platformv1alpha1.PostgresDatabase) { db.Status.ObservedGeneration = nil }, condition: metav1.ConditionTrue, phase: provisioningDBPhase},
+		{name: "stale Ready condition", change: func(db *platformv1alpha1.PostgresDatabase) {
+			meta.FindStatusCondition(db.Status.Conditions, string(readyCondition)).ObservedGeneration--
+		}, condition: metav1.ConditionTrue, phase: provisioningDBPhase},
+		{name: "missing Ready condition", change: func(db *platformv1alpha1.PostgresDatabase) { db.Status.Conditions = nil }, condition: metav1.ConditionTrue, phase: provisioningDBPhase},
+		{name: "false Ready condition", change: func(db *platformv1alpha1.PostgresDatabase) {
+			meta.FindStatusCondition(db.Status.Conditions, string(readyCondition)).Status = metav1.ConditionFalse
+		}, condition: metav1.ConditionTrue, phase: provisioningDBPhase},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := &platformv1alpha1.PostgresDatabase{Generation: 3}
+			applyStatus(db, privilegesReady, metav1.ConditionTrue, reasonPrivilegesGranted, "granted", readyDBPhase)
+			if test.change != nil {
+				test.change(db)
+			}
+			applyStatus(db, clusterReady, test.condition, reasonClusterAvailable, "observed", test.phase)
+			ready := meta.FindStatusCondition(db.Status.Conditions, string(readyCondition))
+			require.NotNil(t, ready)
+			assert.Equal(t, test.wantReady, ready.Status == metav1.ConditionTrue)
+			assert.Equal(t, db.Generation, ready.ObservedGeneration)
+			if !test.wantReady {
+				// A later successful step cannot resurrect the old generation or
+				// hide the blocker; only the full pass may certify Ready again.
+				applyStatus(db, secretsReady, metav1.ConditionTrue, reasonSecretsCreated, "observed", provisioningDBPhase)
+				assert.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(db.Status.Conditions, string(readyCondition)).Status)
+			}
+		})
+	}
+}
+
 func TestSetStatusReadyConditionPerPhase(t *testing.T) {
 	scheme := testScheme(t)
 	testCases := []struct {
@@ -2015,7 +2059,7 @@ func TestPersistDatabaseBootstrapCompletionMarksOnlyNewEntries(t *testing.T) {
 			{Name: "newdb", AllowConnections: new(false)},
 		}},
 		Status: platformv1alpha1.PostgresDatabaseStatus{
-			Phase: &phase,
+			Phase: &phase, ObservedGeneration: new(int64(3)),
 			Databases: []platformv1alpha1.DatabaseInfo{
 				{Name: "established", Ready: true, DatabaseRef: &corev1.LocalObjectReference{Name: "primary-established"}},
 				{Name: "newdb", Ready: true},
@@ -3714,7 +3758,7 @@ func TestPopulateDatabaseStatus(t *testing.T) {
 // TestPersistDatabaseMessages verifies the message overlay: a database named in reasons is
 // marked not-ready with its message, one absent from the map is cleared and restored to ready,
 // and Roles and the bootstrap identity are never touched.
-func TestPersistDatabaseMessages(t *testing.T) {
+func TestPersistStatusOverlaysDatabaseReadiness(t *testing.T) {
 	scheme := testScheme(t)
 	ctx := t.Context()
 	requestName := types.NamespacedName{Name: "primary", Namespace: "dbs"}
@@ -3723,6 +3767,7 @@ func TestPersistDatabaseMessages(t *testing.T) {
 		return &platformv1alpha1.PostgresDatabase{
 			TypeMeta:   metav1.TypeMeta{APIVersion: platformv1alpha1.GroupVersion.String(), Kind: "PostgresDatabase"},
 			ObjectMeta: metav1.ObjectMeta{Name: requestName.Name, Namespace: requestName.Namespace, Generation: 1},
+			Spec:       platformv1alpha1.PostgresDatabaseSpec{Databases: []platformv1alpha1.DatabaseDefinition{{Name: "payments"}, {Name: "analytics"}}},
 			Status: platformv1alpha1.PostgresDatabaseStatus{
 				Databases: []platformv1alpha1.DatabaseInfo{
 					{Name: "payments", Ready: true, DatabaseRef: &corev1.LocalObjectReference{Name: "primary-payments"}, Message: "extension \"pgcrypto\": not available", Roles: []platformv1alpha1.DatabaseRoleInfo{{Name: "payments_admin"}, {Name: "payments_rw"}}},
@@ -3736,7 +3781,7 @@ func TestPersistDatabaseMessages(t *testing.T) {
 	// not-ready. Roles and DatabaseRef survive on both, so neither needs privilege bootstrap again.
 	db := build()
 	c := testClient(t, scheme, db)
-	require.NoError(t, persistDatabaseMessages(ctx, c, db, map[string]string{"analytics": "Waiting for CNPG to apply the database"}))
+	require.NoError(t, persistStatus(ctx, c, nil, db, false, databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG, "Waiting for databases", provisioningDBPhase, map[string]string{"analytics": "Waiting for CNPG to apply the database"}))
 
 	updated := &platformv1alpha1.PostgresDatabase{}
 	require.NoError(t, c.Get(ctx, requestName, updated))
@@ -3756,7 +3801,7 @@ func TestPersistDatabaseMessages(t *testing.T) {
 	db2 := build()
 	db2.Status.Databases[0].Ready = false
 	c2 := testClient(t, scheme, db2)
-	require.NoError(t, persistDatabaseMessages(ctx, c2, db2, nil))
+	require.NoError(t, persistStatus(ctx, c2, nil, db2, false, databasesReady, metav1.ConditionTrue, reasonDatabasesAvailable, "All databases ready", readyDBPhase, nil))
 
 	cleared := &platformv1alpha1.PostgresDatabase{}
 	require.NoError(t, c2.Get(ctx, requestName, cleared))
@@ -4518,7 +4563,7 @@ func TestPrivilegesTerminalFailureState(t *testing.T) {
 			generation:      7,
 			databases:       []platformv1alpha1.DatabaseDefinition{{Name: "payments"}},
 			statusPhase:     strPtr(string(readyDBPhase)),
-			statusDatabases: []platformv1alpha1.DatabaseInfo{{Name: "payments"}},
+			statusDatabases: []platformv1alpha1.DatabaseInfo{{Name: "payments", DatabaseRef: &corev1.LocalObjectReference{Name: "primary-primary-cnpg-payments"}}},
 			conditions: []metav1.Condition{
 				{
 					Type:               string(privilegesReady),

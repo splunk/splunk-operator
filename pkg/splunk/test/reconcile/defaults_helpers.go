@@ -20,6 +20,7 @@ import (
 
 	"github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
+	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 )
 
@@ -29,11 +30,21 @@ import (
 func ExpectLocalKVStoreDefaultsCalls(t *testing.T, cr common.MetaObject, createCalls, updateCalls map[string][]spltest.MockFuncCall) resources.DefaultsConfigMap {
 	t.Helper()
 	owner := common.AsOwner(cr, true)
-	cm, err := resources.NewDefaultsConfigMap(cr, []common.ConfFileEntry{{
+	entries := []common.ConfFileEntry{{
 		ConfFileName: "server", Value: common.ConfFileValue{
 			Stanzas: common.ConfFileStanzas{"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false"}},
 		},
-	}}, &owner)
+	}}
+	if cr.GetObjectKind().GroupVersionKind().Kind != "IndexerCluster" {
+		entries = append(entries, common.ConfFileEntry{
+			ConfFileName: "limits",
+			Value: common.ConfFileValue{
+				Directory: splunkconfig.SOKAppDir,
+				Stanzas:   common.ConfFileStanzas{},
+			},
+		})
+	}
+	cm, err := resources.NewDefaultsConfigMap(cr, entries, &owner)
 	if err != nil {
 		t.Fatal(err)
 	}

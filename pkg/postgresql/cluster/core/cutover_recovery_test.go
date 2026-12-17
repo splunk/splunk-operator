@@ -250,6 +250,15 @@ func TestAvailableCutoverRestoresOperationalReadinessAfterMetricsAndRolesConverg
 	assert.Zero(t, uc.blocksCalls, "the handoff owns component release; ordinary blocking rules must not participate")
 }
 
+type restoredPublisherUseCase struct {
+	*recoveryPriorityUseCase
+	diagnose func(context.Context) (reconciliationtypes.Report, error)
+}
+
+func (u *restoredPublisherUseCase) DiagnoseRestoredPublisher(ctx context.Context) (reconciliationtypes.Report, error) {
+	return u.diagnose(ctx)
+}
+
 func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 	for _, state := range []string{"healthy source", "unhealthy source", "missing class"} {
 		t.Run(state, func(t *testing.T) {
@@ -263,7 +272,7 @@ func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 			require.NoError(t, c.Update(t.Context(), parent))
 			parent.Status = *status
 			require.NoError(t, c.Status().Update(t.Context(), parent))
-			acts := 0
+			acts, diagnoses := 0, 0
 			uc := &recoveryPriorityUseCase{active: true, act: func(ctx context.Context) (reconciliationtypes.Report, error) {
 				acts++
 				fresh := new(platformv1alpha1.PostgresCluster)
@@ -276,8 +285,12 @@ func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 				ucReport := reconciliationtypes.Report{Name: mvutypes.UseCaseName, Phase: string(mvutypes.Failed)}
 				return ucReport, c.Status().Update(ctx, fresh)
 			}}
+			diagnoser := &restoredPublisherUseCase{recoveryPriorityUseCase: uc, diagnose: func(ctx context.Context) (reconciliationtypes.Report, error) {
+				diagnoses++
+				return reconciliationtypes.Report{Name: mvutypes.UseCaseName, Retry: true, Sleep: new(1)}, nil
+			}}
 			rc := &ReconcileContext{Client: c, APIReader: c, Scheme: c.Scheme(), Recorder: record.NewFakeRecorder(30), ClusterCardResolver: identityadapter.NewIdentityResolver(), ClusterInputFactory: identityadapter.ClusterInputFromPostgresCluster, EnvironmentNamer: identityadapter.NewIdentityResolver(), UseCaseRegistryProvider: func(types.NamespacedName, *platformv1alpha1.PostgresCluster, *MergedConfig) map[string]usecases.Factory {
-				return map[string]usecases.Factory{mvutypes.UseCaseName: func() (usecases.UseCase, error) { return uc, nil }}
+				return map[string]usecases.Factory{mvutypes.UseCaseName: func() (usecases.UseCase, error) { return diagnoser, nil }}
 			}}
 			metrics := &availableMetricsFixture{ready: true}
 			reconcile := func() (ctrl.Result, error) {
@@ -307,6 +320,7 @@ func TestRestoredCutoverSchedulesOrdinarySourceHealthPass(t *testing.T) {
 			}
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), fresh))
 			assert.Equal(t, state == "healthy source", meta.IsStatusConditionTrue(fresh.Status.Conditions, "Ready"))
+			assert.Equal(t, 1, diagnoses, "diagnosis runs even when ordinary health cannot converge")
 			assert.Equal(t, 1, acts, "ordinary ownership must not consume a second interruption")
 			current := new(cnpgv1.Cluster)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(blue), current))

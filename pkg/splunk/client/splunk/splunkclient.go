@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -70,14 +71,59 @@ func NewSplunkClient(managementURI, username, password string) *SplunkClient {
 	}
 }
 
+// managementHTTPError retains only bounded failure context. Response bodies and
+// request URLs may contain credentials and must not reach status, Events or logs.
+// The one response-body classification preserves decommission idempotency.
+type managementHTTPError struct {
+	operation                    string
+	statusCode                   int
+	expectedStatus               []int
+	decommissionAlreadyRequested bool
+}
+
+func (err *managementHTTPError) Error() string {
+	operation := err.operation
+	if operation == "" {
+		operation = "Splunk management API"
+	}
+	return fmt.Sprintf("response code=%d from %s; want %v", err.statusCode, operation, err.expectedStatus)
+}
+
+// managementRequestError keeps error identity available to errors.Is/As without
+// formatting a transport URL or untrusted decode detail into published output.
+type managementRequestError struct {
+	message string
+	cause   error
+}
+
+const managementTransportFailure = "Splunk management API transport failed"
+
+func (err *managementRequestError) Error() string { return err.message }
+func (err *managementRequestError) Unwrap() error { return err.cause }
+
+// ManagementErrorReason returns bounded context suitable for status, Events and logs.
+func ManagementErrorReason(err error) string {
+	var httpError *managementHTTPError
+	if errors.As(err, &httpError) {
+		return fmt.Sprintf("HTTP %d", httpError.statusCode)
+	}
+	var requestError *managementRequestError
+	if errors.As(err, &requestError) && requestError.message == managementTransportFailure {
+		return "management API transport failure"
+	}
+	return "management API request failure"
+}
+
 // Do processes a Splunk REST API request and unmarshals response into obj, if not nil.
 func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj interface{}) error {
 	// send HTTP response and check status
 	request.SetBasicAuth(c.Username, c.Password)
 	response, err := c.Client.Do(request)
 	if err != nil {
-		return err
+		return &managementRequestError{message: managementTransportFailure, cause: err}
 	}
+
+	defer response.Body.Close()
 
 	//default set flag to false and the check response code
 	expectedStatusFlag := false
@@ -90,7 +136,11 @@ func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj inter
 
 	if !expectedStatusFlag {
 		respBody, _ := io.ReadAll(response.Body)
-		return fmt.Errorf("response code=%d from %s; want %d; err: %s", response.StatusCode, request.URL, expectedStatus, string(respBody))
+		return &managementHTTPError{
+			statusCode:                   response.StatusCode,
+			expectedStatus:               append([]int(nil), expectedStatus...),
+			decommissionAlreadyRequested: bytes.Contains(respBody, []byte("decommission already requested")),
+		}
 	}
 	if obj == nil {
 		return nil
@@ -99,9 +149,12 @@ func (c *SplunkClient) Do(request *http.Request, expectedStatus []int, obj inter
 	// unmarshall response if obj != nil
 	data, _ := io.ReadAll(response.Body)
 	if len(data) == 0 {
-		return fmt.Errorf("received empty response body from %s", request.URL)
+		return fmt.Errorf("received empty response body from Splunk management API")
 	}
-	return json.Unmarshal(data, obj)
+	if err := json.Unmarshal(data, obj); err != nil {
+		return &managementRequestError{message: "invalid response from Splunk management API", cause: err}
+	}
+	return nil
 }
 
 // Get sends a REST API request and unmarshals response into obj, if not nil.
@@ -344,20 +397,21 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 	endpoint := fmt.Sprintf("%s/services/shcluster/member/consensus/default/remove_server?output_mode=json", c.ManagementURI)
 	request, err := http.NewRequest("POST", endpoint, nil)
 	if err != nil {
-		return err
+		return &managementRequestError{message: "remove search head member request invalid", cause: err}
 	}
 
 	// send HTTP response and check status
 	request.SetBasicAuth(c.Username, c.Password)
 	response, err := c.Client.Do(request)
 	if err != nil {
-		return err
+		return &managementRequestError{message: "remove search head member transport failed", cause: err}
 	}
+	defer response.Body.Close()
 	if response.StatusCode == 200 {
 		return nil
 	}
 	if response.StatusCode != 503 {
-		return fmt.Errorf("response code=%d from %s; want %d", response.StatusCode, request.URL, 200)
+		return &managementHTTPError{operation: "remove search head member", statusCode: response.StatusCode, expectedStatus: []int{200}}
 	}
 
 	// unmarshall 503 response
@@ -368,16 +422,16 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 	}{}
 	data, _ := io.ReadAll(response.Body)
 	if len(data) == 0 {
-		return fmt.Errorf("received 503 response with empty body from %s", request.URL)
+		return fmt.Errorf("received 503 response with empty body from remove search head member")
 	}
 	err = json.Unmarshal(data, &apiResponse)
 	if err != nil {
-		return fmt.Errorf("failed to unmarshal response from %s: %v", request.URL, err)
+		return &managementRequestError{message: "invalid 503 response from remove search head member", cause: err}
 	}
 
 	// check if request failed because member was already removed
 	if len(apiResponse.Messages) == 0 {
-		return fmt.Errorf("received 503 response with empty Messages from %s", request.URL)
+		return fmt.Errorf("received 503 response with empty Messages from remove search head member")
 	}
 	msg1 := regexp.MustCompile(`Server .* is not part of configuration, hence cannot be removed`)
 	msg2 := regexp.MustCompile(`This node is not part of any cluster configuration`)
@@ -386,7 +440,7 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 		return nil
 	}
 
-	return fmt.Errorf("received unrecognized 503 response from %s", request.URL)
+	return fmt.Errorf("received unrecognized 503 response from remove search head member")
 }
 
 // TransferSearchHeadCaptain transfers captaincy to targetMgmtURI. This client's
@@ -686,7 +740,8 @@ func (c *SplunkClient) DecommissionIndexerClusterPeer(enforceCounts bool) error 
 	}
 	expectedStatus := []int{200}
 	err = c.Do(request, expectedStatus, nil)
-	if err != nil && strings.Contains(err.Error(), "decommission already requested") {
+	var httpError *managementHTTPError
+	if errors.As(err, &httpError) && httpError.decommissionAlreadyRequested {
 		err = nil
 	}
 	return err
@@ -998,10 +1053,10 @@ func (c *SplunkClient) GetClusterInfo(mockCall bool) (*ClusterInfo, error) {
 // Can be used on any peer in an indexer cluster as long as the idxc_secret matches the cluster manager
 // See https://docs.splunk.com/Documentation/Splunk/latest/RESTREF/RESTcluster#cluster.2Fconfig.2Fconfig
 func (c *SplunkClient) SetIdxcSecret(idxcSecret string) error {
-	endpoint := fmt.Sprintf("%s/services/cluster/config/config?secret=%s", c.ManagementURI, idxcSecret)
+	endpoint := fmt.Sprintf("%s/services/cluster/config/config?secret=%s", c.ManagementURI, url.QueryEscape(idxcSecret))
 	request, err := http.NewRequest("POST", endpoint, nil)
 	if err != nil {
-		return err
+		return &managementRequestError{message: "set idxc secret request invalid", cause: err}
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	expectedStatus := []int{200}
@@ -1078,12 +1133,12 @@ func (c *SplunkClient) GetRestartRequired(ctx context.Context) (bool, error) {
 	endpoint := fmt.Sprintf("%s/services/messages/restart_required?output_mode=json", c.ManagementURI)
 	request, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
-		return false, err
+		return false, &managementRequestError{message: "restart_required request invalid", cause: err}
 	}
 	request.SetBasicAuth(c.Username, c.Password)
 	response, err := c.Client.Do(request)
 	if err != nil {
-		return false, err
+		return false, &managementRequestError{message: "restart_required transport failed", cause: err}
 	}
 	defer response.Body.Close()
 	switch response.StatusCode {
@@ -1092,8 +1147,7 @@ func (c *SplunkClient) GetRestartRequired(ctx context.Context) (bool, error) {
 	case http.StatusNotFound:
 		return false, nil
 	default:
-		body, _ := io.ReadAll(response.Body)
-		return false, fmt.Errorf("unexpected status %d from restart_required: %s", response.StatusCode, string(body))
+		return false, &managementHTTPError{operation: "restart_required", statusCode: response.StatusCode, expectedStatus: []int{http.StatusOK, http.StatusNotFound}}
 	}
 }
 

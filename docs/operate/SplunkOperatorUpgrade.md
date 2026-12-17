@@ -1,7 +1,9 @@
 ---
 title: Operator Upgrades
-parent: Reference
-nav_order: 4
+parent: Operate & Manage
+nav_order: 13
+has_children: true
+permalink: /reference/SplunkOperatorUpgrade.html
 ---
 
 
@@ -28,6 +30,12 @@ A Splunk Operator for Kubernetes upgrade might include support for a later versi
 
 
 # Splunk Operator Upgrade
+
+## 4.0 Migration Guide
+
+SOK 4.0 requires PostgreSQL-backed KVService. After upgrading SOK to 4.0, complete PostgreSQL and KVService setup and verify that each affected tenant can use KVService before upgrading the Splunk Enterprise nodes.
+
+See the [4.0 Migration Guide](MigrationGuideSOK40.md) for the staged SOK upgrade and the KV Store migration paths on Splunk Enterprise 10.9.
 
 ## Steps to upgrade from version greater than 1.0.5 to latest
 

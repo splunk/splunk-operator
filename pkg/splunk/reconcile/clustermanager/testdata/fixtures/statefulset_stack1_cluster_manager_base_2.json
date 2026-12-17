@@ -129,6 +129,15 @@
                 "value": "true"
               },
               {
+                "name": "AWS_ZONE",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.labels['topology.kubernetes.io/zone']"
+                  }
+                }
+              },
+              {
                 "name": "SPLUNK_LICENSE_URI",
                 "value": "/mnt/splunk.lic"
               }

@@ -22,15 +22,17 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
+	appsv1alpha1 "github.com/splunk/splunk-operator/api/apps/v1alpha1"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	pgclusterwebhook "github.com/splunk/splunk-operator/pkg/postgresql/cluster/adapter/webhook"
 	pgdbwebhook "github.com/splunk/splunk-operator/pkg/postgresql/database/adapter/webhook"
 )
 
 // GVR constants for all CRDs handled by the shared validation webhook.
 var (
-	KVServiceGVR = schema.GroupVersionResource{Group: "enterprise.splunk.com", Version: "v4", Resource: "kvservices"}
+	KVServiceGVR = servicesApi.GroupVersion.WithResource("kvservices")
 
 	StandaloneGVR = schema.GroupVersionResource{
 		Group:    "enterprise.splunk.com",
@@ -121,17 +123,23 @@ var (
 		Version:  "v1alpha1",
 		Resource: "postgresdatabases",
 	}
+
+	AppGVR = schema.GroupVersionResource{
+		Group:    "apps.splunk.com",
+		Version:  "v1alpha1",
+		Resource: "apps",
+	}
 )
 
 // DefaultValidators is the registry of validators for all supported CRDs.
 var DefaultValidators = map[schema.GroupVersionResource]Validator{
 	// Gate creation only; existing resources must remain editable for cleanup.
-	KVServiceGVR: &GenericValidator[*enterpriseApi.KVService]{
+	KVServiceGVR: &GenericValidator[*servicesApi.KVService]{
 		ValidateCreateFunc:            ValidateKVServiceCreate,
 		ValidateCreateWithContextFunc: ValidateKVServiceCreateWithContext,
 		ValidateUpdateFunc:            ValidateKVServiceUpdate,
 		GroupKind: schema.GroupKind{
-			Group: "enterprise.splunk.com",
+			Group: servicesApi.GroupVersion.Group,
 			Kind:  "KVService",
 		},
 	},
@@ -323,6 +331,19 @@ var DefaultValidators = map[schema.GroupVersionResource]Validator{
 		GroupKind: schema.GroupKind{
 			Group: "platform.splunk.com",
 			Kind:  "PostgresDatabase",
+		},
+	},
+
+	AppGVR: &GenericValidator[*appsv1alpha1.App]{
+		ValidateCreateFunc:            ValidateAppCreate,
+		ValidateUpdateFunc:            ValidateAppUpdate,
+		ValidateCreateWithContextFunc: ValidateAppCreateWithContext,
+		ValidateUpdateWithContextFunc: ValidateAppUpdateWithContext,
+		WarningsOnCreateFunc:          GetAppWarningsOnCreate,
+		WarningsOnUpdateFunc:          GetAppWarningsOnUpdate,
+		GroupKind: schema.GroupKind{
+			Group: "apps.splunk.com",
+			Kind:  "App",
 		},
 	},
 }

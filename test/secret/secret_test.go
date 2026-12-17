@@ -57,7 +57,7 @@ var _ = Describe("Secret test", func() {
 			RunS1SecretDeleteTest(ctx, deployment, testcaseEnvInst, config)
 		})
 
-		It("Secret Object data is repopulated in secret object on passing empty Data map and new secrets are applied to Splunk Pods", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "variant:manager", "feature:secret"), func() {
+		It("Secret Object data is repopulated in secret object on passing empty Data map and new secrets are applied to Splunk Pods", Label("tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "variant:manager", "feature:secret"), func() {
 			config := testenv.NewClusterReadinessConfigV4()
 			RunS1SecretDeleteWithMCRefTest(ctx, deployment, testcaseEnvInst, config)
 		})
@@ -66,6 +66,11 @@ var _ = Describe("Secret test", func() {
 	// C3 tests — V3 (master) and V4 (manager) variants
 	for _, tc := range masterManagerConfigs {
 		tc := tc
+		c3Labels := []string{"tier:e2e-pr", "sva:c3", "cloud:aws"}
+		if tc.Label == "manager" {
+			c3Labels = append(c3Labels, "cloud:kraken")
+		}
+		c3Labels = append(c3Labels, "variant:"+tc.Label, "feature:secret")
 		Context("Clustered deployment (C3 - Clustered Indexer, Search Head Cluster)", func() {
 			BeforeEach(func() {
 				var err error
@@ -77,7 +82,7 @@ var _ = Describe("Secret test", func() {
 				Expect(testenv.TeardownTestCaseEnv(ctx, testcaseEnvInst, deployment)).To(Succeed(), "Failed to teardown test case environment")
 			})
 
-			It("secret update on Indexers and Search Head Cluster", Label("tier:e2e-pr", "sva:c3", "cloud:aws", "variant:"+tc.Label, "feature:secret"), func() {
+			It("secret update on Indexers and Search Head Cluster", Label(c3Labels...), func() {
 				config := tc.NewConfig()
 				RunC3SecretUpdateTest(ctx, deployment, testcaseEnvInst, config)
 			})

@@ -162,6 +162,9 @@ func (s *WebhookServer) validate(ctx context.Context, ar *admissionv1.AdmissionR
 			return nil, nil
 		}
 	}
+	if ar.Request != nil && ar.Request.Resource.Group == "apps.splunk.com" && ar.Request.Resource.Resource == "appsources" {
+		return nil, nil
+	}
 	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) {
 		return validateWithClient(ctx, ar, s.options.Validators, s.options.Client)
 	}

@@ -27,7 +27,7 @@ var _ splunkconfig.ConfFeature = (*feature)(nil)
 // Conf builds client settings from the resolved connection string and tenant.
 // An empty connection string selects local KV Store.
 // With a connection string, Splunk owns backend selection and startup migration.
-// The caller selects placement; the KVService workflow uses system/local.
+// Connection settings use system/local; overridable lookup defaults use 100-sok.
 func Conf(connectionString, tenant string) splunkconfig.ConfFeature {
 	return &feature{connectionString: connectionString, tenant: tenant}
 }
@@ -41,6 +41,7 @@ func (f *feature) Contribute(role common.InstanceType) (splunkconfig.ConfSet, er
 		common.SplunkClusterMaster, common.SplunkLicenseMaster, common.SplunkDeployer:
 		settings := common.StanzaFields{}
 		stanzas := common.ConfFileStanzas{"kvstore": settings}
+		lookupStanzas := common.ConfFileStanzas{}
 		if f.connectionString != "" {
 			endpoint, err := util.ParseKVServiceAddress(f.connectionString)
 			if err != nil {
@@ -48,15 +49,30 @@ func (f *feature) Contribute(role common.InstanceType) (splunkconfig.ConfSet, er
 			}
 			settings["kvserviceConnectionString"] = endpoint.String()
 			stanzas["scs"] = common.StanzaFields{"tenant": f.tenant, "mvl-enabled": "true"}
+			// Cursor state is pod-local. Keep the multi-replica default below
+			// customer system/local overrides until cursor routing is guaranteed.
+			lookupStanzas["inputlookup"] = common.StanzaFields{"inputlookup_cursor": "false"}
 		} else {
 			// Preserve local KV Store startup behavior when KVService is disabled.
 			settings["defaultKVStoreType"] = "local"
 			settings["postgresMigrateOnStartup"] = "false"
 		}
-		return splunkconfig.ConfSet{NonSensitive: []common.ConfFileEntry{{
+		entries := []common.ConfFileEntry{{
 			ConfFileName: "server",
 			Value:        common.ConfFileValue{Stanzas: stanzas},
-		}}}, nil
+		}}
+		if role != common.SplunkIndexer {
+			entries = append(entries, common.ConfFileEntry{
+				ConfFileName: "limits",
+				Value: common.ConfFileValue{
+					Directory: splunkconfig.SOKAppDir,
+					// An empty target lets Ansible remove its previously owned
+					// cursor default when namespace KVService enablement is removed.
+					Stanzas: lookupStanzas,
+				},
+			})
+		}
+		return splunkconfig.ConfSet{NonSensitive: entries}, nil
 	}
 	return splunkconfig.ConfSet{}, nil
 }

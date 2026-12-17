@@ -23,6 +23,7 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	servicesApi "github.com/splunk/splunk-operator/api/services/v1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
@@ -45,7 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func tenantFixture(t *testing.T) (context.Context, *enterpriseApi.KVService, client.WithWatch) {
+func tenantFixture(t *testing.T) (context.Context, *servicesApi.KVService, client.WithWatch) {
 	t.Helper()
 	t.Setenv("WATCH_NAMESPACE", "")
 	ctx := context.Background()
@@ -54,14 +55,15 @@ func tenantFixture(t *testing.T) (context.Context, *enterpriseApi.KVService, cli
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, autoscalingv2.AddToScheme(scheme))
 	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	require.NoError(t, servicesApi.AddToScheme(scheme))
 	require.NoError(t, platformApi.AddToScheme(scheme))
 	old := config.DefaultMutableFeatureGate.Enabled(config.PostgresController)
 	require.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true}))
 	t.Cleanup(func() {
 		assert.NoError(t, config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): old}))
 	})
-	cr := &enterpriseApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs2", Namespace: "shared", UID: "kvs-uid"},
-		Spec: enterpriseApi.KVServiceSpec{Scheme: "http", Postgres: enterpriseApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
+	cr := &servicesApi.KVService{ObjectMeta: metav1.ObjectMeta{Name: "kvs2", Namespace: "shared", UID: "kvs-uid"},
+		Spec: servicesApi.KVServiceSpec{Scheme: "http", Postgres: servicesApi.KVServicePostgresSpec{ClusterRef: corev1.LocalObjectReference{Name: "pg"}}}}
 	ready, generation := "Ready", int64(1)
 	objects := []client.Object{cr,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Labels: map[string]string{
@@ -75,7 +77,7 @@ func tenantFixture(t *testing.T) (context.Context, *enterpriseApi.KVService, cli
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "splunk-ns-a-secret", Namespace: "ns-a"}, Data: map[string][]byte{"pass4SymmKey": []byte("alpha-key")}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "splunk-ns-b-secret", Namespace: "ns-b"}, Data: map[string][]byte{"pass4SymmKey": []byte("bravo-key")}},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformApi.PostgresDatabase{}, &platformApi.PostgresCluster{}, &enterpriseApi.KVService{}).WithObjects(objects...).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformApi.PostgresDatabase{}, &platformApi.PostgresCluster{}, &servicesApi.KVService{}).WithObjects(objects...).Build()
 	return ctx, cr, c
 }
 
@@ -162,17 +164,21 @@ func TestTenantDeploymentUsesScopedCredentialsAndNoFixedRequestKey(t *testing.T)
 	dependencies, ready := postgres.dependencies, postgres.ready
 	require.NoError(t, err)
 	require.True(t, ready)
-	assert.Len(t, dependencies.VolumeMounts, 4)
-	var servicePasswordRef *corev1.SecretKeySelector
+	assert.Len(t, dependencies.VolumeMounts, 5)
+	var servicePasswordVolume *corev1.SecretVolumeSource
 	for _, env := range dependencies.Environment {
 		assert.NotEqual(t, "KVSERVICE_SINGLE_TENANT_PASS4_SYMM_KEY", env.Name)
-		if env.Name == "KVSERVICE_DB_SERVICE_PASSWORD" && env.ValueFrom != nil {
-			servicePasswordRef = env.ValueFrom.SecretKeyRef
+		assert.NotEqual(t, "KVSERVICE_DB_PASSWORD", env.Name)
+		assert.NotEqual(t, "KVSERVICE_DB_SERVICE_PASSWORD", env.Name)
+	}
+	for _, volume := range dependencies.Volumes {
+		if volume.Name == "cmpk-service-password" {
+			servicePasswordVolume = volume.Secret
 		}
 	}
-	require.NotNil(t, servicePasswordRef, "the reviewed service password setting must survive tenant resolution")
-	require.Equal(t, "kvservicesystem-owner", servicePasswordRef.Name)
-	require.Equal(t, "password", servicePasswordRef.Key)
+	require.NotNil(t, servicePasswordVolume, "the service password mount must survive tenant resolution")
+	require.Equal(t, "kvservicesystem-owner", servicePasswordVolume.SecretName)
+	require.Equal(t, []corev1.KeyToPath{{Key: "password", Path: "password"}}, servicePasswordVolume.Items)
 	encoded, err := json.Marshal(dependencies)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "alpha-db-password")
@@ -243,7 +249,7 @@ func TestServiceDatabaseWithoutReadEndpointStartsWhileTenantsWait(t *testing.T) 
 				require.Len(t, cr.Status.Tenants, 2)
 				for _, tenant := range cr.Status.Tenants {
 					require.False(t, tenant.Ready)
-					require.Equal(t, enterpriseApi.KVServiceTenantCredentialsPending, tenant.Reason)
+					require.Equal(t, servicesApi.KVServiceTenantCredentialsPending, tenant.Reason)
 				}
 			} else {
 				require.Empty(t, cr.Status.Tenants)
@@ -376,7 +382,7 @@ func TestTenantLastNamespaceRemovalKeepsServiceRunningAndRetainsDatabases(t *tes
 	require.True(t, ready)
 	cr.Spec.Replicas = ptr.To(int32(3))
 	deployment := resources.NewKVServiceDeployment(cr)
-	deployment.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, enterpriseApi.GroupVersion.WithKind("KVService"))}
+	deployment.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, servicesApi.GroupVersion.WithKind("KVService"))}
 	require.NoError(t, c.Create(ctx, deployment))
 	for _, name := range []string{"ns-a", "ns-b"} {
 		require.NoError(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}))
@@ -507,7 +513,7 @@ func TestTenantSingletonConflictLeavesServingResourcesUnchanged(t *testing.T) {
 			return fmt.Errorf("unexpected delete")
 		},
 	})
-	for _, candidate := range []*enterpriseApi.KVService{cr, other} {
+	for _, candidate := range []*servicesApi.KVService{cr, other} {
 		candidate.Status.Phase = enterpriseApi.PhaseReady
 		postgres, err := ensureTenantPostgresReady(ctx, guarded, candidate)
 		ready := postgres.ready
@@ -523,7 +529,7 @@ func TestTenantSingletonConflictLeavesServingResourcesUnchanged(t *testing.T) {
 	result, err := Apply(ctx, guarded, client.ObjectKeyFromObject(cr), events.NewFakeRecorder(16))
 	assert.ErrorContains(t, err, "multiple KVServices")
 	assert.Zero(t, result.RequeueAfter)
-	current := &enterpriseApi.KVService{}
+	current := &servicesApi.KVService{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(cr), current))
 	assert.Equal(t, enterpriseApi.PhaseError, current.Status.Phase)
 	foundStalled := false
@@ -603,7 +609,7 @@ func TestTenantInvalidDiscoveryIsolatesOnlyAffectedTenantAndRecovers(t *testing.
 	dependencies, ready := postgres.dependencies, postgres.ready
 	require.NoError(t, err)
 	require.True(t, ready)
-	require.Len(t, dependencies.VolumeMounts, 3)
+	require.Len(t, dependencies.VolumeMounts, 4)
 	config := &corev1.ConfigMap{}
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: "splunk-kvs2-kvservice-tenants"}, config))
 	require.Equal(t, map[string]string{"bravo": "ns-b"}, config.Data)
@@ -625,7 +631,7 @@ func TestTenantTransientDiscoveryFailureKeepsLastGoodAuthorization(t *testing.T)
 	readErr := errors.New("temporary API failure")
 	failServices := false
 	guarded := interceptor.NewClient(c, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-		if _, ok := list.(*enterpriseApi.KVServiceList); ok && failServices {
+		if _, ok := list.(*servicesApi.KVServiceList); ok && failServices {
 			return readErr
 		}
 		if _, ok := list.(*corev1.NamespaceList); ok {
@@ -652,7 +658,7 @@ func TestTenantKeyringRemainsProtectedAfterDuplicateOwnerDeleted(t *testing.T) {
 	other := cr.DeepCopy()
 	other.Name, other.UID, other.ResourceVersion = "aaa", "competitor-uid", ""
 	require.NoError(t, c.Create(ctx, other))
-	for _, candidate := range []*enterpriseApi.KVService{cr, other} {
+	for _, candidate := range []*servicesApi.KVService{cr, other} {
 		postgres, err := ensureTenantPostgresReady(ctx, c, candidate)
 		ready := postgres.ready
 		require.False(t, ready)

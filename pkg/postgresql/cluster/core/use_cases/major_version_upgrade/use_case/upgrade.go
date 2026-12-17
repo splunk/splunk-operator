@@ -207,6 +207,25 @@ func (h *MajorUpgradeUseCase) BlocksComponents() []string {
 	return blocked
 }
 
+// DiagnoseRestoredPublisher observes restored blue without starting an upgrade
+// retry or teardown. A verified direct route can coexist with an unavailable pooler.
+func (h *MajorUpgradeUseCase) DiagnoseRestoredPublisher(ctx context.Context) (reconciliationtypes.Report, error) {
+	intent, enabled, err := h.store.ReadRestoredPublisherIntent(ctx)
+	if err != nil || !enabled {
+		return reconciliationtypes.Report{}, err
+	}
+	h.intent = intent
+	if h.blueGreenSwitchover == nil {
+		return reconciliationtypes.Report{}, fmt.Errorf("%w: blue/green publisher diagnosis is not configured", mvutypes.ErrUpgradeFlowFailed)
+	}
+	status := mvutypes.LatestAttempt(intent.State).BlueGreen.DeepCopy()
+	outcome, err := h.blueGreenSwitchover.DiagnoseRestoredPublisher(ctx, status)
+	if outcome.BlueGreen == nil && outcome.Report.Name == "" {
+		return outcome.Report, err
+	}
+	return h.finishProgress(ctx, mvutypes.Progress{Report: outcome.Report, BlueGreen: outcome.BlueGreen}, err)
+}
+
 func (h *MajorUpgradeUseCase) Act(ctx context.Context) (reconciliationtypes.Report, error) {
 
 	intent, enabled, err := h.readIntent(ctx)
@@ -335,28 +354,7 @@ func reportCause(err error, report reconciliationtypes.Report) error {
 }
 
 func (h *MajorUpgradeUseCase) validateIntent() error {
-	src := mvutypes.PostgresMajorVersion(h.intent.SourcePgVersion)
-	tgt := mvutypes.PostgresMajorVersion(h.intent.TargetPgVersion)
-	if tgt <= 0 {
-		// Target major is unparseable: nothing meaningful to validate yet.
-		return nil
-	}
-	if src <= 0 {
-		// Source major is unknown/unparseable. Refuse rather than silently
-		// skipping the downgrade and multi-major-jump guards below — an
-		// unknown source must never be treated as "anything goes".
-		return errors.Join(mvutypes.ErrInvalidUpgradeIntent, errors.New(
-			"current PostgreSQL major version is unknown"))
-	}
-	if tgt < src {
-		return errors.Join(mvutypes.ErrInvalidUpgradeIntent, fmt.Errorf(
-			"requested PostgreSQL major %d is a downgrade from current major %d", tgt, src))
-	}
-	if tgt-src > 1 && !h.intent.Policy.AllowDirectMultiMajorJump {
-		return errors.Join(mvutypes.ErrInvalidUpgradeIntent, fmt.Errorf(
-			"requested PostgreSQL major %d skips intermediate versions from current major %d", tgt, src))
-	}
-	return nil
+	return mvutypes.ValidateUpgradePair(h.intent.SourcePgVersion, h.intent.TargetPgVersion, h.intent.Policy)
 }
 
 func (h *MajorUpgradeUseCase) readIntent(ctx context.Context) (mvutypes.Intent, bool, error) {

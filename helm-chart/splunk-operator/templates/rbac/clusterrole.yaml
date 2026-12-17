@@ -40,6 +40,18 @@ rules:
   - update
   - watch
 - apiGroups:
+    - apps.splunk.com
+  resources:
+    - apps
+  verbs:
+    - list
+- apiGroups:
+    - apps.splunk.com
+  resources:
+    - appsources
+  verbs:
+    - get
+- apiGroups:
   - autoscaling
   resources:
   - horizontalpodautoscalers
@@ -75,18 +87,6 @@ rules:
   - ""
   resources:
   - configmaps
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - endpoints
   verbs:
   - create
   - delete
@@ -205,6 +205,14 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - enterprise.splunk.com
@@ -515,7 +523,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices
   verbs:
@@ -527,13 +535,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices/finalizers
   verbs:
   - update
 - apiGroups:
-  - enterprise.splunk.com
+  - services.splunk.com
   resources:
   - kvservices/status
   verbs:
@@ -549,5 +557,8 @@ rules:
 - apiGroups: [platform.splunk.com]
   resources: [postgresclusters]
   verbs: [list]
+{{- end }}
+{{- if include "splunk-operator.nackResourceEnabled" . }}
+{{ include "splunk-operator.nackResourceRules" . }}
 {{- end }}
 {{- end }}

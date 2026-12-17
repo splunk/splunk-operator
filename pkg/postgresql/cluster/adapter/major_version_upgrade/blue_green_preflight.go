@@ -165,7 +165,7 @@ FROM peak`, databases, max(sourceReplicas, 0)); err != nil {
 		return fmt.Errorf("checking source logical-replication capacity: %w", err)
 	}
 	if !capacityOK {
-		return fmt.Errorf("%w: source worker, replication-slot, or WAL-retention settings cannot support this attempt", mvutypes.ErrUpgradeFlowFailed)
+		return verifiedPrerequisiteFailure("source worker, replication-slot, or WAL-retention settings cannot support this attempt")
 	}
 	return nil
 }
@@ -206,14 +206,14 @@ ORDER BY 1`, rejectLogicalSlots)
 		return nil, fmt.Errorf("listing source cluster-scoped replication objects: %w", err)
 	}
 	if len(unsupported) != 0 {
-		return nil, fmt.Errorf("%w: source contains unmanaged %s", mvutypes.ErrUpgradeFlowFailed, strings.Join(unsupported, ", "))
+		return nil, verifiedPrerequisiteFailure("source contains unmanaged %s", strings.Join(unsupported, ", "))
 	}
 	subscriptions, err := queryStrings(ctx, conn, `SELECT subname FROM pg_subscription ORDER BY subname`)
 	if err != nil {
 		return nil, fmt.Errorf("listing source subscriptions: %w", err)
 	}
 	if len(subscriptions) != 0 {
-		return nil, fmt.Errorf("%w: source contains unmanaged subscriptions %s", mvutypes.ErrUpgradeFlowFailed, strings.Join(subscriptions, ", "))
+		return nil, verifiedPrerequisiteFailure("source contains unmanaged subscriptions %s", strings.Join(subscriptions, ", "))
 	}
 	maintenanceObjects, err := queryStrings(ctx, conn, `
 SELECT 'maintenance-object:' || n.nspname || '.' || c.relname
@@ -226,7 +226,7 @@ ORDER BY 1`)
 		return nil, fmt.Errorf("listing maintenance-database objects: %w", err)
 	}
 	if len(maintenanceObjects) != 0 {
-		return nil, fmt.Errorf("%w: source postgres database contains unsupported %s", mvutypes.ErrUpgradeFlowFailed, strings.Join(maintenanceObjects, ", "))
+		return nil, verifiedPrerequisiteFailure("source postgres database contains unsupported %s", strings.Join(maintenanceObjects, ", "))
 	}
 	return roles, nil
 }
@@ -237,7 +237,7 @@ func validateSourceRoles(roles []string, allowed map[string]struct{}) error {
 			continue
 		}
 		if _, ok := allowed[role]; !ok {
-			return fmt.Errorf("%w: source role %q is not declared by a managed database", mvutypes.ErrUpgradeFlowFailed, role)
+			return verifiedPrerequisiteFailure("source role %q is not declared by a managed database", role)
 		}
 	}
 	return nil
@@ -258,7 +258,7 @@ func (p *postgresSourcePreflight) inspectDatabase(ctx context.Context, source *c
 			return databasePreflight{}, fmt.Errorf("checking prepared publication for %q: %w", database.name, err)
 		}
 		if !complete {
-			return databasePreflight{}, fmt.Errorf("%w: source publication for %q is missing or does not publish all changes", mvutypes.ErrUpgradeFlowFailed, database.name)
+			return databasePreflight{}, verifiedPrerequisiteFailure("source publication for %q is missing or does not publish all changes", database.name)
 		}
 	}
 	if err := checkDatabaseExtensions(ctx, conn, database); err != nil {
@@ -269,13 +269,17 @@ func (p *postgresSourcePreflight) inspectDatabase(ctx context.Context, source *c
 		return databasePreflight{}, fmt.Errorf("checking reserved candidate-guard schema for %q: %w", database.name, err)
 	}
 	if reservedGuardSchema {
-		return databasePreflight{}, fmt.Errorf("%w: database %q already contains the reserved candidate-guard schema", mvutypes.ErrUpgradeFlowFailed, database.name)
+		return databasePreflight{}, verifiedPrerequisiteFailure("database %q already contains the reserved candidate-guard schema", database.name)
 	}
 	var schema, access string
 	if err := queryOne(ctx, conn, &schema, schemaFingerprintSQL, candidateGuardTrigger, candidateGuardSchema, candidateGuardFunction); err != nil {
 		return databasePreflight{}, fmt.Errorf("fingerprinting source schema for %q: %w", database.name, err)
 	}
-	if err := queryOne(ctx, conn, &access, accessFingerprintSQL, replicationRoleName(attemptID)); err != nil {
+	excludedRole := ""
+	if attemptID != "" {
+		excludedRole = replicationRoleName(attemptID)
+	}
+	if err := queryOne(ctx, conn, &access, accessFingerprintSQL, excludedRole); err != nil {
 		return databasePreflight{}, fmt.Errorf("fingerprinting source access policy for %q: %w", database.name, err)
 	}
 	return databasePreflight{name: database.name, schemaFingerprint: schema, accessFingerprint: access}, nil
@@ -297,7 +301,7 @@ func (p *postgresSourcePreflight) checkDatabaseObjects(ctx context.Context, conn
 		return fmt.Errorf("listing foreign objects for %q: %w", databaseName, err)
 	}
 	if len(foreignObjects) != 0 {
-		return fmt.Errorf("%w: database %q contains unsupported %s", mvutypes.ErrUpgradeFlowFailed, databaseName, strings.Join(foreignObjects, ", "))
+		return verifiedPrerequisiteFailure("database %q contains unsupported %s", databaseName, strings.Join(foreignObjects, ", "))
 	}
 	publicationObjects, err := queryStrings(ctx, conn, `SELECT 'publication:' || pubname FROM pg_publication ORDER BY 1`)
 	if err != nil {
@@ -311,9 +315,21 @@ func (p *postgresSourcePreflight) checkDatabaseObjects(ctx context.Context, conn
 		if allowedPublication != "" && object == "publication:"+allowedPublication {
 			continue
 		}
-		return fmt.Errorf("%w: database %q contains unmanaged %s", mvutypes.ErrUpgradeFlowFailed, databaseName, object)
+		return verifiedPrerequisiteFailure("database %q contains unmanaged %s", databaseName, object)
 	}
 	return nil
+}
+
+// verifiedPrerequisiteError distinguishes a proven blocker from unavailable
+// observation without changing the existing live error/report semantics.
+type verifiedPrerequisiteError struct{ message string }
+
+func (e *verifiedPrerequisiteError) Error() string {
+	return fmt.Sprintf("%s: %s", mvutypes.ErrUpgradeFlowFailed, e.message)
+}
+func (e *verifiedPrerequisiteError) Unwrap() error { return mvutypes.ErrUpgradeFlowFailed }
+func verifiedPrerequisiteFailure(format string, args ...any) error {
+	return &verifiedPrerequisiteError{message: fmt.Sprintf(format, args...)}
 }
 
 func sourcePrerequisiteFailure(message string) error {
@@ -332,10 +348,10 @@ func checkDatabaseExtensions(ctx context.Context, conn pginfra.Conn, database de
 	}
 	for _, extension := range extensions {
 		if _, ok := allowed[extension]; !ok {
-			return fmt.Errorf("%w: extension %q in database %q is not declared by the managed database", mvutypes.ErrUpgradeFlowFailed, extension, database.name)
+			return verifiedPrerequisiteFailure("extension %q in database %q is not declared by the managed database", extension, database.name)
 		}
 		if requiresBackgroundWorker(extension) {
-			return fmt.Errorf("%w: extension %q in database %q requires background-worker or shared-preload qualification", mvutypes.ErrUpgradeFlowFailed, extension, database.name)
+			return verifiedPrerequisiteFailure("extension %q in database %q requires background-worker or shared-preload qualification", extension, database.name)
 		}
 	}
 	return nil
@@ -356,7 +372,7 @@ ORDER BY n.nspname, c.relname`)
 			return fmt.Errorf("checking unlogged table %s in %q: %w", table, databaseName, err)
 		}
 		if nonempty {
-			return fmt.Errorf("%w: database %q contains nonempty unlogged table %s", mvutypes.ErrUpgradeFlowFailed, databaseName, table)
+			return verifiedPrerequisiteFailure("database %q contains nonempty unlogged table %s", databaseName, table)
 		}
 	}
 	return nil
@@ -366,6 +382,10 @@ ORDER BY n.nspname, c.relname`)
 // accept on retry. A name alone is not sufficient evidence: it must belong to
 // this attempt's CNPG Publication resource.
 func (p *postgresSourcePreflight) attemptPublication(ctx context.Context, source *cnpgv1.Cluster, databaseName, attemptID string) (string, error) {
+	// Without a durable attempt there can be no allowed attempt-owned publication.
+	if attemptID == "" {
+		return "", nil
+	}
 	name := publicationName(p.logicalName, databaseName)
 	publication := &cnpgv1.Publication{}
 	if source == nil {
@@ -379,7 +399,7 @@ func (p *postgresSourcePreflight) attemptPublication(ctx context.Context, source
 		return "", fmt.Errorf("reading source publication %q: %w", name, err)
 	}
 	if !publicationMatchesAttempt(publication, p.owner, source.Name, databaseName, attemptID) {
-		return "", fmt.Errorf("%w: publication %q does not belong to this blue/green attempt", mvutypes.ErrUpgradeFlowFailed, name)
+		return "", verifiedPrerequisiteFailure("publication %q does not belong to this blue/green attempt", name)
 	}
 	return name, nil
 }

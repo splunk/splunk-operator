@@ -1,0 +1,449 @@
+suite: otel gateway
+templates:
+  - templates/otel_gateway_configmap.yaml
+  - templates/otel_gateway_deployment.yaml
+  - templates/otel_gateway_service.yaml
+  - templates/otel_gateway_serviceaccount.yaml
+  - templates/otel_gateway_networkpolicy.yaml
+  - templates/otel_gateway_rbac.yaml
+release:
+  name: acme
+  namespace: tenant1
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing when legacy release values omit otelGateway
+    set:
+      otelGateway: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when the image tag is cleared
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: ""
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "otelGateway.image.tag is required"
+
+  - it: fails when no exporter is enabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.debug.enabled: false
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "otelGateway.enabled=true but no exporter is enabled (enable at least one of otelGateway.exporters.{debug,prometheus,signalfx,otlphttp,otlp})"
+
+  - it: rejects an invalid tenant name
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.tenant: Bad_Tenant
+    template: templates/otel_gateway_serviceaccount.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: 'otelGateway.tenant "Bad_Tenant" is invalid: use lowercase letters, digits and hyphens, starting and ending with an alphanumeric character'
+
+  - it: requires a realm and secret for the signalfx exporter
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.signalfx.enabled: true
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "otelGateway.exporters.signalfx.realm is required when the signalfx exporter is enabled"
+
+  - it: fails when no OTLP receiver protocol is enabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.receivers.otlp.grpc.enabled: false
+      otelGateway.receivers.otlp.http.enabled: false
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "otelGateway.receivers.otlp: enable at least one of grpc or http"
+
+  - it: deploys into the release namespace with a tenant label defaulting to the namespace
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.name
+          value: otel-gateway
+      - equal:
+          path: metadata.namespace
+          value: tenant1
+      - equal:
+          path: metadata.labels["platform.splunk.com/tenant"]
+          value: tenant1
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: quay.io/signalfx/splunk-otel-collector:0.165.1
+
+  - it: defaults to the pinned collector release and honours an override
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: quay.io/signalfx/splunk-otel-collector:0.130.0
+
+  - it: honours namespaceOverride and explicit tenant
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.namespaceOverride: other
+      otelGateway.tenant: acme-prod
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: other
+      - equal:
+          path: metadata.labels["platform.splunk.com/tenant"]
+          value: acme-prod
+
+  - it: mounts the service account token only when k8sattributes needs it
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+
+  - it: does not mount the token or grant RBAC when k8sattributes is disabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.k8sattributes.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+        template: templates/otel_gateway_deployment.yaml
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        template: templates/otel_gateway_serviceaccount.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/otel_gateway_rbac.yaml
+
+  - it: grants namespaced read access to pods and replicasets only
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_rbac.yaml
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: tenant1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["apps"]
+              resources: ["replicasets"]
+              verbs: ["get", "list", "watch"]
+
+  - it: binds the role to the gateway service account in the tenant namespace
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_rbac.yaml
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: subjects[0]
+          value:
+            kind: ServiceAccount
+            name: otel-gateway
+            namespace: tenant1
+
+  - it: never renders a cluster-wide role
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_rbac.yaml
+    asserts:
+      - notMatchRegex:
+          path: kind
+          pattern: ClusterRole
+
+  - it: configures k8sattributes scoped to the tenant namespace
+    set:
+      otelGateway.enabled: true
+      otelGateway.namespaceOverride: other
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'k8sattributes:\n\s+auth_type: serviceAccount\n\s+passthrough: false\n\s+filter:\n\s+namespace: "other"'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'name: k8s.pod.uid'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'from: connection'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: '"k8s.deployment.name"'
+
+  - it: passes configured pod labels through to k8sattributes
+    set:
+      otelGateway.enabled: true
+      otelGateway.k8sattributes.extractLabels:
+        - tag_name: app
+          key: app.kubernetes.io/name
+          from: pod
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'labels: \[\{"from":"pod","key":"app.kubernetes.io/name","tag_name":"app"\}\]'
+
+  - it: omits k8sattributes from config and pipeline when disabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.k8sattributes.enabled: false
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["relay.yaml"]
+          pattern: "k8sattributes"
+
+  - it: is hardened and has probes and a config checksum
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - exists:
+          path: spec.template.spec.containers[0].livenessProbe
+      - exists:
+          path: spec.template.spec.containers[0].readinessProbe
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: stamps the tenant with upsert so senders cannot override it
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.tenant: acme-prod
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'resource/tenant:\n\s+attributes:\n\s+- key: "tenant.id"\n\s+value: "acme-prod"\n\s+action: upsert'
+
+  - it: builds the default metrics pipeline with only the debug exporter
+    set:
+      otelGateway.enabled: true
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'processors: \["memory_limiter","k8sattributes","resource/tenant","batch"\]'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'exporters: \["debug"\]'
+      - notMatchRegex:
+          path: data["relay.yaml"]
+          pattern: "filter/deny"
+
+  - it: adds a deny filter ahead of the tenant stamp when rules are set
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.filter.denyMetricNames:
+        - ".*_bucket$"
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'processors: \["memory_limiter","filter/deny","k8sattributes","resource/tenant","batch"\]'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'IsMatch\(name, '
+
+  - it: wires sink credentials from Secrets, never inline
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.signalfx.enabled: true
+      otelGateway.exporters.signalfx.realm: us1
+      otelGateway.exporters.signalfx.accessTokenSecret.name: o11y-token
+    documentSelector:
+      path: kind
+      value: Deployment
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SIGNALFX_ACCESS_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: o11y-token
+                key: access-token
+
+  - it: keeps the signalfx token out of the config map
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.signalfx.enabled: true
+      otelGateway.exporters.signalfx.realm: us1
+      otelGateway.exporters.signalfx.accessTokenSecret.name: o11y-token
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'access_token: \$\{env:SIGNALFX_ACCESS_TOKEN\}'
+
+  - it: configures the OTLP/HTTP exporter endpoint and Secret-backed Authorization header
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.otlphttp.enabled: true
+      otelGateway.exporters.otlphttp.endpoint: https://otlp.example.test/v1/metrics
+      otelGateway.exporters.otlphttp.authorizationSecret.name: otlp-http-auth
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'otlphttp:\n\s+endpoint: "https://otlp.example.test/v1/metrics"\n\s+headers:\n\s+Authorization: \$\{env:OTLPHTTP_AUTHORIZATION\}'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'exporters: \["debug","otlphttp"\]'
+
+  - it: wires the OTLP/HTTP Authorization Secret key into the collector container
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.otlphttp.enabled: true
+      otelGateway.exporters.otlphttp.endpoint: https://otlp.example.test/v1/metrics
+      otelGateway.exporters.otlphttp.authorizationSecret.name: otlp-http-auth
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OTLPHTTP_AUTHORIZATION
+            valueFrom:
+              secretKeyRef:
+                name: otlp-http-auth
+                key: authorization
+
+  - it: configures the OTLP/gRPC exporter endpoint and Secret-backed Authorization header
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.otlp.enabled: true
+      otelGateway.exporters.otlp.endpoint: grpc.example.test:4317
+      otelGateway.exporters.otlp.authorizationSecret.name: otlp-grpc-auth
+    template: templates/otel_gateway_configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'otlp:\n\s+endpoint: "grpc.example.test:4317"\n\s+headers:\n\s+Authorization: \$\{env:OTLP_AUTHORIZATION\}'
+      - matchRegex:
+          path: data["relay.yaml"]
+          pattern: 'exporters: \["debug","otlp"\]'
+
+  - it: wires the OTLP/gRPC Authorization Secret key into the collector container
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.otlp.enabled: true
+      otelGateway.exporters.otlp.endpoint: grpc.example.test:4317
+      otelGateway.exporters.otlp.authorizationSecret.name: otlp-grpc-auth
+    template: templates/otel_gateway_deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OTLP_AUTHORIZATION
+            valueFrom:
+              secretKeyRef:
+                name: otlp-grpc-auth
+                key: authorization
+
+  - it: exposes OTLP ports on the service
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+    template: templates/otel_gateway_service.yaml
+    asserts:
+      - equal:
+          path: spec.ports[0].port
+          value: 4317
+      - equal:
+          path: spec.ports[1].port
+          value: 4318
+
+  - it: only exposes the prometheus port when that exporter is enabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.exporters.prometheus.enabled: true
+    template: templates/otel_gateway_service.yaml
+    asserts:
+      - contains:
+          path: spec.ports
+          content:
+            name: prometheus
+            port: 8889
+            targetPort: prometheus
+            protocol: TCP
+
+  - it: omits the network policy when explicitly disabled
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+      otelGateway.networkPolicy.enabled: false
+    template: templates/otel_gateway_networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: enables the network policy by default and restricts ingress to the namespace
+    set:
+      otelGateway.enabled: true
+      otelGateway.image.tag: "0.130.0"
+    template: templates/otel_gateway_networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+      - equal:
+          path: spec.ingress[0].from[0]
+          value:
+            podSelector: {}
