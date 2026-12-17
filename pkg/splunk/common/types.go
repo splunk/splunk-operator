@@ -71,6 +71,13 @@ type StatefulSetScaleDownFinisher interface {
 	FinishScaleDown(context.Context, int32) (bool, error)
 }
 
+// StatefulSetScaleDownPVCDisposition optionally chooses whether PVCs for a
+// removed StatefulSet Pod are deleted. Managers without this interface retain
+// the default behavior of deleting the PVCs.
+type StatefulSetScaleDownPVCDisposition interface {
+	DeletePVCsOnScaleDown(context.Context, int32, string) (bool, error)
+}
+
 // StatefulSetRecycleOrderer optionally lets a manager defer recycling a
 // specific ordinal during a rolling update, so the generic loop tries a
 // lower ordinal instead this reconcile rather than stopping. Managers that

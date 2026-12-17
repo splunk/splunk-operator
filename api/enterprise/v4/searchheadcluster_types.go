@@ -20,6 +20,7 @@ package v4
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
 // default all fields to being optional
@@ -242,6 +243,11 @@ type SearchHeadClusterStatus struct {
 	// about to be disrupted, before recycling or removing it.
 	// +optional
 	CaptainTransfer *CaptainTransferStatus `json:"captainTransfer,omitempty"`
+
+	// Lifecycle stores the active or recently completed Noah SHC scale-in.
+	// It is absent when no lifecycle operation is retained.
+	// +optional
+	Lifecycle *SearchHeadClusterLifecycleStatus `json:"lifecycle,omitempty"`
 }
 
 // CaptainTransferStatus tracks an in-progress attempt to hand captaincy away
@@ -258,6 +264,129 @@ type CaptainTransferStatus struct {
 	// +optional
 	MemberName *string `json:"memberName,omitempty"`
 }
+
+// SearchHeadClusterLifecycleStatus records one restart-safe Noah SHC scale-in.
+// It is controller-owned and also prevents a second disruptive member operation
+// from starting before the current scale-in has completed.
+type SearchHeadClusterLifecycleStatus struct {
+	// Kind identifies the lifecycle operation.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=ScaleIn
+	Kind SearchHeadClusterLifecycleKind `json:"kind"`
+
+	// Checkpoint is the durable progress point reached by the operation.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=Preparing;ActionPending;ScaleDownPending;Completed;Blocked
+	Checkpoint SearchHeadClusterLifecycleCheckpoint `json:"checkpoint"`
+
+	// Generation is the SearchHeadCluster generation that initiated the operation.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	Generation int64 `json:"generation"`
+
+	// Target identifies the exact StatefulSet and member affected by the operation.
+	// +kubebuilder:validation:Required
+	Target SearchHeadClusterLifecycleTarget `json:"target"`
+
+	// PendingAction is durably recorded before the controller performs the action.
+	// +optional
+	PendingAction *SearchHeadClusterLifecyclePendingAction `json:"pendingAction,omitempty"`
+
+	// Message explains why the operation is blocked, when applicable.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// StartedAt records when the operation was created.
+	// +kubebuilder:validation:Required
+	StartedAt metav1.Time `json:"startedAt"`
+
+	// LastTransitionTime records the last checkpoint change.
+	// +kubebuilder:validation:Required
+	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
+
+	// CompletedAt records when all scale-in postconditions became true.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// SearchHeadClusterLifecycleKind identifies an SHC lifecycle operation.
+type SearchHeadClusterLifecycleKind string
+
+const (
+	SearchHeadClusterLifecycleScaleIn SearchHeadClusterLifecycleKind = "ScaleIn"
+)
+
+// SearchHeadClusterLifecycleCheckpoint identifies durable lifecycle progress.
+type SearchHeadClusterLifecycleCheckpoint string
+
+const (
+	SearchHeadClusterLifecyclePreparing        SearchHeadClusterLifecycleCheckpoint = "Preparing"
+	SearchHeadClusterLifecycleActionPending    SearchHeadClusterLifecycleCheckpoint = "ActionPending"
+	SearchHeadClusterLifecycleScaleDownPending SearchHeadClusterLifecycleCheckpoint = "ScaleDownPending"
+	SearchHeadClusterLifecycleCompleted        SearchHeadClusterLifecycleCheckpoint = "Completed"
+	SearchHeadClusterLifecycleBlocked          SearchHeadClusterLifecycleCheckpoint = "Blocked"
+)
+
+// SearchHeadClusterLifecycleTarget fences the operation to one exact member
+// and one scale-down step. RequestedReplicas preserves the user's request if
+// it changes while this step is in progress.
+type SearchHeadClusterLifecycleTarget struct {
+	// UID of the StatefulSet incarnation whose member is being removed.
+	// +kubebuilder:validation:Required
+	StatefulSetUID k8stypes.UID `json:"statefulSetUID"`
+	// Replica count before this one-member scale-in step.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	SourceReplicas int32 `json:"sourceReplicas"`
+	// Replica count after this one-member scale-in step.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=0
+	TargetReplicas int32 `json:"targetReplicas"`
+	// User-requested replica count when the lifecycle operation started.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=0
+	RequestedReplicas int32 `json:"requestedReplicas"`
+	// Name of the search-head cluster member being removed.
+	// +kubebuilder:validation:Required
+	MemberName string `json:"memberName"`
+	// Name of the Pod incarnation being removed.
+	// +kubebuilder:validation:Required
+	PodName string `json:"podName"`
+	// UID of the Pod incarnation being removed.
+	// +kubebuilder:validation:Required
+	SourcePodUID k8stypes.UID `json:"sourcePodUID"`
+	// PVC outcome captured for this scale-in operation.
+	// +kubebuilder:validation:Required
+	PVCDisposition SearchHeadClusterLifecyclePVCDisposition `json:"pvcDisposition"`
+}
+
+// SearchHeadClusterLifecyclePVCDisposition is captured when scale-in starts
+// so a reconcile restart cannot change the chosen PVC outcome mid-operation.
+// +kubebuilder:validation:Enum=Delete;Retain
+type SearchHeadClusterLifecyclePVCDisposition string
+
+const (
+	SearchHeadClusterLifecyclePVCDelete SearchHeadClusterLifecyclePVCDisposition = "Delete"
+	SearchHeadClusterLifecyclePVCRetain SearchHeadClusterLifecyclePVCDisposition = "Retain"
+)
+
+// SearchHeadClusterLifecyclePendingAction is the single side effect authorized
+// by a persisted lifecycle checkpoint.
+type SearchHeadClusterLifecyclePendingAction struct {
+	// Type of the operation the controller is allowed to perform next.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=RemoveMember;WaitForMemberRemoval;SetReplicas
+	Type SearchHeadClusterLifecycleActionType `json:"type"`
+}
+
+// SearchHeadClusterLifecycleActionType identifies an externally meaningful action.
+type SearchHeadClusterLifecycleActionType string
+
+const (
+	SearchHeadClusterLifecycleRemoveMember         SearchHeadClusterLifecycleActionType = "RemoveMember"
+	SearchHeadClusterLifecycleWaitForMemberRemoval SearchHeadClusterLifecycleActionType = "WaitForMemberRemoval"
+	SearchHeadClusterLifecycleSetReplicas          SearchHeadClusterLifecycleActionType = "SetReplicas"
+)
 
 type UpgradePhase string
 

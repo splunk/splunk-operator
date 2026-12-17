@@ -264,6 +264,41 @@ func TestGetSearchHeadCaptainMembers(t *testing.T) {
 	splunkClientTester(t, "TestGetSearchHeadCaptainMembers", 503, "", wantRequest, test)
 }
 
+func TestGetSearchHeadClusterConsensusInfo(t *testing.T) {
+	wantRequest, _ := http.NewRequest("GET", "https://localhost:8089/services/shcluster/member/consensus?count=0&output_mode=json", nil)
+	test := func(c splunk.SplunkClient) error {
+		info, err := c.GetSearchHeadClusterConsensusInfo()
+		if err != nil {
+			return err
+		}
+		want := "https://search-head-0:8089, https://search-head-1:8089"
+		if info.ServersList != want {
+			t.Errorf("ServersList = %q; want %q", info.ServersList, want)
+		}
+		return nil
+	}
+	body := `{"entry":[{"content":{"configuration_id":22,"servers_list":"https://search-head-0:8089, https://search-head-1:8089"}}]}`
+	splunkClientTester(t, "TestGetSearchHeadClusterConsensusInfo", 200, body, wantRequest, test)
+
+	for _, invalidBody := range []string{`{"entry":[]}`} {
+		testInvalidResponse := func(c splunk.SplunkClient) error {
+			if _, err := c.GetSearchHeadClusterConsensusInfo(); err == nil {
+				t.Error("GetSearchHeadClusterConsensusInfo returned nil error for invalid response")
+			}
+			return nil
+		}
+		splunkClientTester(t, "TestGetSearchHeadClusterConsensusInfo invalid response", 200, invalidBody, wantRequest, testInvalidResponse)
+	}
+
+	testErrorResponse := func(c splunk.SplunkClient) error {
+		if _, err := c.GetSearchHeadClusterConsensusInfo(); err == nil {
+			t.Error("GetSearchHeadClusterConsensusInfo returned nil error for failed request")
+		}
+		return nil
+	}
+	splunkClientTester(t, "TestGetSearchHeadClusterConsensusInfo HTTP error", 503, "", wantRequest, testErrorResponse)
+}
+
 func TestSetSearchHeadDetention(t *testing.T) {
 	wantRequest, _ := http.NewRequest("POST", "https://localhost:8089/services/shcluster/member/control/control/set_manual_detention?manual_detention=on", nil)
 	test := func(c splunk.SplunkClient) error {

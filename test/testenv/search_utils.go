@@ -48,6 +48,16 @@ type SearchJobResultsResponse struct {
 	Results []SearchJobResponseResults `json:"results"`
 }
 
+// SearchExportFatalError represents a fatal message returned by Splunk's
+// synchronous search export endpoint.
+type SearchExportFatalError struct {
+	Message string
+}
+
+func (e *SearchExportFatalError) Error() string {
+	return fmt.Sprintf("search export returned fatal message: %s", e.Message)
+}
+
 // SearchJobResponseFields represents the fields in results from non-transforming searches
 type SearchJobResponseFields struct {
 	Name string
@@ -74,13 +84,21 @@ func splunkdCurlExec(ctx context.Context, deployment *Deployment, podName string
 
 // PerformSearchSync performs a synchronous search within splunk and returns the search results
 func PerformSearchSync(ctx context.Context, deployment *Deployment, podName string, search string) (string, error) {
-	curlArgs := fmt.Sprintf("https://localhost:8089/services/search/jobs/export -d output_mode=json -d search=\"search %s\"", search)
+	curlArgs := fmt.Sprintf("https://localhost:8089/services/search/jobs/export -d output_mode=json -d search=\"%s\"", searchExportQuery(search))
 	resp, err := splunkdCurlExec(ctx, deployment, podName, curlArgs)
 	if err != nil {
 		return "", err
 	}
 	logf.Log.Info("Output of search Query", "search", search, "output", resp)
 	return resp, nil
+}
+
+func searchExportQuery(search string) string {
+	query := strings.TrimSpace(search)
+	if fields := strings.Fields(query); len(fields) > 0 && strings.EqualFold(fields[0], "savedsearch") {
+		return query
+	}
+	return "search " + query
 }
 
 // ParseSearchExportResults decodes all result rows from a synchronous Splunk
@@ -97,10 +115,19 @@ func ParseSearchExportResults[T any](response string) ([]T, error) {
 		}
 
 		var row struct {
-			Result json.RawMessage `json:"result"`
+			Result   json.RawMessage `json:"result"`
+			Messages []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"messages"`
 		}
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			return nil, fmt.Errorf("parse search export line %d: %w", lineNumber+1, err)
+		}
+		for _, message := range row.Messages {
+			if strings.EqualFold(message.Type, "FATAL") {
+				return nil, &SearchExportFatalError{Message: message.Text}
+			}
 		}
 		if len(row.Result) == 0 || string(row.Result) == "null" {
 			continue

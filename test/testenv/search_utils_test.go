@@ -15,6 +15,8 @@
 package testenv
 
 import (
+	"errors"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -37,6 +39,16 @@ var _ = Describe("Search export result parsing", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(results).To(Equal([]map[string]string{{"count": "1"}}))
+	})
+
+	It("returns fatal Splunk messages as terminal errors", func() {
+		_, err := ParseSearchExportResults[map[string]string](
+			`{"messages":[{"type":"FATAL","text":"The savedsearch command can only be used as the first command on a search"}]}`,
+		)
+
+		var fatalErr *SearchExportFatalError
+		Expect(errors.As(err, &fatalErr)).To(BeTrue())
+		Expect(err).To(MatchError(ContainSubstring("savedsearch command can only be used as the first command")))
 	})
 
 	It("returns every result row for a non-transforming search", func() {
@@ -77,3 +89,11 @@ var _ = Describe("Search export result parsing", func() {
 		Entry("a non-string result field", `{"result":{"count":1}}`, "parse search export result"),
 	)
 })
+
+var _ = DescribeTable("formats synchronous export queries",
+	func(search, expected string) {
+		Expect(searchExportQuery(search)).To(Equal(expected))
+	},
+	Entry("prefixes a normal search expression", "index=_internal | stats count", "search index=_internal | stats count"),
+	Entry("runs a saved search as the first command", "savedsearch marker | table value", "savedsearch marker | table value"),
+)

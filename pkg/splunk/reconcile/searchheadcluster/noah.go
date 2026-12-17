@@ -260,6 +260,7 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 		HandleStalePodOrTerminalFailure: k8sops.HandleStalePodOrTerminalFailure,
 		UpdateStatefulSetPods:           k8sops.UpdateStatefulSetPods,
 		ApplySecret:                     k8sops.ApplySecret,
+		DeleteStatefulSetPodPVCs:        k8sops.DeleteStatefulSetPodPVCs,
 	})
 	clientService := resources.GetSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, splcommon.SplunkSearchHead, false)
 	if clientService.Spec.Type == corev1.ServiceTypeExternalName {
