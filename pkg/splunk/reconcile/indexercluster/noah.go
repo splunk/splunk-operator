@@ -39,6 +39,7 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
+
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig/smartbus"
@@ -55,7 +56,7 @@ const (
 // applyNoahIndexerCluster reconciles the Kubernetes resources required to
 // start and roll out a Noah-selected IndexerCluster and verifies its expected
 // Noah peers.
-func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster) (result reconcile.Result, err error) {
+func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, policy splcommon.SplunkVersionPolicy) (result reconcile.Result, err error) {
 	result = reconcile.Result{RequeueAfter: noahIndexerPollInterval}
 	previousPhase := cr.Status.Phase
 	previousReplicas := cr.Status.Replicas
@@ -131,7 +132,7 @@ func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerCli
 	}
 	podManager := newNoahIndexerPodManager(client, cr, dependency.Runtime)
 
-	statefulSet, phase, applyErr := applyNoahIndexerResources(ctx, client, cr, podManager)
+	statefulSet, phase, applyErr := applyNoahIndexerResources(ctx, client, cr, podManager, policy)
 	if applyErr != nil {
 		if outcome, outcomeErr, handled := noahIndexerOutcomeFromError(applyErr, previousPhase); handled {
 			setOutcome(outcome)
@@ -139,6 +140,11 @@ func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerCli
 		}
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Failed to apply Noah IndexerCluster resources")
 		return result, applyErr
+	}
+
+	if statefulSet == nil && phase == enterpriseApi.PhasePending {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
 	}
 
 	appliedReplicas, replicaErr := noahIndexerStatefulSetReplicas(statefulSet)
@@ -170,7 +176,7 @@ func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerCli
 	return result, err
 }
 
-func applyNoahIndexerResources(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, podManager *noahIndexerPodManager) (*appsv1.StatefulSet, enterpriseApi.Phase, error) {
+func applyNoahIndexerResources(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, podManager *noahIndexerPodManager, policy splcommon.SplunkVersionPolicy) (*appsv1.StatefulSet, enterpriseApi.Phase, error) {
 	if cr.Spec.LicenseManagerRef.Name != "" {
 		statefulSetKey := types.NamespacedName{
 			Name:      splutil.GetSplunkStatefulsetName(splcommon.SplunkIndexer, cr.Name),
@@ -226,6 +232,14 @@ func applyNoahIndexerResources(ctx context.Context, client splcommon.ControllerC
 	)
 	if err != nil {
 		return nil, enterpriseApi.PhaseError, fmt.Errorf("build Noah indexer StatefulSet: %w", err)
+	}
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		return statefulSet, enterpriseApi.PhaseError, checkErr
+	}
+	if !allowed {
+		return nil, enterpriseApi.PhasePending, nil
 	}
 
 	phase, err := podManager.Update(ctx, client, statefulSet, cr.Spec.Replicas)
@@ -1456,13 +1470,10 @@ func noahIndexerClusterDomain(statefulSet *appsv1.StatefulSet) (string, error) {
 	if statefulSet == nil {
 		return "", fmt.Errorf("Noah indexer StatefulSet is nil")
 	}
-	containerIndex := slices.IndexFunc(statefulSet.Spec.Template.Spec.Containers, func(container corev1.Container) bool {
-		return container.Name == "splunk"
-	})
-	if containerIndex < 0 {
+	container := splutil.GetSplunkContainer(&statefulSet.Spec.Template.Spec)
+	if container == nil {
 		return "", fmt.Errorf("Noah indexer StatefulSet %s/%s is missing the splunk container", statefulSet.Namespace, statefulSet.Name)
 	}
-	container := statefulSet.Spec.Template.Spec.Containers[containerIndex]
 	envIndex := slices.IndexFunc(container.Env, func(env corev1.EnvVar) bool {
 		return env.Name == resources.ClusterDomainEnvName
 	})

@@ -39,7 +39,7 @@ import (
 )
 
 var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
-	var originalApplyIngestorCluster func(context.Context, splcommon.ControllerClient, *enterpriseApi.IngestorCluster) (reconcile.Result, error)
+	var originalApplyIngestorCluster = ingestorcluster.ApplyIngestorCluster
 
 	BeforeEach(func() {
 		originalApplyIngestorCluster = ingestorcluster.ApplyIngestorCluster
@@ -54,7 +54,7 @@ var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
 
 		It("Get IngestorCluster custom resource should fail", func() {
 			namespace := "ns-splunk-ing-1"
-			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -71,7 +71,7 @@ var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
 			namespace := "ns-splunk-ing-2"
 			annotations := make(map[string]string)
 			annotations[enterpriseApi.IngestorClusterPausedAnnotation] = "true"
-			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -118,7 +118,7 @@ var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
 
 		It("Create IngestorCluster custom resource should succeeded", func() {
 			namespace := "ns-splunk-ing-3"
-			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -161,7 +161,7 @@ var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-ing-4"
-			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -271,7 +271,7 @@ var _ = Describe("IngestorCluster Controller", Label("integration"), func() {
 			icSpec := testutils.NewIngestorCluster("test", namespace, "image", objStorage, queue)
 			Expect(c.Create(ctx, icSpec)).Should(Succeed())
 
-			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+			ingestorcluster.ApplyIngestorCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.IngestorCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

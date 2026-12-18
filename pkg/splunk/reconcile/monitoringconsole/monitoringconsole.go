@@ -46,7 +46,7 @@ import (
 const monitoringConsoleConfigRev = "monitoringConsoleConfigRev"
 
 // apply owns the request-level MonitoringConsole reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "MonitoringConsole", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -89,7 +89,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	// Pass event recorder through context
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
-	result, err := ApplyMonitoringConsole(ctx, client, instance)
+	result, err := ApplyMonitoringConsole(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -132,7 +132,7 @@ var Apply = apply
 var ApplyMonitoringConsole = applyMonitoringConsole
 
 // applyMonitoringConsole reconciles the StatefulSet for a MonitoringConsole.
-func applyMonitoringConsole(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+func applyMonitoringConsole(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.MonitoringConsole, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{Requeue: true, RequeueAfter: 5 * time.Second}
 	eventPublisher := k8sops.GetEventPublisher(ctx, cr)
@@ -256,6 +256,16 @@ func applyMonitoringConsole(ctx context.Context, client splcommon.ControllerClie
 			}
 			return result, validationErr
 		}
+	}
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
 	}
 
 	phase, err := (&k8sops.DefaultStatefulSetPodManager{}).Update(ctx, client, statefulSet, 1)

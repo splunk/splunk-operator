@@ -51,7 +51,7 @@ var _ = Describe("LicenseMaster Controller", Label("integration"), func() {
 
 		It("Get LicenseMaster custom resource should failed", func() {
 			namespace := "ns-splunk-lmaster-1"
-			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster) (reconcile.Result, error) {
+			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -64,7 +64,7 @@ var _ = Describe("LicenseMaster Controller", Label("integration"), func() {
 
 		It("Create LicenseMaster custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-lmaster-2"
-			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster) (reconcile.Result, error) {
+			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -83,7 +83,7 @@ var _ = Describe("LicenseMaster Controller", Label("integration"), func() {
 
 		It("Create LicenseMaster custom resource should succeeded", func() {
 			namespace := "ns-splunk-lmaster-3"
-			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster) (reconcile.Result, error) {
+			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 
@@ -96,7 +96,7 @@ var _ = Describe("LicenseMaster Controller", Label("integration"), func() {
 		})
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-lmaster-4"
-			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster) (reconcile.Result, error) {
+			licensemaster.ApplyLicenseMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.LicenseMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}

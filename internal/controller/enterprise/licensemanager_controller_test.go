@@ -56,7 +56,7 @@ var _ = Describe("LicenseManager Controller", Label("integration"), func() {
 
 		It("Get LicenseManager custom resource should failed", func() {
 			namespace := "ns-splunk-lm-1"
-			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (ctrlreconcile.Result, error) {
+			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (ctrlreconcile.Result, error) {
 				return ctrlreconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -69,7 +69,7 @@ var _ = Describe("LicenseManager Controller", Label("integration"), func() {
 
 		It("Create LicenseManager custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-lm-2"
-			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (ctrlreconcile.Result, error) {
+			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (ctrlreconcile.Result, error) {
 				return ctrlreconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -88,7 +88,7 @@ var _ = Describe("LicenseManager Controller", Label("integration"), func() {
 
 		It("Create LicenseManager custom resource should succeeded", func() {
 			namespace := "ns-splunk-lm-3"
-			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (ctrlreconcile.Result, error) {
+			reconcile.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (ctrlreconcile.Result, error) {
 				return ctrlreconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -101,7 +101,7 @@ var _ = Describe("LicenseManager Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-lm-4"
-			reconcile.ApplyLicenseManager = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.LicenseManager) (ctrlreconcile.Result, error) {
+			reconcile.ApplyLicenseManager = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.LicenseManager, _ splcommon.SplunkVersionPolicy) (ctrlreconcile.Result, error) {
 				return ctrlreconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -167,7 +167,7 @@ var _ = Describe("LicenseManager Controller", Label("integration"), func() {
 			ssSpec := testutils.NewLicenseManager("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			reconcile.ApplyLicenseManager = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.LicenseManager) (ctrlreconcile.Result, error) {
+			reconcile.ApplyLicenseManager = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.LicenseManager, _ splcommon.SplunkVersionPolicy) (ctrlreconcile.Result, error) {
 				return ctrlreconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

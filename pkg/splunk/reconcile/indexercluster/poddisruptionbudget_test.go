@@ -97,11 +97,11 @@ func TestApplySkipsPodDisruptionBudgetDuringDeletion(t *testing.T) {
 
 	original := ApplyIndexerClusterManager
 	t.Cleanup(func() { ApplyIndexerClusterManager = original })
-	ApplyIndexerClusterManager = func(context.Context, splcommon.ControllerClient, *enterpriseApi.IndexerCluster) (reconcile.Result, error) {
+	ApplyIndexerClusterManager = func(context.Context, splcommon.ControllerClient, *enterpriseApi.IndexerCluster, splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 		return reconcile.Result{}, nil
 	}
 
-	_, err := apply(t.Context(), client, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, record.NewFakeRecorder(1))
+	_, err := apply(t.Context(), client, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, record.NewFakeRecorder(1), nil)
 
 	require.NoError(t, err)
 	assert.Empty(t, client.Calls["Create"])

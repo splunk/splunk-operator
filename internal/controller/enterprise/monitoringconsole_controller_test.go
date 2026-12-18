@@ -41,7 +41,7 @@ var _ = Describe("MonitoringConsole Controller", Label("integration"), func() {
 
 		It("Get MonitoringConsole custom resource should failed", func() {
 			namespace := "ns-splunk-mc-1"
-			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -54,7 +54,7 @@ var _ = Describe("MonitoringConsole Controller", Label("integration"), func() {
 
 		It("Create MonitoringConsole custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-mc-2"
-			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -73,7 +73,7 @@ var _ = Describe("MonitoringConsole Controller", Label("integration"), func() {
 
 		It("Create MonitoringConsole custom resource should succeeded", func() {
 			namespace := "ns-splunk-mc-3"
-			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -86,7 +86,7 @@ var _ = Describe("MonitoringConsole Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-mc-4"
-			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -152,7 +152,7 @@ var _ = Describe("MonitoringConsole Controller", Label("integration"), func() {
 			ssSpec := testutils.NewMonitoringConsole("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole) (reconcile.Result, error) {
+			monitoringconsole.ApplyMonitoringConsole = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.MonitoringConsole, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

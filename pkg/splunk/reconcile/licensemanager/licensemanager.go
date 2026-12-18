@@ -18,6 +18,7 @@ package licensemanager
 import (
 	"context"
 	"fmt"
+
 	"reflect"
 	"time"
 
@@ -49,7 +50,7 @@ import (
 const pauseRetryDelay = 30 * time.Second
 
 // apply owns the request-level LicenseManager reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "LicenseManager", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -84,7 +85,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
-	result, err := ApplyLicenseManager(ctx, client, instance)
+	result, err := ApplyLicenseManager(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -126,7 +127,7 @@ var Apply = apply
 // ApplyLicenseManager reconciles the state for the Splunk Enterprise license manager.
 var ApplyLicenseManager = applyLicenseManager
 
-func applyLicenseManager(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.LicenseManager) (reconcile.Result, error) {
+func applyLicenseManager(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.LicenseManager, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -259,6 +260,16 @@ func applyLicenseManager(ctx context.Context, client splcommon.ControllerClient,
 	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
+	}
+
 	phase, err := mgr.Update(ctx, client, statefulSet, 1)
 	if err != nil {
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Failed to update pods")

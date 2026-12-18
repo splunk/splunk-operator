@@ -164,7 +164,7 @@ func TestApplyClusterManager(t *testing.T) {
 	revised.Spec.Image = "splunk/test"
 	revised.SetGroupVersionKind(gvk)
 	reconcileFn := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyClusterManager(ctx, c, cr.(*enterpriseApi.ClusterManager), nil)
+		_, err := ApplyClusterManager(ctx, c, cr.(*enterpriseApi.ClusterManager), nil, nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -175,7 +175,7 @@ func TestApplyClusterManager(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplyClusterManager(ctx, c, cr.(*enterpriseApi.ClusterManager), nil)
+		_, err := ApplyClusterManager(ctx, c, cr.(*enterpriseApi.ClusterManager), nil, nil)
 		return true, err
 	}
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
@@ -187,7 +187,7 @@ func TestApplyClusterManager(t *testing.T) {
 	c := spltest.NewMockClientWithNamespaces("test", "default")
 	_ = errors.New(splcommon.Rerr)
 	current.Kind = "ClusterManager"
-	_, err := ApplyClusterManager(ctx, c, &current, nil)
+	_, err := ApplyClusterManager(ctx, c, &current, nil, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -254,7 +254,7 @@ func TestApplyClusterManager(t *testing.T) {
 	}
 
 	current.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &current, nil)
+	_, err = ApplyClusterManager(ctx, c, &current, nil, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -271,7 +271,7 @@ func TestApplyClusterManager(t *testing.T) {
 	current.Status.SmartStore.VolList[0].SecretRef = "s3-secret"
 	current.Status.ResourceRevMap["s3-secret"] = "v2"
 	current.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &current, nil)
+	_, err = ApplyClusterManager(ctx, c, &current, nil, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -286,7 +286,7 @@ func TestApplyClusterManager(t *testing.T) {
 	current.Spec.SmartStore.VolList[0].SecretRef = ""
 	current.Spec.SmartStore.Defaults.IndexAndGlobalCommonSpec.VolName = "msos_s2s3_vol"
 	current.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &current, nil)
+	_, err = ApplyClusterManager(ctx, c, &current, nil, nil)
 	if err != nil {
 		t.Errorf("Don't expected error here")
 	}
@@ -343,7 +343,7 @@ func TestApplyClusterManager(t *testing.T) {
 		},
 	}
 	current.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &current, nil)
+	_, err = ApplyClusterManager(ctx, c, &current, nil, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -361,7 +361,7 @@ func TestApplyClusterManager(t *testing.T) {
 	rerr := errors.New(splcommon.Rerr)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
 	current.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &current, nil)
+	_, err = ApplyClusterManager(ctx, c, &current, nil, nil)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -564,7 +564,7 @@ func TestClusterManagerSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the cluster manager spec
-	_, err := ApplyClusterManager(ctx, c, &cm, nil)
+	_, err := ApplyClusterManager(ctx, c, &cm, nil, nil)
 
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
@@ -596,7 +596,7 @@ func TestSmartstoreApplyClusterManagerFailsOnInvalidSmartStoreConfig(t *testing.
 
 	client := spltest.NewMockClient()
 
-	_, err := ApplyClusterManager(context.TODO(), client, &cr, nil)
+	_, err := ApplyClusterManager(context.TODO(), client, &cr, nil, nil)
 	// ValidateSplunkSmartstoreSpec is called inside validateClusterManagerSpec — stalled, returns terminal error
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
@@ -764,7 +764,7 @@ func TestApplyClusterManagerWithSmartstore(t *testing.T) {
 
 	// Without S3 keys, ApplyClusterManager should fail
 	current.Kind = "ClusterManager"
-	_, err := ApplyClusterManager(ctx, client, &current, nil)
+	_, err := ApplyClusterManager(ctx, client, &current, nil, nil)
 	if err == nil {
 		t.Errorf("ApplyClusterManager should fail without S3 secrets configured")
 	}
@@ -794,7 +794,7 @@ func TestApplyClusterManagerWithSmartstore(t *testing.T) {
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
 		current.Kind = "ClusterManager"
-		_, err := ApplyClusterManager(context.Background(), c, cr.(*enterpriseApi.ClusterManager), nil)
+		_, err := ApplyClusterManager(context.Background(), c, cr.(*enterpriseApi.ClusterManager), nil, nil)
 		return err
 	}
 
@@ -825,12 +825,12 @@ func TestApplyClusterManagerWithSmartstore(t *testing.T) {
 
 	current.Status.BundlePushTracker.NeedToPushManagerApps = true
 	current.Kind = "ClusterManager"
-	if _, err = ApplyClusterManager(context.Background(), client, &current, nil); err != nil {
+	if _, err = ApplyClusterManager(context.Background(), client, &current, nil, nil); err != nil {
 		t.Errorf("ApplyClusterManager() should not have returned error")
 	}
 
 	current.Spec.CommonSplunkSpec.EtcVolumeStorageConfig.StorageCapacity = "-abcd"
-	if _, err := ApplyClusterManager(context.Background(), client, &current, nil); err == nil {
+	if _, err := ApplyClusterManager(context.Background(), client, &current, nil, nil); err == nil {
 		t.Errorf("ApplyClusterManager() should have returned error")
 	}
 
@@ -840,7 +840,7 @@ func TestApplyClusterManagerWithSmartstore(t *testing.T) {
 	ss.Spec.Replicas = &replicas
 	ss.Spec.Template.Spec.Containers[0].Image = "splunk/splunk"
 	client.AddObject(ss)
-	if result, err := ApplyClusterManager(context.Background(), client, &current, nil); err == nil && !result.Requeue {
+	if result, err := ApplyClusterManager(context.Background(), client, &current, nil, nil); err == nil && !result.Requeue {
 		t.Errorf("ApplyClusterManager() should have returned error or result.requeue should have been false")
 	}
 
@@ -850,7 +850,7 @@ func TestApplyClusterManagerWithSmartstore(t *testing.T) {
 	client.AddObjects(objects)
 	current.Spec.CommonSplunkSpec.Mock = false
 
-	if _, err := ApplyClusterManager(context.Background(), client, &current, nil); err == nil {
+	if _, err := ApplyClusterManager(context.Background(), client, &current, nil, nil); err == nil {
 		t.Errorf("ApplyClusterManager() should have returned error")
 	}
 }
@@ -927,7 +927,7 @@ func TestAppFrameworkApplyClusterManagerShouldNotFail(t *testing.T) {
 	}
 
 	cm.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(context.Background(), client, &cm, nil)
+	_, err = ApplyClusterManager(context.Background(), client, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("ApplyClusterManager should not have returned error here.")
 	}
@@ -1027,7 +1027,7 @@ func TestApplyClusterManagerDeletion(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", appframework.TmpAppDownloadDir)
 	}
 	cm.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, &cm, nil)
+	_, err = ApplyClusterManager(ctx, c, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("ApplyClusterManager should not have returned error here.")
 	}
@@ -1131,7 +1131,7 @@ func TestChangeClusterManagerAnnotations(t *testing.T) {
 	stubCMMultisiteEnvVars(t)
 	cm.Kind = "ClusterManager"
 	client.Create(ctx, cm)
-	_, err = ApplyClusterManager(ctx, client, cm, nil)
+	_, err = ApplyClusterManager(ctx, client, cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}
@@ -1238,7 +1238,7 @@ func TestIsClusterManagerReadyForUpgrade(t *testing.T) {
 	}
 
 	// Apply the ClusterManager created above now that its LicenseManager is ready
-	_, err = ApplyClusterManager(ctx, client, &cm, nil)
+	_, err = ApplyClusterManager(ctx, client, &cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}
@@ -1449,7 +1449,7 @@ func TestClusterManagerWitReadyState(t *testing.T) {
 	// simulate create clustermanager instance before reconciliation
 	c.Create(ctx, clustermanager)
 
-	_, err := ApplyClusterManager(ctx, c, clustermanager, nil)
+	_, err := ApplyClusterManager(ctx, c, clustermanager, nil, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for clustermanager with app framework  %v", err)
 		debug.PrintStack()
@@ -1492,7 +1492,7 @@ func TestClusterManagerWitReadyState(t *testing.T) {
 
 	// call reconciliation
 	clustermanager.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, clustermanager, nil)
+	_, err = ApplyClusterManager(ctx, c, clustermanager, nil, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()
@@ -1613,7 +1613,7 @@ func TestClusterManagerWitReadyState(t *testing.T) {
 
 	// call reconciliation
 	clustermanager.Kind = "ClusterManager"
-	_, err = ApplyClusterManager(ctx, c, clustermanager, nil)
+	_, err = ApplyClusterManager(ctx, c, clustermanager, nil, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for cluster manager with app framework  %v", err)
 		debug.PrintStack()
@@ -1804,7 +1804,7 @@ func TestClusterManagerUpdatesMonitoringConsoleAnnotations(t *testing.T) {
 	if err := client.Create(ctx, cm); err != nil {
 		t.Fatalf("failed to create ClusterManager: %v", err)
 	}
-	_, err := ApplyClusterManager(ctx, client, cm, nil)
+	_, err := ApplyClusterManager(ctx, client, cm, nil, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}
@@ -1825,7 +1825,7 @@ func TestClusterManagerUpdatesMonitoringConsoleAnnotations(t *testing.T) {
 	if err := client.Create(ctx, mc); err != nil {
 		t.Fatalf("failed to create MonitoringConsole: %v", err)
 	}
-	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, mc)
+	_, err = monitoringconsole.ApplyMonitoringConsole(ctx, client, mc, nil)
 	if err != nil {
 		t.Errorf("applyMonitoringConsole should not have returned error; err=%v", err)
 	}

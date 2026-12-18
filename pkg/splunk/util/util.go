@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -156,6 +157,49 @@ func GetSplunkImage(specImage string) string {
 		return image
 	}
 	return defaultSplunkImage
+}
+
+// GetSplunkContainer returns the named Splunk container from a Pod spec, or nil
+// when it is absent. The returned pointer refers to the container in the spec.
+func GetSplunkContainer(spec *corev1.PodSpec) *corev1.Container {
+	if spec == nil {
+		return nil
+	}
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == "splunk" {
+			return &spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+var splunkReleaseTag = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$`)
+
+// SplunkImageFromReference pairs the image reference with its inferred version.
+func SplunkImageFromReference(image string) splcommon.SplunkImage {
+	return splcommon.SplunkImage{
+		Reference: image,
+		Version:   SplunkVersionFromImage(image),
+	}
+}
+
+// SplunkVersionFromImage infers a normalized release version from an image tag.
+// It returns nil when the version is unknown.
+func SplunkVersionFromImage(image string) *splcommon.SplunkVersion {
+	// A digest takes precedence over any attached tag, which might describe
+	// a different build. A registry port also carries no version information.
+	separator := strings.LastIndexByte(image, ':')
+	if separator < 0 || separator < strings.LastIndexByte(image, '/') || strings.Contains(image, "@") {
+		return nil
+	}
+	tag := image[separator+1:]
+	if !splunkReleaseTag.MatchString(tag) {
+		return nil
+	}
+	if strings.Count(tag, ".") == 1 {
+		tag += ".0"
+	}
+	return new(splcommon.SplunkVersion(tag))
 }
 
 // GetPortName enriches a port name with protocol information.

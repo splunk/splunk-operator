@@ -18,6 +18,7 @@ package clustermaster
 import (
 	"context"
 	"fmt"
+
 	"log/slog"
 	"reflect"
 	"time"
@@ -48,7 +49,7 @@ import (
 const numberOfClusterMasterReplicas int32 = 1
 
 // apply owns the request-level ClusterMaster reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "ClusterMaster", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -68,7 +69,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
 
-	result, err := ApplyClusterMaster(ctx, client, instance)
+	result, err := ApplyClusterMaster(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -82,7 +83,7 @@ var Apply = apply
 // ApplyClusterMaster reconciles the state of a Splunk Enterprise cluster manager.
 var ApplyClusterMaster = applyClusterMaster
 
-func applyClusterMaster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApiV3.ClusterMaster) (reconcile.Result, error) {
+func applyClusterMaster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApiV3.ClusterMaster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -234,6 +235,16 @@ func applyClusterMaster(ctx context.Context, client splcommon.ControllerClient, 
 	err = k8sops.ValidateMonitoringConsoleRef(ctx, client, statefulSet, extraEnv)
 	if err != nil {
 		return result, err
+	}
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, nil, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		cr.Status.Phase = enterpriseApi.PhaseError
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		cr.Status.Phase = enterpriseApi.PhasePending
+		return result, nil
 	}
 
 	clusterMasterManager := k8sops.DefaultStatefulSetPodManager{}

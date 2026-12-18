@@ -17,6 +17,7 @@ package ingestorcluster
 import (
 	"context"
 	"fmt"
+
 	"reflect"
 	"time"
 
@@ -51,7 +52,7 @@ const (
 )
 
 // apply owns the request-level IngestorCluster reconciliation boundary.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	var err error
 
 	logger := logging.FromContext(ctx).With("controller", "IngestorCluster", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
@@ -107,7 +108,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	// the Error phase apart from a CR that was already in Error.
 	previousPhase := instance.Status.Phase
 
-	result, err := ApplyIngestorCluster(ctx, client, instance)
+	result, err := ApplyIngestorCluster(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -164,7 +165,7 @@ var Apply = apply
 var ApplyIngestorCluster = applyIngestorCluster
 
 // applyIngestorCluster reconciles the state of an IngestorCluster custom resource.
-func applyIngestorCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IngestorCluster) (reconcile.Result, error) {
+func applyIngestorCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IngestorCluster, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	var err error
 
 	// Default requeue interval for the restart polling loop.
@@ -378,6 +379,16 @@ func applyIngestorCluster(ctx context.Context, client splcommon.ControllerClient
 	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
+	}
+
 	phase, err := mgr.Update(ctx, client, statefulSet, cr.Spec.Replicas)
 	cr.Status.ReadyReplicas = statefulSet.Status.ReadyReplicas
 	if err != nil {

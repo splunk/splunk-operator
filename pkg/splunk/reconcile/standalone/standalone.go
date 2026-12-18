@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"reflect"
 	"time"
 
@@ -47,7 +48,7 @@ import (
 )
 
 // apply owns the Standalone reconcile loop for one controller-runtime request.
-func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder) (reconcile.Result, error) {
+func apply(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 	logger := logging.FromContext(ctx).With("controller", "Standalone", "name", namespacedName.Name, "namespace", namespacedName.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
 	ctx = logging.WithLogger(ctx, logger)
 
@@ -84,7 +85,7 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
 	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, recorder)
 
-	result, err := ApplyStandalone(ctx, client, instance)
+	result, err := ApplyStandalone(ctx, client, instance, policy)
 	if result.Requeue && result.RequeueAfter != 0 {
 		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
 	}
@@ -129,7 +130,7 @@ var Apply = apply
 // operation while retaining status and event handling in apply.
 var ApplyStandalone = applyStandalone
 
-func applyStandalone(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.Standalone) (reconcile.Result, error) {
+func applyStandalone(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.Standalone, policy splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 
 	// unless modified, reconcile for this object will be requeued after 5 seconds
 	result := reconcile.Result{
@@ -346,6 +347,16 @@ func applyStandalone(ctx context.Context, client splcommon.ControllerClient, cr 
 
 	// Track previous ready replicas for scaling events
 	previousReadyReplicas := cr.Status.ReadyReplicas
+
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	if checkErr != nil {
+		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
+		return reconcile.Result{}, checkErr
+	}
+	if !allowed {
+		setPhaseAndConditions(enterpriseApi.PhasePending, "Waiting for Splunk version prerequisites")
+		return result, nil
+	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
 	phase, err := mgr.Update(ctx, client, statefulSet, cr.Spec.Replicas)

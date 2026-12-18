@@ -506,7 +506,7 @@ func TestApplyPaused(t *testing.T) {
 		t.Fatalf("failed to create MonitoringConsole: %v", err)
 	}
 
-	result, err := Apply(ctx, c, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, nil)
+	result, err := Apply(ctx, c, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, nil, nil)
 	if err != nil {
 		t.Fatalf("Apply() returned error: %v", err)
 	}
@@ -603,7 +603,7 @@ func TestApplyMonitoringConsole(t *testing.T) {
 	revised := current.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplyMonitoringConsole(context.Background(), c, cr.(*enterpriseApi.MonitoringConsole))
+		_, err := ApplyMonitoringConsole(context.Background(), c, cr.(*enterpriseApi.MonitoringConsole), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &current, createCalls, updateCalls)
@@ -660,7 +660,7 @@ func TestAppFrameworkApplyMonitoringConsoleShouldNotFail(t *testing.T) {
 	// to pass the validation stage, add the directory to download apps
 	_ = os.MkdirAll(splcommon.AppDownloadVolume, 0755)
 	defer os.RemoveAll(splcommon.AppDownloadVolume)
-	_, err = ApplyMonitoringConsole(ctx, client, &cr)
+	_, err = ApplyMonitoringConsole(ctx, client, &cr, nil)
 	if err != nil {
 		t.Errorf("ApplyMonitoringConsole should be successful")
 	}
@@ -683,7 +683,7 @@ func TestMonitoringConsoleSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	// Create a mock client
 	c := spltest.NewMockClient()
 	// Attempt to apply the monitoring console spec
-	_, err := ApplyMonitoringConsole(ctx, c, &mc)
+	_, err := ApplyMonitoringConsole(ctx, c, &mc, nil)
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
@@ -761,7 +761,7 @@ func TestMonitoringConsoleWithReadyState(t *testing.T) {
 	c.Create(ctx, statefulset)
 	// simulate create clustermanager instance before reconciliation
 	c.Create(ctx, monitoringconsole)
-	_, err := ApplyMonitoringConsole(ctx, c, monitoringconsole)
+	_, err := ApplyMonitoringConsole(ctx, c, monitoringconsole, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for indexer cluster %v", err)
 		debug.PrintStack()
@@ -784,7 +784,7 @@ func TestMonitoringConsoleWithReadyState(t *testing.T) {
 	manager.Spec.MonitoringConsoleRef.Name = monitoringconsole.Name
 	manager.Status.Phase = enterpriseApi.PhaseUpdating
 	require.NoError(t, c.Create(ctx, manager))
-	waitResult, waitErr := ApplyMonitoringConsole(ctx, c, monitoringconsole)
+	waitResult, waitErr := ApplyMonitoringConsole(ctx, c, monitoringconsole, nil)
 	require.NoError(t, waitErr)
 	require.Equal(t, 5*time.Second, waitResult.RequeueAfter)
 	require.NoError(t, c.Get(ctx, namespacedName, monitoringconsole))
@@ -815,7 +815,7 @@ func TestMonitoringConsoleWithReadyState(t *testing.T) {
 		debug.PrintStack()
 	}
 	// call reconciliation
-	_, err = ApplyMonitoringConsole(ctx, c, monitoringconsole)
+	_, err = ApplyMonitoringConsole(ctx, c, monitoringconsole, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for monitoring console with app framework  %v", err)
 		debug.PrintStack()
@@ -884,7 +884,7 @@ func TestMonitoringConsoleWithReadyState(t *testing.T) {
 		debug.PrintStack()
 	}
 	// call reconciliation
-	_, err = ApplyMonitoringConsole(ctx, c, monitoringconsole)
+	_, err = ApplyMonitoringConsole(ctx, c, monitoringconsole, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for monitoring console with app framework  %v", err)
 		debug.PrintStack()
@@ -965,7 +965,7 @@ func TestApplyMonitoringConsoleDeletion(t *testing.T) {
 		},
 	}
 	c.ListObj = &pvclist
-	_, err = ApplyMonitoringConsole(ctx, c, &mc)
+	_, err = ApplyMonitoringConsole(ctx, c, &mc, nil)
 	if err != nil {
 		t.Errorf("ApplyMonitoringConsole should not have returned error here.")
 	}

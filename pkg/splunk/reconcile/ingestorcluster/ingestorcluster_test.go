@@ -82,7 +82,7 @@ func TestApplyIngestorClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIngestorCluster(ctx, c, cr)
+		_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 
@@ -106,7 +106,7 @@ func TestApplyIngestorClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIngestorCluster(ctx, c, cr)
+		_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 
@@ -145,7 +145,7 @@ func TestApplyIngestorClusterTerminalFailures(t *testing.T) {
 			},
 		}
 
-		_, err := ApplyIngestorCluster(ctx, c, cr)
+		_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "expected TerminalError, got %v", err)
 	})
 }
@@ -343,7 +343,7 @@ func TestApplyIngestorCluster(t *testing.T) {
 	cr.Status.ReadyReplicas = cr.Spec.Replicas
 	cr.Status.TelAppInstalled = true
 
-	result, err := ApplyIngestorCluster(ctx, c, cr)
+	result, err := ApplyIngestorCluster(ctx, c, cr, nil)
 	assert.NoError(t, err)
 	assert.NotZero(t, result.RequeueAfter)
 	assert.NotEqual(t, enterpriseApi.PhaseError, cr.Status.Phase)
@@ -848,7 +848,7 @@ func TestApplyIngestorCluster_QueueCredsSecretLifecycle(t *testing.T) {
 	}
 
 	// --- Pass 1: reconcile creates the credentials Secret and mounts it ---
-	_, err := ApplyIngestorCluster(ctx, c, cr)
+	_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList := listIngestorCredsSecrets(t, ctx, c, crName)
@@ -886,7 +886,7 @@ func TestApplyIngestorCluster_QueueCredsSecretLifecycle(t *testing.T) {
 	rotated.Data["s3_secret_key"] = []byte("rotated-secret")
 	require.NoError(t, c.Update(ctx, rotated))
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList = listIngestorCredsSecrets(t, ctx, c, crName)
@@ -972,7 +972,7 @@ func TestApplyIngestorCluster_UsersLifecycle(t *testing.T) {
 	require.NoError(t, c.Create(ctx, cr))
 
 	// password Secret does not exist yet ---
-	_, err := ApplyIngestorCluster(ctx, c, cr)
+	_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, reconcile.TerminalError(nil)), "missing user Secret must be terminal, got %v", err)
 	reason, _ := splcommon.TerminalReason(err)
@@ -995,7 +995,7 @@ func TestApplyIngestorCluster_UsersLifecycle(t *testing.T) {
 	}
 	require.NoError(t, c.Create(ctx, userSecret))
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList := listIngestorCredsSecrets(t, ctx, c, crName)
@@ -1031,7 +1031,7 @@ func TestApplyIngestorCluster_UsersLifecycle(t *testing.T) {
 	userSecret.Data["password"] = []byte("rotated-pw")
 	require.NoError(t, c.Update(ctx, userSecret))
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	credsList = listIngestorCredsSecrets(t, ctx, c, crName)
@@ -1153,7 +1153,7 @@ func TestIngScaledUpScaledDownEvents(t *testing.T) {
 	}
 	_ = c.Create(ctx, pod)
 
-	_, err := ApplyIngestorCluster(ctx, c, cr)
+	_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 	assert.NoError(t, err)
 
 	// ===== Scale up =====
@@ -1172,7 +1172,7 @@ func TestIngScaledUpScaledDownEvents(t *testing.T) {
 		_ = c.Create(ctx, p)
 	}
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	assert.NoError(t, err)
 
 	_ = c.Get(ctx, client.ObjectKey{Name: splutil.GetSplunkStatefulsetName(splcommon.SplunkIngestor, cr.GetName()), Namespace: cr.GetNamespace()}, sts)
@@ -1180,7 +1180,7 @@ func TestIngScaledUpScaledDownEvents(t *testing.T) {
 	sts.Status.ReadyReplicas = threeReplicas
 	_ = c.Status().Update(ctx, sts)
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, enterpriseApi.PhaseReady, cr.Status.Phase)
 
@@ -1211,7 +1211,7 @@ func TestIngScaledUpScaledDownEvents(t *testing.T) {
 		_ = c.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: splutil.GetSplunkStatefulsetPodName(splcommon.SplunkIngestor, cr.GetName(), i), Namespace: cr.GetNamespace()}})
 	}
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, enterpriseApi.PhaseReady, cr.Status.Phase)
 	assert.Equal(t, oneReplica, cr.Status.ReadyReplicas)
@@ -1357,7 +1357,7 @@ func TestIngQueueRefChangeRollsPodsDeclarative(t *testing.T) {
 	require.NoError(t, c.Create(ctx, pod))
 
 	// --- Pass 1: reconcile with old queue ---
-	_, err := ApplyIngestorCluster(ctx, c, cr)
+	_, err := ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	cmListOld := listIngestorCredsConfigMaps(t, ctx, c, crName)
@@ -1379,7 +1379,7 @@ func TestIngQueueRefChangeRollsPodsDeclarative(t *testing.T) {
 	recorder.Events = []spltest.MockEvent{}
 	cr.Spec.QueueRef = corev1.ObjectReference{Name: queueNew.Name, Namespace: "test"}
 
-	_, err = ApplyIngestorCluster(ctx, c, cr)
+	_, err = ApplyIngestorCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 
 	// New queue config → new content-addressed names.

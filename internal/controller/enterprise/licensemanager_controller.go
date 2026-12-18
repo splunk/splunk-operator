@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
@@ -43,6 +44,7 @@ import (
 
 // LicenseManagerReconciler reconciles a LicenseManager object
 type LicenseManagerReconciler struct {
+	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
@@ -77,7 +79,7 @@ type LicenseManagerReconciler struct {
 func (r *LicenseManagerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "LicenseManager")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "LicenseManager")
-	return licensemanager.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
+	return licensemanager.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -46,6 +46,7 @@ import (
 	splstorage "github.com/splunk/splunk-operator/pkg/splunk/client/storage"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
@@ -191,7 +192,7 @@ func TestApplySearchHeadCluster(t *testing.T) {
 	revised := statefulSet.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplySearchHeadCluster(context.TODO(), c, cr.(*enterpriseApi.SearchHeadCluster))
+		_, err := ApplySearchHeadCluster(context.TODO(), c, cr.(*enterpriseApi.SearchHeadCluster), nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &statefulSet, createCalls, updateCalls)
@@ -202,7 +203,7 @@ func TestApplySearchHeadCluster(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplySearchHeadCluster(context.Background(), c, cr.(*enterpriseApi.SearchHeadCluster))
+		_, err := ApplySearchHeadCluster(context.Background(), c, cr.(*enterpriseApi.SearchHeadCluster), nil)
 		return true, err
 	}
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
@@ -243,7 +244,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 			}
 			namespace.Annotations = map[string]string{splcommon.AnnotationKVServiceAddr: step.address}
 			require.NoError(t, c.Update(ctx, namespace))
-			_, err := ApplySearchHeadCluster(ctx, c, cr)
+			_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
 			require.NoError(t, err)
 			var sharedName string
 			for _, role := range []splcommon.InstanceType{splcommon.SplunkDeployer, splcommon.SplunkSearchHead} {
@@ -310,7 +311,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 	}
 	require.NotNil(t, deployerPod)
 	require.NoError(t, c.Delete(ctx, deployerPod))
-	_, err := ApplySearchHeadCluster(ctx, c, cr)
+	_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
 	require.NoError(t, err)
 	var maps corev1.ConfigMapList
 	require.NoError(t, c.List(ctx, &maps, client.InNamespace(cr.Namespace), client.MatchingLabels{resources.LabelCRKind: cr.Kind, resources.LabelCRName: cr.Name}))
@@ -474,7 +475,7 @@ func TestSearchHeadSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the search head spec
-	_, err := ApplySearchHeadCluster(ctx, c, &shc)
+	_, err := ApplySearchHeadCluster(ctx, c, &shc, nil)
 
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
@@ -514,7 +515,7 @@ func TestApplySearchHeadClusterValidationFailure(t *testing.T) {
 		t.Errorf("shc CR creation failed: %v", err)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, c, shc)
+	_, err = ApplySearchHeadCluster(ctx, c, shc, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -553,7 +554,7 @@ func TestApplySearchHeadClusterDeployerPodTerminalFailure(t *testing.T) {
 	}
 
 	// Pass 1: creates the deployer StatefulSet (PhasePending); no error expected.
-	if _, err := ApplySearchHeadCluster(ctx, c, cr); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
 		t.Fatalf("pass 1 unexpectedly failed: %v", err)
 	}
 
@@ -588,7 +589,7 @@ func TestApplySearchHeadClusterDeployerPodTerminalFailure(t *testing.T) {
 
 	// Pass 2: deployer STS already exists with ReadyReplicas=0; the terminal pod
 	// is detected and the function must return a TerminalError with Stalled=True.
-	_, err := ApplySearchHeadCluster(ctx, c, cr)
+	_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("expected TerminalError for deployer ImagePullBackOff pod, got %v", err)
 	}
@@ -601,6 +602,7 @@ func TestApplySearchHeadClusterDeployerPodTerminalFailure(t *testing.T) {
 // either cr.Status.Phase or cr.Status.DeployerPhase (CSPL-5080).
 func TestApplySearchHeadClusterUpgradePathSoftWait(t *testing.T) {
 	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+	t.Run("member block holds both templates", testUpgradeBlockHoldsBothSearchHeadClusterTemplates)
 	ctx := context.TODO()
 
 	scheme := pkgruntime.NewScheme()
@@ -655,7 +657,7 @@ func TestApplySearchHeadClusterUpgradePathSoftWait(t *testing.T) {
 	// Pass 1: creates the deployer StatefulSet; no LicenseManager image to
 	// compare against yet, so UpgradePathValidation isn't exercised until
 	// the StatefulSet already exists (see CSPL-3060 guard).
-	if _, err := ApplySearchHeadCluster(ctx, c, cr); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
 		t.Fatalf("pass 1 unexpectedly failed: %v", err)
 	}
 
@@ -700,7 +702,7 @@ func TestApplySearchHeadClusterUpgradePathSoftWait(t *testing.T) {
 	// Pass 2: deployer StatefulSet already exists, so UpgradePathValidation
 	// runs, finds the LicenseManager image matches but Phase != Ready, and
 	// soft-waits by returning (false, nil).
-	if _, err := ApplySearchHeadCluster(ctx, c, cr); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
 		t.Fatalf("pass 2 unexpectedly returned an error for a benign soft-wait: %v", err)
 	}
 
@@ -777,7 +779,7 @@ func TestAppFrameworkSearchHeadClusterShouldNotFail(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", splcommon.AppDownloadVolume)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, client, &cr)
+	_, err = ApplySearchHeadCluster(ctx, client, &cr, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should be successful")
 	}
@@ -1205,7 +1207,7 @@ func TestApplySearchHeadClusterDeletion(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", splcommon.AppDownloadVolume)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, c, &shc)
+	_, err = ApplySearchHeadCluster(ctx, c, &shc, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error here.")
 	}
@@ -1523,7 +1525,7 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	// simulate create clustermanager instance before reconciliation
 	c.Create(ctx, searchheadcluster)
 
-	_, err := ApplySearchHeadCluster(ctx, c, searchheadcluster)
+	_, err := ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for searchhead cluster %v", err)
 		debug.PrintStack()
@@ -1564,7 +1566,7 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster)
+	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for searchead cluster with app framework  %v", err)
 		debug.PrintStack()
@@ -1864,7 +1866,7 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster)
+	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for search head cluster with app framework. Error=%v", err)
 	}
@@ -1928,4 +1930,47 @@ func TestSetDeployerConfig(t *testing.T) {
 	if !reflect.DeepEqual(shc.Spec.DeployerNodeAffinity, depSts.Spec.Template.Spec.Affinity.NodeAffinity) {
 		t.Errorf("Failed to set deployer resources properly, requests are off")
 	}
+}
+
+func testUpgradeBlockHoldsBothSearchHeadClusterTemplates(t *testing.T) {
+	ctx := t.Context()
+	scheme := pkgruntime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, enterpriseApi.AddToScheme(scheme))
+	cr := &enterpriseApi.SearchHeadCluster{ObjectMeta: metav1.ObjectMeta{Name: "stack", Namespace: "test"}}
+	cr.Spec.Image = "splunk/splunk:10.12.0"
+
+	deployerImage, memberImage := "splunk/splunk:10.9.0", "splunk/splunk:10.9.1"
+	makeStatefulSet := func(role splcommon.InstanceType, image string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: splutil.GetSplunkStatefulsetName(role, cr.Name), Namespace: cr.Namespace},
+			Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "splunk", Image: image}},
+			}}},
+		}
+	}
+	deployer := makeStatefulSet(splcommon.SplunkDeployer, deployerImage)
+	members := makeStatefulSet(splcommon.SplunkSearchHead, memberImage)
+	c := spltest.NewFakeClientBuilder(scheme).
+		WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: cr.Namespace}}, cr, deployer, members).
+		WithStatusSubresource(cr).
+		Build()
+
+	var observed []string
+	policy := spltest.SplunkVersionPolicyFunc(func(_ context.Context, _ client.Reader, req splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error) {
+		observed = append(observed, req.Current.Reference)
+		if req.Current.Reference == memberImage {
+			return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyBlock, Reason: enterpriseApi.ReasonKVMigrationIncomplete, Message: "Complete KV migration first."}, nil
+		}
+		return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyAllow}, nil
+	})
+
+	result, err := ApplySearchHeadCluster(ctx, c, cr, policy)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, []string{deployerImage, memberImage}, observed)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(deployer), deployer))
+	require.Equal(t, deployerImage, reconcileutil.StatefulSetTarget(deployer).Image)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(members), members))
+	require.Equal(t, memberImage, reconcileutil.StatefulSetTarget(members).Image)
 }

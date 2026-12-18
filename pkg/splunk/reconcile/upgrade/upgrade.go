@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package upgrade adapts Kubernetes-backed dependency state into the pure
-// upgrade workflow used by reconciler packages.
 package upgrade
 
 import (

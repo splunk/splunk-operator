@@ -47,7 +47,7 @@ var _ = Describe("ClusterMaster Controller", Label("integration"), func() {
 
 		It("Get ClusterMaster custom resource should fail", func() {
 			namespace := "ns-splunk-cmaster-1"
-			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster) (reconcile.Result, error) {
+			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -63,7 +63,7 @@ var _ = Describe("ClusterMaster Controller", Label("integration"), func() {
 
 		It("Create ClusterMaster custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-cmaster-2"
-			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster) (reconcile.Result, error) {
+			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -83,7 +83,7 @@ var _ = Describe("ClusterMaster Controller", Label("integration"), func() {
 	Context("ClusterMaster Management", func() {
 		It("Create ClusterMaster custom resource should succeeded", func() {
 			namespace := "ns-splunk-cmaster-3"
-			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster) (reconcile.Result, error) {
+			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -96,7 +96,7 @@ var _ = Describe("ClusterMaster Controller", Label("integration"), func() {
 
 		It("Cover Unused methods", func() {
 			namespace := "ns-splunk-cmaster-4"
-			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster) (reconcile.Result, error) {
+			clustermaster.ApplyClusterMaster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApiV3.ClusterMaster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}

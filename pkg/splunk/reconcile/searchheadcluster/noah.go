@@ -36,6 +36,7 @@ import (
 	upgrade "github.com/splunk/splunk-operator/pkg/splunk/reconcile/upgrade"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
+	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
 	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 )
@@ -45,7 +46,7 @@ import (
 // Cluster Manager path and is not entered for Noah objects. It intentionally
 // does not implement app framework, Monitoring Console, or telemetry app
 // support — those are Cluster-Manager-path concerns Noah does not need.
-func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster) (result reconcile.Result, err error) {
+func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy) (result reconcile.Result, err error) {
 	result = reconcile.Result{Requeue: true, RequeueAfter: 5 * time.Second}
 	logger := logging.FromContext(ctx).With("func", "ApplySearchHeadClusterNoah", "name", cr.GetName(), "namespace", cr.GetNamespace())
 	eventPublisher := k8sops.GetEventPublisher(ctx, cr)
@@ -134,7 +135,7 @@ func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 	searchHeadPhase, deployerPhase := enterpriseApi.PhaseError, enterpriseApi.PhaseReady
 	phaseMessage := ""
 	if dependency.Runtime != nil {
-		searchHeadPhase, deployerPhase, searchHeadStatefulSet, err = applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime)
+		searchHeadPhase, deployerPhase, searchHeadStatefulSet, err = applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime, policy)
 	} else {
 		searchHeadPhase = dependency.Phase
 		// deployerPhase is left as applySearchHeadClusterNoah's fixed
@@ -175,7 +176,7 @@ func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 // it. This is scoped to the Noah reconcile path only; the
 // Cluster-Manager-path reconciler (applySearchHeadCluster, searchheadcluster.go)
 // always deploys a real deployer, unaffected by any of this.
-func applySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, runtime *configworkflow.NoahRuntime) (enterpriseApi.Phase, enterpriseApi.Phase, *appsv1.StatefulSet, error) {
+func applySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, runtime *configworkflow.NoahRuntime, policy splcommon.SplunkVersionPolicy) (enterpriseApi.Phase, enterpriseApi.Phase, *appsv1.StatefulSet, error) {
 	const deployerPhase = enterpriseApi.PhaseReady // no deployer is ever deployed; see doc comment above.
 
 	noahSpec := runtime.Spec()
@@ -228,11 +229,7 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 	// alone now gates SHC bootstrap, and the deployer-specific steps inside
 	// it (conf_deploy_fetch_url, the two deployer reachability waits) skip
 	// cleanly when deployer_url is unset.
-	for i := range searchHeadStatefulSet.Spec.Template.Spec.Containers {
-		container := &searchHeadStatefulSet.Spec.Template.Spec.Containers[i]
-		if container.Name != "splunk" {
-			continue
-		}
+	if container := splutil.GetSplunkContainer(&searchHeadStatefulSet.Spec.Template.Spec); container != nil {
 		env := container.Env[:0]
 		for _, e := range container.Env {
 			if e.Name != "SPLUNK_DEPLOYER_URL" {
@@ -241,6 +238,14 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 		}
 		container.Env = env
 	}
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(searchHeadStatefulSet))
+	if checkErr != nil {
+		return enterpriseApi.PhaseError, deployerPhase, nil, checkErr
+	}
+	if !allowed {
+		return enterpriseApi.PhasePending, deployerPhase, nil, nil
+	}
+
 	// With no deployer, there is no deployer StatefulSet CreationTimestamp to
 	// gate the classic path's upgrade-path validation, so key the same "only
 	// validate an upgrade against an already-existing StatefulSet" check off

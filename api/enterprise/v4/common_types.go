@@ -194,6 +194,9 @@ const (
 	// ConditionNoahDependencyResolved indicates whether the referenced NoahCluster and its
 	// authentication Secret were both found and usable.
 	ConditionNoahDependencyResolved ConditionType = "NoahDependencyResolved"
+
+	// ConditionVersionPrerequisitesMet reports whether prerequisites for the requested Splunk version are met.
+	ConditionVersionPrerequisitesMet ConditionType = "VersionPrerequisitesMet"
 )
 
 // ConditionReason represents the reason for a condition's status
@@ -244,6 +247,11 @@ const (
 	ReasonNoahPeerObservationFailed ConditionReason = "NoahPeerObservationFailed"
 	ReasonNoahOperationFailed       ConditionReason = "NoahOperationFailed"
 	ReasonNoahCacheWarmTimeout      ConditionReason = "NoahCacheWarmTimeout"
+
+	// VersionPrerequisitesMet reasons
+	ReasonVersionPolicyEvaluationFailed ConditionReason = "VersionPolicyEvaluationFailed"
+	ReasonKVMigrationIncomplete         ConditionReason = "KVMigrationIncomplete"
+	ReasonKVServiceNotReady             ConditionReason = "KVServiceNotReady"
 
 	// Ready=False causes specific to SearchHeadCluster, promoted onto the
 	// generic Ready reason above when applicable (see
