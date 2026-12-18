@@ -252,6 +252,16 @@ func ApplyStatefulSet(ctx context.Context, c splcommon.ControllerClient, revised
 
 // UpdateStatefulSetPods manages scaling and config updates for StatefulSets
 func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, statefulSet *appsv1.StatefulSet, mgr splcommon.StatefulSetPodManager, desiredReplicas int32) (enterpriseApi.Phase, error) {
+	return UpdateStatefulSetPodsWithRevisionMatcher(ctx, c, statefulSet, mgr, desiredReplicas, nil)
+}
+
+// StatefulSetPodRevisionMatcher determines whether a differing pod revision is
+// equivalent to the StatefulSet update revision for rollout purposes.
+type StatefulSetPodRevisionMatcher func(context.Context, *appsv1.StatefulSet, string) (bool, error)
+
+// UpdateStatefulSetPodsWithRevisionMatcher manages scaling and config updates
+// with an optional workload-specific comparison for differing revisions.
+func UpdateStatefulSetPodsWithRevisionMatcher(ctx context.Context, c splcommon.ControllerClient, statefulSet *appsv1.StatefulSet, mgr splcommon.StatefulSetPodManager, desiredReplicas int32, matchRevision StatefulSetPodRevisionMatcher) (enterpriseApi.Phase, error) {
 	scopedLog := logging.FromContext(ctx).With("func", "UpdateStatefulSetPods",
 		"name", statefulSet.GetObjectMeta().GetName(),
 		"namespace", statefulSet.GetObjectMeta().GetNamespace())
@@ -366,6 +376,12 @@ func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, st
 	// ready and no StatefulSet scaling is required
 	// readyReplicas == desiredReplicas
 
+	// Do not compare to a revision from before the StatefulSet controller
+	// observed the applied template.
+	if matchRevision != nil && (statefulSet.Status.ObservedGeneration < statefulSet.Generation || statefulSet.Status.UpdateRevision == "") {
+		return enterpriseApi.PhaseUpdating, nil
+	}
+
 	// check existing pods for desired updates
 	deferredOrdinal := false
 	for n := readyReplicas - 1; n >= 0; n-- {
@@ -387,7 +403,15 @@ func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, st
 		}
 
 		// terminate pod if it has pending updates; k8s will start a new one with revised template
-		needsRecycle := statefulSet.Status.UpdateRevision != "" && statefulSet.Status.UpdateRevision != pod.GetLabels()[ControllerRevisionHashLabel]
+		podRevision := pod.GetLabels()[ControllerRevisionHashLabel]
+		needsRecycle := statefulSet.Status.UpdateRevision != "" && statefulSet.Status.UpdateRevision != podRevision
+		if needsRecycle && matchRevision != nil {
+			matches, err := matchRevision(ctx, statefulSet, podRevision)
+			if err != nil {
+				return enterpriseApi.PhaseError, err
+			}
+			needsRecycle = !matches
+		}
 		if needsRecycle {
 			if orderer, ok := mgr.(splcommon.StatefulSetRecycleOrderer); ok {
 				deferred, err := orderer.DeferRecycle(ctx, n, statefulSet.Status.UpdateRevision)
@@ -426,7 +450,7 @@ func UpdateStatefulSetPods(ctx context.Context, c splcommon.ControllerClient, st
 			// deleting pod will cause StatefulSet controller to create a new one with latest template
 			scopedLog.InfoContext(ctx, "recycling Pod for updates", "podName", podName,
 				"statefulSetRevision", statefulSet.Status.UpdateRevision,
-				"podRevision", pod.GetLabels()[ControllerRevisionHashLabel])
+				"podRevision", podRevision)
 			preconditions := client.Preconditions{UID: &pod.ObjectMeta.UID, ResourceVersion: &pod.ObjectMeta.ResourceVersion}
 			if err := ctx.Err(); err != nil {
 				return enterpriseApi.PhaseError, err

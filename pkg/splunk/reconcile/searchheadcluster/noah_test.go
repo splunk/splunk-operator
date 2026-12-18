@@ -131,6 +131,9 @@ func TestApplySearchHeadClusterNoahCreatesIdentityAwareStatefulSets(t *testing.T
 	assert.Equal(t, "true", env[splcommon.KVServiceEnabledEnvName].Value)
 	assert.Equal(t, searchHeadStatefulSet.Spec.ServiceName, env[resources.HeadlessServiceEnvName].Value, "stable identity must derive from the search head's own headless service, not Pod IP")
 	assert.Equal(t, "corp.example", env[resources.ClusterDomainEnvName].Value)
+	assert.Equal(t, "splunk-shc-search-head-0.splunk-shc-search-head-headless.test.svc.corp.example,"+
+		"splunk-shc-search-head-1.splunk-shc-search-head-headless.test.svc.corp.example,"+
+		"splunk-shc-search-head-2.splunk-shc-search-head-headless.test.svc.corp.example", env[searchHeadPeerListEnv].Value)
 	require.NotNil(t, env[resources.PodNameEnvName].ValueFrom, "identity must survive Pod IP changes via the downward API, not a literal IP")
 	require.NotNil(t, env[resources.PodNamespaceEnvName].ValueFrom)
 	_, hasAdvertisedAddress := env[resources.NoahAdvertisedAddressEnvName]

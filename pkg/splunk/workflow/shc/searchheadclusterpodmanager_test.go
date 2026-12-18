@@ -1616,6 +1616,40 @@ func TestUpdateStatusPreservesPodRevisionByMemberName(t *testing.T) {
 	}
 }
 
+func TestUpdateStatusPreservesScaleInOperationOnEquivalentRevision(t *testing.T) {
+	restoreSearchHeadClusterInfoStubs(t)
+	cr := newTestSHCCR("Up", 0, 0)
+	cr.Status.Members[0].PodRevision = "previous"
+	cr.Status.Members[0].CurrentOperation = enterpriseApi.MemberOperationRecycling
+	cr.Status.Members[0].OperationStartTimestamp = 10
+	const target = "splunk-test-shc-search-head-1"
+	cr.Status.Members = append(cr.Status.Members, enterpriseApi.SearchHeadClusterMemberStatus{
+		Name: target, PodRevision: "previous", CurrentOperation: enterpriseApi.MemberOperationRemoving, OperationStartTimestamp: 20,
+	})
+	cr.Status.Lifecycle = &enterpriseApi.SearchHeadClusterLifecycleStatus{
+		Kind:   enterpriseApi.SearchHeadClusterLifecycleScaleIn,
+		Target: enterpriseApi.SearchHeadClusterLifecycleTarget{PodName: target},
+	}
+	mgr := newTestSHCPodManager(cr)
+	mgr.Client = spltest.NewMockClient()
+	mgr.Operations = &Operations{
+		PodRevisionMatches: func(_ context.Context, _ *appsv1.StatefulSet, revision string) (bool, error) {
+			return revision == "previous", nil
+		},
+	}
+	sts := searchHeadStatefulSet("test-shc", 2)
+	sts.Status.UpdateRevision = "current"
+	if err := mgr.UpdateStatus(context.Background(), sts); err != nil {
+		t.Fatalf("update member status: %v", err)
+	}
+	if member := cr.Status.Members[0]; member.CurrentOperation != "" || member.OperationStartTimestamp != 0 {
+		t.Errorf("completed recycle operation = %s at %d, want cleared", member.CurrentOperation, member.OperationStartTimestamp)
+	}
+	if member := cr.Status.Members[1]; member.CurrentOperation != enterpriseApi.MemberOperationRemoving || member.OperationStartTimestamp != 20 {
+		t.Errorf("scale-in operation = %s at %d, want Removing at 20", member.CurrentOperation, member.OperationStartTimestamp)
+	}
+}
+
 func TestUpdateStatusPreservesPodRevisionWhenPodReadFails(t *testing.T) {
 	ctx := context.Background()
 	restoreSearchHeadClusterInfoStubs(t)
@@ -1964,6 +1998,43 @@ func TestDeferRecycle_ProceedsOnceAllOthersAreRolled(t *testing.T) {
 	}
 	if deferred {
 		t.Error("expected the captain's recycle to proceed once every other member has fully rolled")
+	}
+}
+
+func TestDeferRecycle_AcceptsReadyPeersOnEquivalentRevisions(t *testing.T) {
+	cr := threeMemberSHCCR([3]struct{ podRevision, status string }{
+		{"peer-list-only", "Up"},
+		{"target", "Up"},
+		{"old-image", "Up"},
+	})
+	cr.Status.Captain = cr.Status.Members[2].Name
+	mgr := newTestSHCPodManager(cr)
+	mgr.ClientRouting = &ClientRouting{}
+	mgr.revisionStatefulSet = &appsv1.StatefulSet{Status: appsv1.StatefulSetStatus{UpdateRevision: "target"}}
+	mgr.Operations = &Operations{
+		PodRevisionMatches: func(_ context.Context, sts *appsv1.StatefulSet, revision string) (bool, error) {
+			if sts.Status.UpdateRevision != "target" {
+				t.Errorf("compared against revision %q", sts.Status.UpdateRevision)
+			}
+			return revision == "peer-list-only", nil
+		},
+	}
+
+	mgr.clientWithdrawnMember = cr.Status.Members[1].Name
+	deferred, err := mgr.DeferRecycle(t.Context(), 2, "target")
+	if err != nil || !deferred {
+		t.Errorf("withdrawn peer should defer the captain, got %t, %v", deferred, err)
+	}
+
+	mgr.clientWithdrawnMember = ""
+	deferred, err = mgr.DeferRecycle(t.Context(), 2, "target")
+	if err != nil || deferred {
+		t.Errorf("equivalent ready peer should not defer the captain, got %t, %v", deferred, err)
+	}
+	cr.Status.Members[0].Status = "ManualDetention"
+	deferred, err = mgr.DeferRecycle(t.Context(), 2, "target")
+	if err != nil || !deferred {
+		t.Errorf("equivalent peer still in detention should defer the captain, got %t, %v", deferred, err)
 	}
 }
 
