@@ -76,6 +76,7 @@ type Operations struct {
 	CheckPodsForTerminalFailures    func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet) error
 	HandleStalePodOrTerminalFailure func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet) (enterpriseApi.Phase, error, bool)
 	UpdateStatefulSetPods           func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet, splcommon.StatefulSetPodManager, int32) (enterpriseApi.Phase, error)
+	PodRevisionMatches              func(context.Context, *appsv1.StatefulSet, string) (bool, error)
 	ApplySecret                     func(context.Context, splcommon.ControllerClient, *corev1.Secret) (*corev1.Secret, error)
 	DeleteStatefulSetPodPVCs        func(context.Context, splcommon.ControllerClient, *appsv1.StatefulSet, string) error
 }
@@ -112,6 +113,7 @@ type PodManager struct {
 	Secrets                  *corev1.Secret
 	NewSplunkClient          func(managementURI, username, password string) *splclient.SplunkClient
 	Operations               *Operations
+	revisionStatefulSet      *appsv1.StatefulSet
 	ClientRouting            *ClientRouting
 	clientRoutingStatefulSet *appsv1.StatefulSet
 	clientRoutingPodUID      map[string]types.UID
@@ -169,7 +171,7 @@ func (mgr *PodManager) Update(ctx context.Context, c splcommon.ControllerClient,
 	if err != nil {
 		return enterpriseApi.PhaseError, err
 	}
-	if applyPhase == enterpriseApi.PhaseUpdating && mgr.ClientRouting != nil {
+	if applyPhase == enterpriseApi.PhaseUpdating && (mgr.ClientRouting != nil || ops.PodRevisionMatches != nil) {
 		// The StatefulSet cache and controller status can still describe the
 		// old template immediately after the write. Act on the next reconcile.
 		return enterpriseApi.PhaseUpdating, nil
@@ -639,10 +641,24 @@ func (mgr *PodManager) DeferRecycle(ctx context.Context, n int32, updateRevision
 	isCaptain := isCaptainMember(mgr.CR.Status.Captain, member.Name)
 	alreadyStartedOwnRecycle := member.Status == "ManualDetention" ||
 		(mgr.ClientRouting != nil && member.CurrentOperation == enterpriseApi.MemberOperationDetaining)
+	if !isCaptain || alreadyStartedOwnRecycle {
+		return false, nil
+	}
+
+	matchRevision := mgr.operationSet().PodRevisionMatches
 	others := 0
 	for i, other := range mgr.CR.Status.Members {
 		if int32(i) == n {
 			continue
+		}
+		if matchRevision != nil && mgr.revisionStatefulSet != nil && other.Status == "Up" && other.PodRevision != updateRevision {
+			matches, err := matchRevision(ctx, mgr.revisionStatefulSet, other.PodRevision)
+			if err != nil {
+				return false, err
+			}
+			if matches {
+				continue
+			}
 		}
 		if memberNeedsRecycle(other.PodRevision, updateRevision, other.Status) {
 			others++
@@ -975,6 +991,12 @@ func (mgr *PodManager) UpdateStatus(ctx context.Context, statefulSet *appsv1.Sta
 		mgr.clientRoutingStatefulSet = statefulSet
 		mgr.clientRoutingPodUID = make(map[string]types.UID)
 	}
+	mgr.revisionStatefulSet = statefulSet
+	matchRevision := mgr.operationSet().PodRevisionMatches
+	var scaleInTarget string
+	if lifecycle := mgr.CR.Status.Lifecycle; lifecycle != nil && lifecycle.Kind == enterpriseApi.SearchHeadClusterLifecycleScaleIn {
+		scaleInTarget = lifecycle.Target.PodName
+	}
 	// populate members status using REST API to get search head cluster member info
 	previousCaptain := mgr.CR.Status.Captain
 	previousCaptainReady := mgr.CR.Status.CaptainReady
@@ -1056,7 +1078,15 @@ func (mgr *PodManager) UpdateStatus(ctx context.Context, statefulSet *appsv1.Sta
 			memberStatus.CurrentOperation = prev.operation
 			memberStatus.OperationStartTimestamp = prev.since
 		}
-		if memberOperationComplete(memberStatus.Status, memberStatus.PodRevision, statefulSet.Status.UpdateRevision) {
+		operationComplete := memberOperationComplete(memberStatus.Status, memberStatus.PodRevision, statefulSet.Status.UpdateRevision)
+		// Revision equivalence can complete a recycle, but does not confirm removal of a scale-in target.
+		if !operationComplete && matchRevision != nil && memberName != scaleInTarget && memberStatus.CurrentOperation != "" && memberStatus.Status == "Up" {
+			// Leave the operation in place if revision verification is
+			// unavailable. The recycle loop reports the verification error.
+			matches, err := matchRevision(ctx, statefulSet, memberStatus.PodRevision)
+			operationComplete = err == nil && matches
+		}
+		if operationComplete {
 			memberStatus.CurrentOperation = ""
 			memberStatus.OperationStartTimestamp = 0
 		}

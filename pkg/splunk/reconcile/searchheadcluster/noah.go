@@ -254,13 +254,17 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 			return enterpriseApi.PhaseError, deployerPhase, nil, validationErr
 		}
 	}
+	matchRevision := noahSearchHeadRevisionMatcher(client, cr)
 	searchHeadManager := shcworkflow.NewPodManager(client, cr, namespaceScopedSecret, splclient.NewSplunkClient, shcworkflow.Operations{
 		ApplyStatefulSet:                k8sops.ApplyStatefulSet,
 		CheckPodsForTerminalFailures:    k8sops.CheckPodsForTerminalFailures,
 		HandleStalePodOrTerminalFailure: k8sops.HandleStalePodOrTerminalFailure,
-		UpdateStatefulSetPods:           k8sops.UpdateStatefulSetPods,
-		ApplySecret:                     k8sops.ApplySecret,
-		DeleteStatefulSetPodPVCs:        k8sops.DeleteStatefulSetPodPVCs,
+		UpdateStatefulSetPods: func(ctx context.Context, c splcommon.ControllerClient, sts *appsv1.StatefulSet, mgr splcommon.StatefulSetPodManager, replicas int32) (enterpriseApi.Phase, error) {
+			return k8sops.UpdateStatefulSetPodsWithRevisionMatcher(ctx, c, sts, mgr, replicas, matchRevision)
+		},
+		PodRevisionMatches:       matchRevision,
+		ApplySecret:              k8sops.ApplySecret,
+		DeleteStatefulSetPodPVCs: k8sops.DeleteStatefulSetPodPVCs,
 	})
 	clientService := resources.GetSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, splcommon.SplunkSearchHead, false)
 	if clientService.Spec.Type == corev1.ServiceTypeExternalName {
