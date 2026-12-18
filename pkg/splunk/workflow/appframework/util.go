@@ -265,7 +265,7 @@ func GetRemoteStorageClient(ctx context.Context, client splcommon.ControllerClie
 }
 
 func getLocalAppFileName(ctx context.Context, downloadPath, appName, etag string) string {
-	return downloadPath + appName + "_" + strings.Trim(etag, "\"")
+	return downloadPath + splutil.AppPackageFileName(appName, etag)
 }
 
 // appPhaseStatusAsStr converts the state enum to corresponding string
@@ -442,7 +442,7 @@ func getAppPackageLocalDir(cr splcommon.MetaObject, scope string, appSrcName str
 
 // getAppPackageName returns the app package name
 func getAppPackageName(worker *PipelineWorker) string {
-	return worker.appDeployInfo.AppName + "_" + strings.Trim(worker.appDeployInfo.ObjectHash, "\"")
+	return splutil.AppPackageFileName(worker.appDeployInfo.AppName, worker.appDeployInfo.ObjectHash)
 }
 
 // getAppPackageLocalPath returns the app package path on Operator pod

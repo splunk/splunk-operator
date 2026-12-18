@@ -637,10 +637,10 @@ func installApp(rctx context.Context, localCtx *localScopePlaybookContext, cr sp
 
 	scopedLog := logging.FromContext(rctx).With("func", "installApp", "name", cr.GetName(), "namespace", cr.GetNamespace(), "pod", worker.targetPodName, "appName", worker.appDeployInfo.AppName)
 
-	// if the app name is app1.tgz and hash is "abcd1234", then appPkgFileName is app1.tgz_abcd1234
+	// Use the shared filename derived from the package name and opaque ETag.
 	appPkgFileName := getAppPackageName(worker)
 
-	// if appsrc is "appSrc1", then appPkgPathOnPod is /operator-staging/appframework/appSrc1/app1.tgz_abcd1234
+	// The pod staging path uses the same package filename as the operator cache.
 	appPkgPathOnPod := filepath.Join(appBktMnt, worker.appSrcName, appPkgFileName)
 
 	if !checkIfFileExistsOnPod(rctx, cr, appPkgPathOnPod, localCtx.podExecClient) {
@@ -812,10 +812,10 @@ func cleanupApp(rctx context.Context, localCtx *localScopePlaybookContext, cr sp
 
 	scopedLog := logging.FromContext(rctx).With("func", "cleanupApp", "name", cr.GetName(), "namespace", cr.GetNamespace(), "pod", worker.targetPodName, "appName", worker.appDeployInfo.AppName)
 
-	// if the app name is app1.tgz and hash is "abcd1234", then appPkgFileName is app1.tgz_abcd1234
+	// Use the shared filename derived from the package name and opaque ETag.
 	appPkgFileName := getAppPackageName(worker)
 
-	// if appsrc is "appSrc1", then appPkgPathOnPod is /operator-staging/appframework/appSrc1/app1.tgz_abcd1234
+	// The pod staging path uses the same package filename as the operator cache.
 	appPkgPathOnPod := filepath.Join(appBktMnt, worker.appSrcName, appPkgFileName)
 
 	// Delete the app package from the target pod /operator-staging/appframework/ location
@@ -916,7 +916,7 @@ func runPodCopyWorker(ctx context.Context, worker *PipelineWorker, ch chan struc
 		worker.waiter.Done()
 	}()
 
-	appPkgFileName := worker.appDeployInfo.AppName + "_" + worker.appDeployInfo.ObjectHash
+	appPkgFileName := getAppPackageName(worker)
 
 	appSrcScope := getAppSrcScope(ctx, worker.afwConfig, worker.appSrcName)
 	appPkgLocalDir := getAppPackageLocalDir(cr, appSrcScope, worker.appSrcName)
