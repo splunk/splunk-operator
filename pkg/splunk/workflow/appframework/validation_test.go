@@ -21,10 +21,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
+	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
+	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
@@ -453,4 +457,96 @@ func TestValidateAppFrameworkSpec(t *testing.T) {
 	// End of tests for premiumApps input validations
 	//
 
+}
+
+func TestAppPackageFilenameUsesOriginalETagConsistently(t *testing.T) {
+	for _, tag := range []string{"abc123", `"abc123"`, "opaque/tag", `W/"abc"`} {
+		t.Run(tag, func(t *testing.T) {
+			info := &enterpriseApi.AppDeploymentInfo{AppName: "package.tgz", ObjectHash: tag}
+			worker := &PipelineWorker{appDeployInfo: info}
+			name := getAppPackageName(worker)
+			if filepath.Base(name) != name {
+				t.Errorf("scheduler filename %q contains a directory component", name)
+			}
+			root := t.TempDir() + string(os.PathSeparator)
+			if got := getLocalAppFileName(context.Background(), root, info.AppName, tag); got != filepath.Join(root, name) {
+				t.Errorf("download filename %q does not match scheduler filename %q", got, name)
+			}
+			if info.ObjectHash != tag {
+				t.Errorf("filename construction changed ObjectHash to %q, want %q", info.ObjectHash, tag)
+			}
+		})
+	}
+}
+
+func TestOpaqueETagPackageIsFoundByCacheAndPodCopyWorker(t *testing.T) {
+	ctx := context.Background()
+	originalRoot := operatorResourceTracker.storage.resolvedAppDownloadVolume
+	operatorResourceTracker.storage.resolvedAppDownloadVolume = t.TempDir()
+	t.Cleanup(func() { operatorResourceTracker.storage.resolvedAppDownloadVolume = originalRoot })
+	cr := &enterpriseApi.Standalone{
+		TypeMeta:   metav1.TypeMeta{Kind: "Standalone"},
+		ObjectMeta: metav1.ObjectMeta{Name: "stack", Namespace: "default"},
+	}
+	config := &enterpriseApi.AppFrameworkSpec{AppSources: []enterpriseApi.AppSourceSpec{{
+		Name:                 "apps",
+		AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{Scope: enterpriseApi.ScopeLocal},
+	}}}
+	const tag = `W/"opaque/tag"`
+	const contents = "package data"
+	info := &enterpriseApi.AppDeploymentInfo{
+		AppName:    "package.tgz",
+		ObjectHash: tag,
+		Size:       int64(len(contents)),
+		PhaseInfo: enterpriseApi.PhaseInfo{
+			Phase:  enterpriseApi.PhasePodCopy,
+			Status: enterpriseApi.AppPkgPodCopyPending,
+		},
+	}
+	info.AuxPhaseInfo = []enterpriseApi.PhaseInfo{info.PhaseInfo}
+	c := spltest.NewMockClient()
+	podExec := &spltest.MockPodExecClient{Client: c, Cr: cr, TargetPodName: "splunk-stack-standalone-0"}
+	// Stop at the pod-directory check after the worker finds the staging file.
+	// This verifies its local filename without opening a pod stream.
+	dirCheck := fmt.Sprintf("test -d %s; echo -n $?", filepath.Join(appBktMnt, "apps"))
+	podExec.AddMockPodExecReturnContext(ctx, dirCheck, &spltest.MockPodExecReturnContext{StdOut: "1"})
+	var waiter sync.WaitGroup
+	worker := &PipelineWorker{
+		cr: cr, client: c, afwConfig: config, appSrcName: "apps",
+		appDeployInfo: info, podExecClient: podExec, targetPodName: podExec.TargetPodName, waiter: &waiter,
+	}
+	dir := getAppPackageLocalDir(cr, enterpriseApi.ScopeLocal, "apps")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Old cache entries are deliberately missed; download and pod-copy retries
+	// regenerate them under the new filename instead of trusting an alias.
+	legacyFilename := filepath.Join(dir, info.AppName+"_"+strings.Trim(tag, "\""))
+	if err := os.MkdirAll(filepath.Dir(legacyFilename), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyFilename, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isAppAlreadyDownloaded(ctx, worker) {
+		t.Error("download worker unexpectedly reused a legacy raw-ETag cache entry")
+	}
+	filename := filepath.Join(dir, splutil.AppPackageFileName(info.AppName, tag))
+	if err := os.WriteFile(filename, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !isAppAlreadyDownloaded(ctx, worker) {
+		t.Error("download worker did not find the staged package for an opaque ETag")
+	}
+	waiter.Add(1)
+	permits := make(chan struct{}, 1)
+	permits <- struct{}{}
+	runPodCopyWorker(ctx, worker, permits)
+	phaseInfo := info.AuxPhaseInfo[0]
+	if phaseInfo.Status == enterpriseApi.AppPkgMissingFromOperator || phaseInfo.FailCount != 1 {
+		t.Errorf("pod-copy worker did not reach the mocked pod-directory check: %+v", phaseInfo)
+	}
+	if info.ObjectHash != tag {
+		t.Errorf("worker changed ObjectHash to %q, want %q", info.ObjectHash, tag)
+	}
 }
