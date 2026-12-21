@@ -957,7 +957,7 @@ func GetConfLineFromPod(ctx context.Context, podName string, filePath string, ns
 			}
 			continue
 		} else if strings.HasPrefix(line, configName) {
-			logf.Log.Info("Configuration found", "configName", configName, "line", line)
+			logf.Log.Info("Configuration found", "configName", configName, "pod", podName, "stanza", stanza)
 			config = line
 			break
 		}

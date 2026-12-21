@@ -84,7 +84,13 @@ var _ = Describe("Secret test", func() {
 
 			It("secret update on Indexers and Search Head Cluster", Label(c3Labels...), func() {
 				config := tc.NewConfig()
-				RunC3SecretUpdateTest(ctx, deployment, testcaseEnvInst, config)
+				var fixtureData map[string][]byte
+				if tc.Label == "manager" {
+					data, err := readClassicC3RotationFixture()
+					Expect(err).To(Succeed(), "Unable to load Classic C3 credential fixture")
+					fixtureData = data
+				}
+				RunC3SecretUpdateTest(ctx, deployment, testcaseEnvInst, config, fixtureData)
 			})
 		})
 	}

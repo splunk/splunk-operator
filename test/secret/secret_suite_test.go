@@ -14,8 +14,13 @@
 package secret
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -35,6 +40,45 @@ func TestSecret(t *testing.T) {
 	sc.Timeout = testenv.MediumLongSuiteTimeout
 
 	RunSpecs(t, "Running "+testSuiteName, sc)
+}
+
+func TestClassicC3RotationFixture(t *testing.T) {
+	privateDir := t.TempDir()
+	path := filepath.Join(privateDir, "fixture.json")
+	t.Setenv("SOK_CLASSIC_EVIDENCE_ACTIVE", "true")
+	t.Setenv("SOK_PRIVATE_OUTPUT_DIR", filepath.Join(privateDir, "output"))
+	t.Setenv("SOK_REDACTION_EVIDENCE_FILE", path)
+
+	credentials := make(map[string]string)
+	for _, key := range []string{"password", "pass4SymmKey", "idxc_secret", "shc_secret"} {
+		credentials[key] = "Fixture1_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:24]
+	}
+	credentials["hec_token"] = uuid.NewString()
+	fixture, err := json.Marshal(map[string]any{"scenario": "classic-c3-secret-rotation", "credentials": credentials})
+	if err != nil {
+		t.Fatal("marshal synthetic fixture:", err)
+	}
+	if err := os.WriteFile(path, fixture, 0o600); err != nil {
+		t.Fatal("stage synthetic fixture:", err)
+	}
+	data, err := readClassicC3RotationFixture()
+	if err != nil {
+		t.Errorf("read staged fixture: %v", err)
+	}
+	for key, value := range credentials {
+		if string(data[key]) != value {
+			t.Errorf("fixture value for %s did not reach the rotation data", key)
+		}
+	}
+
+	t.Setenv("SOK_REDACTION_EVIDENCE_FILE", filepath.Join(privateDir, "caller.json"))
+	if _, err := readClassicC3RotationFixture(); err == nil {
+		t.Error("rotation accepted an unstaged fixture")
+	}
+	t.Setenv("SOK_CLASSIC_EVIDENCE_ACTIVE", "false")
+	if data, err := readClassicC3RotationFixture(); data != nil || err != nil {
+		t.Error("ordinary runs must leave rotation data generation unchanged")
+	}
 }
 
 var _ = BeforeSuite(func() {

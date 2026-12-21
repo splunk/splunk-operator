@@ -15,7 +15,11 @@ package secret
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	. "github.com/onsi/gomega"
 
@@ -67,7 +71,6 @@ func RunS1SecretDeleteWithMCRefTest(ctx context.Context, deployment *testenv.Dep
 
 	namespaceScopedSecretName := fmt.Sprintf(testenv.NamespaceScopedSecretObjectName, testcaseEnvInst.GetName())
 	secretStruct, err := testenv.GetSecretStruct(ctx, deployment, testcaseEnvInst.GetName(), namespaceScopedSecretName)
-	testcaseEnvInst.Log.Info("Data in secret object", "data", secretStruct.Data)
 	Expect(err).To(Succeed(), "Unable to get secret struct")
 
 	// Delete secret by passing empty Data Map
@@ -82,11 +85,43 @@ func RunS1SecretDeleteWithMCRefTest(ctx context.Context, deployment *testenv.Dep
 	Expect(testcaseEnvInst.VerifyStandaloneConditionReady(ctx, deployment, standalone)).To(Succeed(), "Standalone Ready condition not met")
 }
 
-// RunC3SecretUpdateTest runs the standard C3 secret update test workflow
-func RunC3SecretUpdateTest(ctx context.Context, deployment *testenv.Deployment, testcaseEnvInst *testenv.TestCaseEnv, config *testenv.ClusterReadinessConfig) {
+func readClassicC3RotationFixture() (map[string][]byte, error) {
+	if os.Getenv("SOK_CLASSIC_EVIDENCE_ACTIVE") != "true" {
+		return nil, nil
+	}
+	privateOutput := os.Getenv("SOK_PRIVATE_OUTPUT_DIR")
+	path := os.Getenv("SOK_REDACTION_EVIDENCE_FILE")
+	if !filepath.IsAbs(privateOutput) || path != filepath.Join(filepath.Dir(privateOutput), "fixture.json") {
+		return nil, errors.New("Classic fixture was not staged by the evidence runner")
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("unable to read staged Classic fixture")
+	}
+	var fixture struct {
+		Scenario    string            `json:"scenario"`
+		Credentials map[string]string `json:"credentials"`
+	}
+	if err := json.Unmarshal(content, &fixture); err != nil {
+		return nil, errors.New("invalid staged Classic fixture")
+	}
+	if fixture.Scenario != "classic-c3-secret-rotation" {
+		return nil, nil
+	}
+	values := fixture.Credentials
+	for _, key := range []string{"hec_token", "password", "pass4SymmKey", "idxc_secret", "shc_secret"} {
+		if values[key] == "" {
+			return nil, errors.New("staged Classic rotation fixture is incomplete")
+		}
+	}
+	return testenv.GetSecretDataMap(values["hec_token"], values["password"], values["pass4SymmKey"], values["idxc_secret"], values["shc_secret"]), nil
+}
+
+// RunC3SecretUpdateTest runs the standard C3 secret update test workflow.
+func RunC3SecretUpdateTest(ctx context.Context, deployment *testenv.Deployment, testcaseEnvInst *testenv.TestCaseEnv, config *testenv.ClusterReadinessConfig, fixtureData map[string][]byte) {
 	Expect(config.DeployC3WithLicense(ctx, deployment, testcaseEnvInst, 3, true)).To(Succeed(), "Unable to deploy C3 with license")
 
-	mc, resourceVersion, updatedSecretData, err := testenv.ApplySecretUpdateAndVerifyCMUpdating(ctx, deployment, testcaseEnvInst, config)
+	mc, resourceVersion, updatedSecretData, err := testenv.ApplySecretUpdateAndVerifyCMUpdating(ctx, deployment, testcaseEnvInst, config, fixtureData)
 	Expect(err).To(Succeed(), "Unable to apply secret update and verify CM updating")
 
 	Expect(testenv.VerifyLMAndClusterManagerReady(ctx, deployment, testcaseEnvInst, config)).To(Succeed(), "LM and Cluster Manager not ready")
@@ -117,6 +152,14 @@ func RunC3SecretUpdateTest(ctx context.Context, deployment *testenv.Deployment, 
 	Expect(testenv.VerifyPostSecretChangeCluster(ctx, deployment, testcaseEnvInst, mc, resourceVersion, updatedSecretData)).To(Succeed(), "Post secret change cluster verification failed")
 
 	Expect(testcaseEnvInst.VerifyC3ConditionsReady(ctx, deployment)).To(Succeed(), "C3 Ready conditions not met")
+	if fixtureData != nil {
+		receipt, err := os.OpenFile("classic-c3-rotation.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		Expect(err).To(Succeed(), "Unable to create fixture rotation receipt")
+		_, writeErr := receipt.WriteString("Classic C3 credential rotation verified\n")
+		closeErr := receipt.Close()
+		Expect(writeErr).To(Succeed(), "Unable to write fixture rotation receipt")
+		Expect(closeErr).To(Succeed(), "Unable to close fixture rotation receipt")
+	}
 }
 
 // RunM4SecretUpdateTest runs the standard M4 secret update test workflow
@@ -125,7 +168,7 @@ func RunM4SecretUpdateTest(ctx context.Context, deployment *testenv.Deployment, 
 
 	Expect(config.DeployM4WithLicense(ctx, deployment, testcaseEnvInst, 1, siteCount)).To(Succeed(), "Unable to deploy M4 with license")
 
-	mc, resourceVersion, updatedSecretData, err := testenv.ApplySecretUpdateAndVerifyCMUpdating(ctx, deployment, testcaseEnvInst, config)
+	mc, resourceVersion, updatedSecretData, err := testenv.ApplySecretUpdateAndVerifyCMUpdating(ctx, deployment, testcaseEnvInst, config, nil)
 	Expect(err).To(Succeed(), "Unable to apply secret update and verify CM updating")
 
 	Expect(config.LicenseManagerReady(ctx, deployment, testcaseEnvInst)).To(Succeed(), "License Manager not ready")

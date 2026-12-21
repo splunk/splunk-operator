@@ -1482,9 +1482,9 @@ func (testenv *TestCaseEnv) VerifySecretsOnPods(ctx context.Context, deployment 
 			comparison := bytes.Compare([]byte(currentValue), secretValue)
 			if comparison == 0 {
 				found = true
-				testenv.Log.Info("Secret Values on POD Match", "matchExpected", match, "podName", pod, "secretKey", secretKey, "givenValue", string(secretValue), "foundValue", currentValue)
+				testenv.Log.Info("Secret Values on POD Match", "matchExpected", match, "podName", pod, "secretKey", secretKey)
 			} else {
-				testenv.Log.Info("Secret Values on POD DONOT Match", "matchExpected", match, "podName", pod, "secretKey", secretKey, "givenValue", string(secretValue), "foundValue", currentValue)
+				testenv.Log.Info("Secret Values on POD DONOT Match", "matchExpected", match, "podName", pod, "secretKey", secretKey)
 			}
 			if found != match {
 				return fmt.Errorf("secret %s on pod %s: found=%v, expected=%v", secretKey, pod, found, match)
@@ -1507,10 +1507,10 @@ func (testenv *TestCaseEnv) VerifySecretsOnSecretObjects(ctx context.Context, de
 			secretValueOnSecretObject := currentSecretData.Data[secretKey]
 			comparison := bytes.Compare(secretValueOnSecretObject, secretValue)
 			if comparison == 0 {
-				testenv.Log.Info("Secret Values on Secret Object Match", "matchExpected", match, "secretObjectName", secretName, "secretKey", secretKey, "givenValue", string(secretValue), "foundValue", string(secretValueOnSecretObject))
+				testenv.Log.Info("Secret Values on Secret Object Match", "matchExpected", match, "secretObjectName", secretName, "secretKey", secretKey)
 				found = true
 			} else {
-				testenv.Log.Info("Secret Values on Secret Object DONOT match", "matchExpected", match, "secretObjectName", secretName, "secretKey", secretKey, "givenValue", string(secretValue), "foundValue", string(secretValueOnSecretObject))
+				testenv.Log.Info("Secret Values on Secret Object DONOT match", "matchExpected", match, "secretObjectName", secretName, "secretKey", secretKey)
 			}
 			if found != match {
 				return fmt.Errorf("secret %s on object %s: found=%v, expected=%v", secretKey, secretName, found, match)
@@ -1535,10 +1535,10 @@ func (testenv *TestCaseEnv) VerifySplunkServerConfSecrets(ctx context.Context, d
 			}
 			comparison := strings.Compare(value, string(data[secretName]))
 			if comparison == 0 {
-				testenv.Log.Info("Secret Values on server.conf Match", "matchExpected", match, "podName", podName, "secretKey", secretName, "givenValue", string(data[secretName]), "foundValue", value)
+				testenv.Log.Info("Secret Values on server.conf Match", "matchExpected", match, "podName", podName, "secretKey", secretName)
 				found = true
 			} else {
-				testenv.Log.Info("Secret Values on server.conf DONOT MATCH", "matchExpected", match, "podName", podName, "secretKey", secretName, "givenValue", string(data[secretName]), "foundValue", value)
+				testenv.Log.Info("Secret Values on server.conf DONOT MATCH", "matchExpected", match, "podName", podName, "secretKey", secretName)
 			}
 			if found != match {
 				return fmt.Errorf("secret %s on server.conf pod %s: found=%v, expected=%v", secretName, podName, found, match)
@@ -1563,10 +1563,10 @@ func (testenv *TestCaseEnv) VerifySplunkInputConfSecrets(ctx context.Context, de
 			}
 			comparison := strings.Compare(value, string(data[secretName]))
 			if comparison == 0 {
-				testenv.Log.Info("Secret Values on input.conf Match", "matchExpected", match, "podName", podName, "secretKey", secretName, "givenValue", string(data[secretName]), "foundValue", value)
+				testenv.Log.Info("Secret Values on input.conf Match", "matchExpected", match, "podName", podName, "secretKey", secretName)
 				found = true
 			} else {
-				testenv.Log.Info("Secret Values on input.conf DONOT MATCH", "matchExpected", match, "podName", podName, "secretKey", secretName, "givenValue", string(data[secretName]), "foundValue", value)
+				testenv.Log.Info("Secret Values on input.conf DONOT MATCH", "matchExpected", match, "podName", podName, "secretKey", secretName)
 			}
 			if found != match {
 				return fmt.Errorf("secret %s on input.conf pod %s: found=%v, expected=%v", secretName, podName, found, match)
@@ -2862,7 +2862,7 @@ func VerifyConfFileContent(pod, confPath, deploymentName string, expectedContent
 // ApplySecretUpdateAndVerifyCMUpdating deploys MC, verifies RF/SF and initial secret state,
 // applies a secret update, and confirms the Cluster Manager enters the Updating phase.
 // Returns the MC, its resource version, and the updated secret data for post-change verification.
-func ApplySecretUpdateAndVerifyCMUpdating(ctx context.Context, deployment *Deployment, testcaseEnvInst *TestCaseEnv, config *ClusterReadinessConfig) (*enterpriseApi.MonitoringConsole, string, map[string][]byte, error) {
+func ApplySecretUpdateAndVerifyCMUpdating(ctx context.Context, deployment *Deployment, testcaseEnvInst *TestCaseEnv, config *ClusterReadinessConfig, fixtureData map[string][]byte) (*enterpriseApi.MonitoringConsole, string, map[string][]byte, error) {
 	mc, resourceVersion, err := testcaseEnvInst.DeployMCAndGetVersion(ctx, deployment, deployment.GetName(), deployment.GetName())
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("unable to deploy Monitoring Console: %w", err)
@@ -2876,9 +2876,14 @@ func ApplySecretUpdateAndVerifyCMUpdating(ctx context.Context, deployment *Deplo
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("unable to get secret struct: %w", err)
 	}
-	updatedSecretData, err := GenerateAndApplySecretUpdate(ctx, deployment, testcaseEnvInst, namespaceScopedSecretName)
+	updatedSecretData := fixtureData
+	if updatedSecretData == nil {
+		updatedSecretData, err = GenerateAndApplySecretUpdate(ctx, deployment, testcaseEnvInst, namespaceScopedSecretName)
+	} else {
+		err = ModifySecretObject(ctx, deployment, testcaseEnvInst.GetName(), namespaceScopedSecretName, updatedSecretData)
+	}
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("unable to generate and apply secret update: %w", err)
+		return nil, "", nil, fmt.Errorf("unable to apply secret update: %w", err)
 	}
 	if err := config.VerifyClusterManagerPhaseUpdating(ctx, deployment, testcaseEnvInst); err != nil {
 		return nil, "", nil, err

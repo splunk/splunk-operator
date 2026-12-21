@@ -53,7 +53,7 @@ func GetSecretStruct(ctx context.Context, deployment *Deployment, ns string, sec
 
 // ModifySecretObject Modifies the secret object with given data
 func ModifySecretObject(ctx context.Context, deployment *Deployment, ns string, secretName string, data map[string][]byte) error {
-	logf.Log.Info("Modify secret object", "secretName", secretName, "data", data)
+	logf.Log.Info("Modify secret object", "secretName", secretName, "namespace", ns)
 	secret := newSecretSpec(ns, secretName, data)
 
 	err := deployment.UpdateCR(ctx, secret)
@@ -80,13 +80,13 @@ func DeleteSecretObject(ctx context.Context, deployment *Deployment, ns string, 
 func GetMountedKey(ctx context.Context, deployment *Deployment, podName string, key string) string {
 	stdin := fmt.Sprintf("cat /mnt/splunk-secrets/%s", key)
 	command := []string{"/bin/sh"}
-	stdout, stderr, err := deployment.PodExecCommand(ctx, podName, command, stdin, false)
+	stdout, _, err := deployment.PodExecCommand(ctx, podName, command, stdin, false)
 	if err != nil {
-		logf.Log.Error(err, "Failed to execute command on pod", "pod", podName, "command", command)
+		logf.Log.Info("Failed to read mounted key on pod", "pod", podName, "key", key)
 		return ""
 	}
 	// stdout is the mounted secret's plaintext value, so it is not logged
-	logf.Log.Info("Key found on pod", "podName", podName, "key", key, "stderr", stderr)
+	logf.Log.Info("Key found on pod", "podName", podName, "key", key)
 	return stdout
 }
 
@@ -114,13 +114,13 @@ func GetSecretFromServerConf(ctx context.Context, deployment *Deployment, podNam
 func DecryptSplunkEncodedSecret(ctx context.Context, deployment *Deployment, podName string, secretValue string) string {
 	stdin := fmt.Sprintf("/opt/splunk/bin/splunk show-decrypted --value '%s'", secretValue)
 	command := []string{"/bin/sh"}
-	stdout, stderr, err := deployment.PodExecCommand(ctx, podName, command, stdin, false)
+	stdout, _, err := deployment.PodExecCommand(ctx, podName, command, stdin, false)
 	// stdin embeds the obfuscated secret and stdout is its plaintext, so neither is logged
 	if err != nil {
-		logf.Log.Error(err, "Failed to decrypt secret on pod", "pod", podName, "command", command)
+		logf.Log.Info("Failed to decrypt secret on pod", "pod", podName)
 		return "Failed"
 	}
-	logf.Log.Info("Decrypted secret on pod", "pod", podName, "command", command, "stderr", stderr)
+	logf.Log.Info("Decrypted secret on pod", "pod", podName)
 	return strings.TrimSuffix(stdout, "\n")
 }
 
@@ -183,8 +183,9 @@ func CheckSecretViaAPI(ctx context.Context, deployment *Deployment, podName stri
 	} else if secretName == "hec_token" {
 		cmd = fmt.Sprintf(SecretAPIRequests[secretName], "Splunk", secret, "localhost", 8088)
 	}
-	output, err := ExecuteCommandOnPod(ctx, deployment, podName, cmd)
+	output, _, err := deployment.PodExecCommand(ctx, podName, []string{"/bin/sh"}, cmd, false)
 	if err != nil {
+		logf.Log.Info("Secret API check failed", "pod", podName, "secretName", secretName)
 		return false
 	}
 	response := strings.Split(string(output), "\n")
