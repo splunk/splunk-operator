@@ -26,6 +26,7 @@ import (
 	"github.com/splunk/splunk-operator/pkg/logging"
 	metrics "github.com/splunk/splunk-operator/pkg/splunk/client/metrics"
 	searchheadcluster "github.com/splunk/splunk-operator/pkg/splunk/reconcile/searchheadcluster"
+	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -47,8 +48,9 @@ import (
 type SearchHeadClusterReconciler struct {
 	SplunkVersionPolicy splcommon.SplunkVersionPolicy
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	Scheme               *runtime.Scheme
+	Recorder             record.EventRecorder
+	NewObservationClient shcworkflow.NewSplunkClientFunc
 }
 
 //+kubebuilder:rbac:groups=enterprise.splunk.com,resources=searchheadclusters,verbs=get;list;watch;create;update;patch;delete
@@ -82,7 +84,7 @@ func (r *SearchHeadClusterReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "SearchHeadCluster")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "SearchHeadCluster")
 
-	return searchheadcluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy)
+	return searchheadcluster.Apply(ctx, r.Client, req.NamespacedName, r.Recorder, r.SplunkVersionPolicy, r.NewObservationClient)
 }
 
 // mapNoahClusterToSearchHeadClusters maps a NoahCluster event to the

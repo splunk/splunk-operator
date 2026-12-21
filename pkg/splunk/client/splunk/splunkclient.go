@@ -63,11 +63,17 @@ func NewSplunkClient(managementURI, username, password string) *SplunkClient {
 		Username:      username,
 		Password:      password,
 		Client: &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // don't verify ssl certs
-			},
+			Timeout:   5 * time.Second,
+			Transport: newManagementHTTPTransport(),
 		},
+	}
+}
+
+// newManagementHTTPTransport provides the existing Splunk management TLS policy.
+// Legacy deployments may serve certificates that the operator cannot verify.
+func newManagementHTTPTransport() *http.Transport {
+	return &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 }
 

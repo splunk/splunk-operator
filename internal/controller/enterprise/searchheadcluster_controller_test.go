@@ -39,8 +39,10 @@ import (
 	"fmt"
 
 	"github.com/pkg/errors"
+	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	searchheadcluster "github.com/splunk/splunk-operator/pkg/splunk/reconcile/searchheadcluster"
+	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 )
 
 var defaultSearchHeadClusterApply = searchheadcluster.Apply
@@ -57,7 +59,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Get SearchHeadCluster custom resource should failed", func() {
 			namespace := "ns-splunk-shc-1"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, _ record.EventRecorder, _ splcommon.SplunkVersionPolicy, _ shcworkflow.NewSplunkClientFunc) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -70,7 +72,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Create SearchHeadCluster custom resource with annotations should pause", func() {
 			namespace := "ns-splunk-shc-2"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, _ record.EventRecorder, _ splcommon.SplunkVersionPolicy, _ shcworkflow.NewSplunkClientFunc) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -90,7 +92,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 
 		It("Create SearchHeadCluster custom resource should succeeded", func() {
 			namespace := "ns-splunk-shc-3"
-			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, recorder record.EventRecorder, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
+			searchheadcluster.Apply = func(ctx context.Context, client splcommon.ControllerClient, namespacedName types.NamespacedName, _ record.EventRecorder, _ splcommon.SplunkVersionPolicy, _ shcworkflow.NewSplunkClientFunc) (reconcile.Result, error) {
 				return reconcile.Result{}, nil
 			}
 			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
@@ -101,19 +103,28 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 			Expect(k8sClient.Delete(context.Background(), nsSpecs)).Should(Succeed())
 		})
 
-		It("Cover Unused methods", func() {
+		It("preserves the injected observation client across unpaused reconciles", func() {
 			namespace := "ns-splunk-shc-4"
-			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, client splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
+			observationHTTPClient := splclient.NewSearchHeadObservationHTTPClient()
+			DeferCleanup(observationHTTPClient.CloseIdleConnections)
+			dispatches := 0
+			applySearchHeadCluster := searchheadcluster.ApplySearchHeadCluster
+			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy, newObservationClient shcworkflow.NewSplunkClientFunc) (reconcile.Result, error) {
+				if cr.Namespace != namespace || cr.Name != "test" {
+					return applySearchHeadCluster(ctx, c, cr, policy, newObservationClient)
+				}
+				Expect(newObservationClient).NotTo(BeNil())
+				Expect(newObservationClient("", "", "").Client).To(BeIdenticalTo(observationHTTPClient))
+				dispatches++
 				return reconcile.Result{}, nil
 			}
-			nsSpecs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
-			Expect(k8sClient.Create(context.Background(), nsSpecs)).Should(Succeed())
 			ctx := context.TODO()
 			builder := fake.NewClientBuilder().WithStatusSubresource(&enterpriseApi.SearchHeadCluster{})
 			c := builder.Build()
 			instance := SearchHeadClusterReconciler{
-				Client: c,
-				Scheme: scheme.Scheme,
+				Client:               c,
+				Scheme:               scheme.Scheme,
+				NewObservationClient: splclient.NewSearchHeadObservationClientFactory(observationHTTPClient),
 			}
 			request := reconcile.Request{
 				NamespacedName: types.NamespacedName{
@@ -150,9 +161,9 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 			pausedCond = meta.FindStatusCondition(ssSpec.Status.Conditions, string(enterpriseApi.ConditionPaused))
 			Expect(pausedCond).ToNot(BeNil())
 			Expect(pausedCond.Status).To(Equal(metav1.ConditionFalse))
-			ssSpec.DeletionTimestamp = &metav1.Time{}
 			_, err = instance.Reconcile(ctx, request)
 			Expect(err).ToNot(HaveOccurred())
+			Expect(dispatches).To(Equal(2))
 		})
 
 		It("Reconcile emits Stalled Warning on every terminal failure reconcile", func() {
@@ -169,7 +180,7 @@ var _ = Describe("SearchHeadCluster Controller", Label("integration"), func() {
 			ssSpec := testutils.NewSearchHeadCluster("test", namespace, "image")
 			Expect(c.Create(ctx, ssSpec)).Should(Succeed())
 
-			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster, _ splcommon.SplunkVersionPolicy) (reconcile.Result, error) {
+			searchheadcluster.ApplySearchHeadCluster = func(ctx context.Context, cl splcommon.ControllerClient, instance *enterpriseApi.SearchHeadCluster, _ splcommon.SplunkVersionPolicy, _ shcworkflow.NewSplunkClientFunc) (reconcile.Result, error) {
 				return reconcile.Result{}, splcommon.NewTerminalError("ValidateSpecFailed", "test terminal failure", fmt.Errorf("test"))
 			}
 

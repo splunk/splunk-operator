@@ -111,7 +111,8 @@ type PodManager struct {
 	Client                   splcommon.ControllerClient
 	CR                       *enterpriseApi.SearchHeadCluster
 	Secrets                  *corev1.Secret
-	NewSplunkClient          func(managementURI, username, password string) *splclient.SplunkClient
+	NewSplunkClient          NewSplunkClientFunc
+	NewObservationClient     NewSplunkClientFunc
 	Operations               *Operations
 	revisionStatefulSet      *appsv1.StatefulSet
 	ClientRouting            *ClientRouting
@@ -122,13 +123,14 @@ type PodManager struct {
 }
 
 // NewPodManager creates a pod manager. The variable is retained as a test seam.
-var NewPodManager = func(client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, secret *corev1.Secret, newSplunkClient NewSplunkClientFunc, operations Operations) PodManager {
+var NewPodManager = func(client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, secret *corev1.Secret, newSplunkClient, newObservationClient NewSplunkClientFunc, operations Operations) PodManager {
 	mgr := PodManager{
-		CR:              cr,
-		Secrets:         secret,
-		NewSplunkClient: newSplunkClient,
-		Client:          client,
-		Operations:      &operations,
+		CR:                   cr,
+		Secrets:              secret,
+		NewSplunkClient:      newSplunkClient,
+		NewObservationClient: newObservationClient,
+		Client:               client,
+		Operations:           &operations,
 	}
 	return mgr
 }
@@ -935,6 +937,18 @@ func (mgr *PodManager) FinishUpgrade(ctx context.Context, n int32) error {
 
 // getClient for PodManager returns a SplunkClient for the member n
 func (mgr *PodManager) getClient(ctx context.Context, n int32) *splclient.SplunkClient {
+	return mgr.clientForMember(ctx, n, mgr.NewSplunkClient)
+}
+
+func (mgr *PodManager) getObservationClient(ctx context.Context, n int32) *splclient.SplunkClient {
+	newClient := mgr.NewObservationClient
+	if newClient == nil {
+		newClient = mgr.NewSplunkClient
+	}
+	return mgr.clientForMember(ctx, n, newClient)
+}
+
+func (mgr *PodManager) clientForMember(ctx context.Context, n int32, newClient NewSplunkClientFunc) *splclient.SplunkClient {
 	logger := logging.FromContext(ctx).With("func", "searchHeadClusterPodManager.getClient")
 	memberName := splutil.GetSplunkStatefulsetPodName(splcommon.SplunkSearchHead, mgr.CR.GetName(), n)
 
@@ -944,7 +958,7 @@ func (mgr *PodManager) getClient(ctx context.Context, n int32) *splclient.Splunk
 		logger.ErrorContext(ctx, "couldn't retrieve the admin password from Pod", "member", memberName, "error", err)
 	}
 
-	return mgr.NewSplunkClient(mgr.managementURI(n), "admin", adminPwd)
+	return newClient(mgr.managementURI(n), "admin", adminPwd)
 }
 
 // managementURI returns the management (REST) URI for search head ordinal n.
@@ -975,14 +989,14 @@ func (mgr *PodManager) lowestUpMemberOrdinal(excluding int32) int32 {
 
 // GetSearchHeadClusterMemberInfo used in mocking this function
 var GetSearchHeadClusterMemberInfo = func(ctx context.Context, mgr *PodManager, n int32) (*splclient.SearchHeadClusterMemberInfo, error) {
-	c := mgr.getClient(ctx, n)
-	return c.GetSearchHeadClusterMemberInfo()
+	c := mgr.getObservationClient(ctx, n)
+	return c.GetSearchHeadClusterMemberInfoWithContext(ctx)
 }
 
 // GetSearchHeadCaptainInfo used in mocking this function
 var GetSearchHeadCaptainInfo = func(ctx context.Context, mgr *PodManager, n int32) (*splclient.SearchHeadCaptainInfo, error) {
-	c := mgr.getClient(ctx, n)
-	return c.GetSearchHeadCaptainInfo()
+	c := mgr.getObservationClient(ctx, n)
+	return c.GetSearchHeadCaptainInfoWithContext(ctx)
 }
 
 // updateStatus for PodManager uses the REST API to update the status for a SearcHead custom resource

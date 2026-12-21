@@ -29,6 +29,7 @@ import (
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -192,7 +193,7 @@ func TestApplySearchHeadCluster(t *testing.T) {
 	revised := statefulSet.DeepCopy()
 	revised.Spec.Image = "splunk/test"
 	reconcile := func(c *spltest.MockClient, cr interface{}) error {
-		_, err := ApplySearchHeadCluster(context.TODO(), c, cr.(*enterpriseApi.SearchHeadCluster), nil)
+		_, err := ApplySearchHeadCluster(context.TODO(), c, cr.(*enterpriseApi.SearchHeadCluster), nil, nil)
 		return err
 	}
 	reconciletest.ExpectLocalKVStoreDefaultsCalls(t, &statefulSet, createCalls, updateCalls)
@@ -203,7 +204,7 @@ func TestApplySearchHeadCluster(t *testing.T) {
 	revised.ObjectMeta.DeletionTimestamp = &currentTime
 	revised.ObjectMeta.Finalizers = []string{"enterprise.splunk.com/delete-pvc"}
 	deleteFunc := func(cr splcommon.MetaObject, c splcommon.ControllerClient) (bool, error) {
-		_, err := ApplySearchHeadCluster(context.Background(), c, cr.(*enterpriseApi.SearchHeadCluster), nil)
+		_, err := ApplySearchHeadCluster(context.Background(), c, cr.(*enterpriseApi.SearchHeadCluster), nil, nil)
 		return true, err
 	}
 	spltest.SplunkDeletionTester(t, revised, deleteFunc)
@@ -244,7 +245,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 			}
 			namespace.Annotations = map[string]string{splcommon.AnnotationKVServiceAddr: step.address}
 			require.NoError(t, c.Update(ctx, namespace))
-			_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
+			_, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil)
 			require.NoError(t, err)
 			var sharedName string
 			for _, role := range []splcommon.InstanceType{splcommon.SplunkDeployer, splcommon.SplunkSearchHead} {
@@ -311,7 +312,7 @@ func testDeployerKVServiceLifecycle(t *testing.T) {
 	}
 	require.NotNil(t, deployerPod)
 	require.NoError(t, c.Delete(ctx, deployerPod))
-	_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
+	_, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil)
 	require.NoError(t, err)
 	var maps corev1.ConfigMapList
 	require.NoError(t, c.List(ctx, &maps, client.InNamespace(cr.Namespace), client.MatchingLabels{resources.LabelCRKind: cr.Kind, resources.LabelCRName: cr.Name}))
@@ -475,7 +476,7 @@ func TestSearchHeadSpecNotCreatedWithoutGeneralTerms(t *testing.T) {
 	c := spltest.NewMockClient()
 
 	// Attempt to apply the search head spec
-	_, err := ApplySearchHeadCluster(ctx, c, &shc, nil)
+	_, err := ApplySearchHeadCluster(ctx, c, &shc, nil, nil)
 
 	// SPLUNK_GENERAL_TERMS unset is a stalled misconfiguration: reconciler returns terminal error (no requeue)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
@@ -515,7 +516,7 @@ func TestApplySearchHeadClusterValidationFailure(t *testing.T) {
 		t.Errorf("shc CR creation failed: %v", err)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, c, shc, nil)
+	_, err = ApplySearchHeadCluster(ctx, c, shc, nil, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
 	}
@@ -554,7 +555,7 @@ func TestApplySearchHeadClusterDeployerPodTerminalFailure(t *testing.T) {
 	}
 
 	// Pass 1: creates the deployer StatefulSet (PhasePending); no error expected.
-	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil); err != nil {
 		t.Fatalf("pass 1 unexpectedly failed: %v", err)
 	}
 
@@ -589,7 +590,7 @@ func TestApplySearchHeadClusterDeployerPodTerminalFailure(t *testing.T) {
 
 	// Pass 2: deployer STS already exists with ReadyReplicas=0; the terminal pod
 	// is detected and the function must return a TerminalError with Stalled=True.
-	_, err := ApplySearchHeadCluster(ctx, c, cr, nil)
+	_, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil)
 	if !errors.Is(err, reconcile.TerminalError(nil)) {
 		t.Errorf("expected TerminalError for deployer ImagePullBackOff pod, got %v", err)
 	}
@@ -657,7 +658,7 @@ func TestApplySearchHeadClusterUpgradePathSoftWait(t *testing.T) {
 	// Pass 1: creates the deployer StatefulSet; no LicenseManager image to
 	// compare against yet, so UpgradePathValidation isn't exercised until
 	// the StatefulSet already exists (see CSPL-3060 guard).
-	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil); err != nil {
 		t.Fatalf("pass 1 unexpectedly failed: %v", err)
 	}
 
@@ -702,7 +703,7 @@ func TestApplySearchHeadClusterUpgradePathSoftWait(t *testing.T) {
 	// Pass 2: deployer StatefulSet already exists, so UpgradePathValidation
 	// runs, finds the LicenseManager image matches but Phase != Ready, and
 	// soft-waits by returning (false, nil).
-	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil); err != nil {
+	if _, err := ApplySearchHeadCluster(ctx, c, cr, nil, nil); err != nil {
 		t.Fatalf("pass 2 unexpectedly returned an error for a benign soft-wait: %v", err)
 	}
 
@@ -779,7 +780,7 @@ func TestAppFrameworkSearchHeadClusterShouldNotFail(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", splcommon.AppDownloadVolume)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, client, &cr, nil)
+	_, err = ApplySearchHeadCluster(ctx, client, &cr, nil, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should be successful")
 	}
@@ -1207,7 +1208,7 @@ func TestApplySearchHeadClusterDeletion(t *testing.T) {
 		t.Errorf("Unable to create download directory for apps :%s", splcommon.AppDownloadVolume)
 	}
 
-	_, err = ApplySearchHeadCluster(ctx, c, &shc, nil)
+	_, err = ApplySearchHeadCluster(ctx, c, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error here.")
 	}
@@ -1414,18 +1415,27 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	mclient.AddHandler(wantRequest9, 200, string(response3), nil)
 
 	// mock new search pod manager
-	shcworkflow.NewPodManager = func(client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, secret *corev1.Secret, newSplunkClient shcworkflow.NewSplunkClientFunc, operations shcworkflow.Operations) shcworkflow.PodManager {
-		mgr := shcworkflow.PodManager{
-			CR:         cr,
-			Secrets:    secret,
-			Operations: &operations,
-			NewSplunkClient: func(managementURI, username, password string) *splclient.SplunkClient {
-				c := splclient.NewSplunkClient(managementURI, username, password)
-				c.Client = mclient
-				return c
-			},
+	observationFactory := splclient.NewSearchHeadObservationClientFactory(mclient)
+	newPodManager := shcworkflow.NewPodManager
+	t.Cleanup(func() { shcworkflow.NewPodManager = newPodManager })
+	managerCreated := false
+	shcworkflow.NewPodManager = func(client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, secret *corev1.Secret, newSplunkClient, newObservationClient shcworkflow.NewSplunkClientFunc, operations shcworkflow.Operations) shcworkflow.PodManager {
+		managerCreated = true
+		require.NotNil(t, newObservationClient)
+		assert.Same(t, mclient, newObservationClient("", "", "").Client)
+		mockClient := func(managementURI, username, password string) *splclient.SplunkClient {
+			c := splclient.NewSplunkClient(managementURI, username, password)
+			c.Client = mclient
+			return c
 		}
-		return mgr
+		return shcworkflow.PodManager{
+			Client:               client,
+			CR:                   cr,
+			Secrets:              secret,
+			Operations:           &operations,
+			NewSplunkClient:      mockClient,
+			NewObservationClient: newObservationClient,
+		}
 	}
 
 	// create directory for app framework
@@ -1525,7 +1535,7 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	// simulate create clustermanager instance before reconciliation
 	c.Create(ctx, searchheadcluster)
 
-	_, err := ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
+	_, err := ApplySearchHeadCluster(ctx, c, searchheadcluster, nil, observationFactory)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for searchhead cluster %v", err)
 		debug.PrintStack()
@@ -1566,7 +1576,7 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
+	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil, observationFactory)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for searchead cluster with app framework  %v", err)
 		debug.PrintStack()
@@ -1866,10 +1876,11 @@ func TestSearchHeadClusterWithReadyState(t *testing.T) {
 	}
 
 	// call reconciliation
-	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil)
+	_, err = ApplySearchHeadCluster(ctx, c, searchheadcluster, nil, observationFactory)
 	if err != nil {
 		t.Errorf("Unexpected error while running reconciliation for search head cluster with app framework. Error=%v", err)
 	}
+	assert.True(t, managerCreated, "Classic apply must construct the search-head pod manager")
 }
 
 func TestSetDeployerConfig(t *testing.T) {
@@ -1965,7 +1976,7 @@ func testUpgradeBlockHoldsBothSearchHeadClusterTemplates(t *testing.T) {
 		return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyAllow}, nil
 	})
 
-	result, err := ApplySearchHeadCluster(ctx, c, cr, policy)
+	result, err := ApplySearchHeadCluster(ctx, c, cr, policy, nil)
 	require.NoError(t, err)
 	require.Positive(t, result.RequeueAfter)
 	require.Equal(t, []string{deployerImage, memberImage}, observed)

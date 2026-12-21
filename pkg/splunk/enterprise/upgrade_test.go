@@ -276,7 +276,7 @@ func TestUpgradePathValidation(t *testing.T) {
 		t.Errorf("create should not have returned error; err=%v", err)
 	}
 
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	// license manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
@@ -317,7 +317,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	// cluster manager statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
@@ -375,7 +375,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	// monitoring console statefulset is not created so if its NotFound error we are good
 	if err != nil && !k8serrors.IsNotFound(err) {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
@@ -389,7 +389,7 @@ func TestUpgradePathValidation(t *testing.T) {
 
 	// Monitoring console is ready now, now this should crete statefulset but statefulset is not in ready phase
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
@@ -422,7 +422,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 	// Now SearchheadCluster should move to READY state
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("ApplySearchHeadCluster should not have returned error; err=%v", err)
 	}
@@ -592,7 +592,7 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}
@@ -657,13 +657,13 @@ func TestUpgradePathValidation(t *testing.T) {
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}
 
 	shc.Status.TelAppInstalled = true
-	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil)
+	_, err = searchheadcluster.ApplySearchHeadCluster(ctx, client, &shc, nil, nil)
 	if err != nil {
 		t.Errorf("applySearchHeadCluster after update should not have returned error; err=%v", err)
 	}

@@ -47,7 +47,7 @@ import (
 // Cluster Manager path and is not entered for Noah objects. It intentionally
 // does not implement app framework, Monitoring Console, or telemetry app
 // support — those are Cluster-Manager-path concerns Noah does not need.
-func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy) (result reconcile.Result, err error) {
+func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, policy splcommon.SplunkVersionPolicy, newObservationClient shcworkflow.NewSplunkClientFunc) (result reconcile.Result, err error) {
 	result = reconcile.Result{Requeue: true, RequeueAfter: 5 * time.Second}
 	logger := logging.FromContext(ctx).With("func", "ApplySearchHeadClusterNoah", "name", cr.GetName(), "namespace", cr.GetNamespace())
 	eventPublisher := k8sops.GetEventPublisher(ctx, cr)
@@ -136,7 +136,7 @@ func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 	searchHeadPhase, deployerPhase := enterpriseApi.PhaseError, enterpriseApi.PhaseReady
 	phaseMessage := ""
 	if dependency.Runtime != nil {
-		searchHeadPhase, deployerPhase, searchHeadStatefulSet, err = applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime, policy)
+		searchHeadPhase, deployerPhase, searchHeadStatefulSet, err = applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime, policy, newObservationClient)
 	} else {
 		searchHeadPhase = dependency.Phase
 		// deployerPhase is left as applySearchHeadClusterNoah's fixed
@@ -177,7 +177,7 @@ func ApplySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 // it. This is scoped to the Noah reconcile path only; the
 // Cluster-Manager-path reconciler (applySearchHeadCluster, searchheadcluster.go)
 // always deploys a real deployer, unaffected by any of this.
-func applySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, runtime *configworkflow.NoahRuntime, policy splcommon.SplunkVersionPolicy) (enterpriseApi.Phase, enterpriseApi.Phase, *appsv1.StatefulSet, error) {
+func applySearchHeadClusterNoah(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, runtime *configworkflow.NoahRuntime, policy splcommon.SplunkVersionPolicy, newObservationClient shcworkflow.NewSplunkClientFunc) (enterpriseApi.Phase, enterpriseApi.Phase, *appsv1.StatefulSet, error) {
 	const deployerPhase = enterpriseApi.PhaseReady // no deployer is ever deployed; see doc comment above.
 
 	noahSpec := runtime.Spec()
@@ -261,7 +261,7 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 		}
 	}
 	matchRevision := noahSearchHeadRevisionMatcher(client, cr)
-	searchHeadManager := shcworkflow.NewPodManager(client, cr, namespaceScopedSecret, splclient.NewSplunkClient, shcworkflow.Operations{
+	searchHeadManager := shcworkflow.NewPodManager(client, cr, namespaceScopedSecret, splclient.NewSplunkClient, newObservationClient, shcworkflow.Operations{
 		ApplyStatefulSet:                k8sops.ApplyStatefulSet,
 		CheckPodsForTerminalFailures:    k8sops.CheckPodsForTerminalFailures,
 		HandleStalePodOrTerminalFailure: k8sops.HandleStalePodOrTerminalFailure,

@@ -32,6 +32,7 @@ import (
 
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
+	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/validation"
 
@@ -320,11 +321,13 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "MonitoringConsole")
 		os.Exit(1)
 	}
+	observationHTTPClient := splclient.NewSearchHeadObservationHTTPClient()
 	if err = (&enterpriseController.SearchHeadClusterReconciler{
-		SplunkVersionPolicy: versionPolicy,
-		Client:              mgr.GetClient(),
-		Scheme:              mgr.GetScheme(),
-		Recorder:            mgr.GetEventRecorderFor("searchheadcluster-controller"),
+		SplunkVersionPolicy:  versionPolicy,
+		Client:               mgr.GetClient(),
+		Scheme:               mgr.GetScheme(),
+		Recorder:             mgr.GetEventRecorderFor("searchheadcluster-controller"),
+		NewObservationClient: splclient.NewSearchHeadObservationClientFactory(observationHTTPClient),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SearchHeadCluster")
 		os.Exit(1)
