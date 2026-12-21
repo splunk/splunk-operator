@@ -39,6 +39,7 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
@@ -234,7 +235,7 @@ func applyNoahIndexerResources(ctx context.Context, client splcommon.ControllerC
 		return nil, enterpriseApi.PhaseError, fmt.Errorf("build Noah indexer StatefulSet: %w", err)
 	}
 
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		return statefulSet, enterpriseApi.PhaseError, checkErr
 	}

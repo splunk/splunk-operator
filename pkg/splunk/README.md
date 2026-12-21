@@ -17,6 +17,7 @@ pkg/splunk/
 ├── resources/        K8s object builders — pure functions, no I/O
 ├── k8sops/           K8s API read/apply/diff/merge
 ├── validation/       Admission webhooks and CR spec validation
+│   └── versionpolicy/  Read-only Splunk image prerequisite evaluation
 ├── test/             Shared test helpers
 └── util/             Stateless helpers — no CRD type imports
 ```
@@ -63,8 +64,10 @@ Packages may also import the CRD types they operate on from `api/<group>/<versio
 | `k8sops/` | K8s API CRUD, diff/merge, finalizers | `common/`, `util/`, `resources/` |
 | `workflow/<domain>/` | Multi-step stateful workflows and shared dependency resolution | `common/`, `util/`, `client/`, `resources/` |
 | `workflow/config/` | Configuration dependency resolution and defaults delivery | `common/`, `util/`, `client/`, `resources/`, `k8sops/`, `splunkconfig/` |
-| `reconcile/` | Reconciliation policy shared by multiple CRDs | `common/`, `util/`, `resources/`, `k8sops/`, `client/`, `workflow/` |
-| `reconcile/<cr>/` | Per-CR orchestration loop | `common/`, `util/`, `resources/`, `k8sops/`, `client/`, `workflow/` |
+| `validation/` | Admission webhooks and CR spec validation | `common/`, `util/`, `validation/versionpolicy/` |
+| `validation/versionpolicy/` | Splunk image prerequisite evaluation | `common/`, `util/`, `k8sops/` |
+| `reconcile/` | Reconciliation policy shared by multiple CRDs | `common/`, `util/`, `resources/`, `k8sops/`, `client/`, `workflow/`, `validation/versionpolicy/` |
+| `reconcile/<cr>/` | Per-CR orchestration loop | `common/`, `util/`, `resources/`, `k8sops/`, `client/`, `workflow/`, `validation/versionpolicy/` |
 
 ## Package Details
 
@@ -144,6 +147,13 @@ parsed result. No scheduling, no multi-step logic, no K8s client I/O.
 ### `validation/`
 
 Admission webhooks and CR spec validation.
+
+### `validation/versionpolicy/`
+
+Shared policy evaluation for admission and reconciliation. It resolves
+applied images and retained workload state before calling the configured
+`common.SplunkVersionPolicy`. Admission owns rejection responses, and
+reconciliation owns status conditions, events, and retries.
 
 ### `enterprise/` (LEGACY)
 

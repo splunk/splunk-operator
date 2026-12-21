@@ -45,7 +45,7 @@ import (
 
 func TestNewWebhookServer(t *testing.T) {
 	options := WebhookServerOptions{
-		Validators: DefaultValidators,
+		ValidatorLayers: []ValidatorLayer{DefaultValidators},
 	}
 
 	server := NewWebhookServer(options)
@@ -53,9 +53,8 @@ func TestNewWebhookServer(t *testing.T) {
 	if server == nil {
 		t.Fatal("expected non-nil server")
 	}
-	if len(server.options.Validators) != len(DefaultValidators) {
-		t.Errorf("expected %d validators, got %d", len(DefaultValidators), len(server.options.Validators))
-	}
+	require.Len(t, server.options.ValidatorLayers, 1)
+	require.Len(t, server.options.ValidatorLayers[0], len(DefaultValidators))
 }
 
 type cancelClassReferenceClient struct {
@@ -81,7 +80,10 @@ func TestHandleValidateCancelsClassReferenceDiscovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	reader := &cancelClassReferenceClient{t: t, cancel: cancel}
-	server := NewWebhookServer(WebhookServerOptions{Validators: DefaultValidators, Client: reader})
+	server := NewWebhookServer(WebhookServerOptions{
+		ValidatorLayers: []ValidatorLayer{DefaultValidators},
+		Client:          reader,
+	})
 	class := &platformApi.PostgresClusterClass{TypeMeta: metav1.TypeMeta{APIVersion: platformApi.GroupVersion.String(), Kind: "PostgresClusterClass"}, Name: "shared"}
 	ar := &admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Request: &admissionv1.AdmissionRequest{
 		UID: "cancel-reference-list", Operation: admissionv1.Delete,
@@ -112,10 +114,13 @@ func TestHandleValidateFreezesPostgresDatabaseWithStaleManagerCache(t *testing.T
 	}}}
 	cached := cluster.DeepCopy()
 	cached.Status.PostgresMajorUpgradeStatus = nil
-	server := NewWebhookServer(WebhookServerOptions{Validators: DefaultValidators, Client: NewDirectReadClient(
-		fake.NewClientBuilder().WithScheme(scheme).WithObjects(cached).Build(),
-		fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build(),
-	)})
+	server := NewWebhookServer(WebhookServerOptions{
+		ValidatorLayers: []ValidatorLayer{DefaultValidators},
+		Client: NewDirectReadClient(
+			fake.NewClientBuilder().WithScheme(scheme).WithObjects(cached).Build(),
+			fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build(),
+		),
+	})
 	oldDatabase := &platformApi.PostgresDatabase{TypeMeta: metav1.TypeMeta{APIVersion: platformApi.GroupVersion.String(), Kind: "PostgresDatabase"}, ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "default"}, Spec: platformApi.PostgresDatabaseSpec{
 		ClusterRef: corev1.LocalObjectReference{Name: cluster.Name}, Databases: []platformApi.DatabaseDefinition{{Name: "orders"}},
 	}}
@@ -149,7 +154,7 @@ func TestHandleValidate(t *testing.T) {
 		config.CrossVersionFieldProtection: false,
 	})
 	// Create test validators
-	validators := map[schema.GroupVersionResource]Validator{
+	validators := map[schema.GroupVersionResource]resourceValidator{
 		StandaloneGVR: &GenericValidator[*enterpriseApi.Standalone]{
 			ValidateCreateFunc: func(obj *enterpriseApi.Standalone) field.ErrorList {
 				var allErrs field.ErrorList
@@ -169,7 +174,7 @@ func TestHandleValidate(t *testing.T) {
 	}
 
 	server := NewWebhookServer(WebhookServerOptions{
-		Validators: validators,
+		ValidatorLayers: []ValidatorLayer{adaptValidators(validators)},
 	})
 
 	tests := []struct {
@@ -376,7 +381,7 @@ func TestHandleValidateWithWarnings(t *testing.T) {
 		config.ValidationWebhook:           true,
 		config.CrossVersionFieldProtection: false,
 	})
-	validators := map[schema.GroupVersionResource]Validator{
+	validators := map[schema.GroupVersionResource]resourceValidator{
 		StandaloneGVR: &GenericValidator[*enterpriseApi.Standalone]{
 			ValidateCreateFunc: func(obj *enterpriseApi.Standalone) field.ErrorList {
 				return nil
@@ -389,7 +394,7 @@ func TestHandleValidateWithWarnings(t *testing.T) {
 	}
 
 	server := NewWebhookServer(WebhookServerOptions{
-		Validators: validators,
+		ValidatorLayers: []ValidatorLayer{adaptValidators(validators)},
 	})
 
 	ar := &admissionv1.AdmissionReview{
@@ -534,7 +539,7 @@ func TestHandleValidateCrossVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, tt.gates)
-			options := WebhookServerOptions{Validators: DefaultValidators}
+			options := WebhookServerOptions{ValidatorLayers: []ValidatorLayer{DefaultValidators}}
 			if !tt.noGuard {
 				builder := fake.NewClientBuilder().WithScheme(scheme)
 				if tt.stored != nil {

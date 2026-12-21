@@ -47,8 +47,8 @@ func createStandaloneJSON(name, namespace string, replicas int32) []byte {
 	return data
 }
 
-func createTestValidators() map[schema.GroupVersionResource]Validator {
-	return map[schema.GroupVersionResource]Validator{
+func createTestValidators() ValidatorLayer {
+	return adaptValidators(map[schema.GroupVersionResource]resourceValidator{
 		StandaloneGVR: &GenericValidator[*enterpriseApi.Standalone]{
 			ValidateCreateFunc: func(obj *enterpriseApi.Standalone) field.ErrorList {
 				var errs field.ErrorList
@@ -81,6 +81,38 @@ func createTestValidators() map[schema.GroupVersionResource]Validator {
 			},
 			GroupKind: schema.GroupKind{Group: "enterprise.splunk.com", Kind: "Standalone"},
 		},
+	})
+}
+
+func TestValidateAdmissionRequiresFirstLayerValidator(t *testing.T) {
+	review := &admissionv1.AdmissionReview{
+		Request: &admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Resource:  metav1.GroupVersionResource(StandaloneGVR),
+			Object:    runtime.RawExtension{Raw: createStandaloneJSON("test", "default", 11)},
+		},
+	}
+	layers := []ValidatorLayer{
+		createTestValidators(),
+		{},
+	}
+
+	warnings, err := validateAdmission(t.Context(), review, layers, nil)
+	if err != nil {
+		t.Fatalf("expected the first layer validator to run: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0] != "high replica count may impact performance" {
+		t.Errorf("expected warning from the matching layer, got %v", warnings)
+	}
+
+	_, err = validateAdmission(t.Context(), review, []ValidatorLayer{nil, createTestValidators()}, nil)
+	if want := "no validator registered in first layer for resource " + StandaloneGVR.String(); err == nil || err.Error() != want {
+		t.Errorf("expected %q, got %v", want, err)
+	}
+
+	_, err = validateAdmission(t.Context(), review, nil, nil)
+	if want := "no validator registered in first layer for resource " + StandaloneGVR.String(); err == nil || err.Error() != want {
+		t.Errorf("expected %q, got %v", want, err)
 	}
 }
 

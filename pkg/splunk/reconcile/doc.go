@@ -22,6 +22,6 @@ multi-step workflows to workflow/<domain>/, and writes status.
 
 Sub-packages must never import each other. Allowed imports from pkg/splunk/:
 
-	common/, util/, resources/, k8sops/, client/, workflow/
+	common/, util/, resources/, k8sops/, client/, workflow/, validation/versionpolicy/
 */
 package reconcile

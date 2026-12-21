@@ -26,7 +26,7 @@ import (
 // image. Implementations may use reader for read-only lookups and must honor
 // context cancellation. Return an error when prerequisites cannot be evaluated.
 type SplunkVersionPolicy interface {
-	CheckPrerequisites(ctx context.Context, reader client.Reader, request VersionPolicyRequest) (VersionPolicyResult, error)
+	Evaluate(ctx context.Context, reader client.Reader, request VersionPolicyRequest) (VersionPolicyResult, error)
 }
 
 // VersionPolicyEvaluationFailedMessage is safe to surface when policy evaluation fails.

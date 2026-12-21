@@ -47,6 +47,18 @@ can race. Reconciliation and keyring ownership still enforce the singleton rule
 when admission is disabled, unavailable, or raced. PostgreSQL requirements remain
 enforced by the CRD schema independently of the webhook.
 
+### Splunk image prerequisites
+
+When a Splunk version policy is configured, the webhook evaluates it on
+Enterprise v4 workload creation and on updates that change the effective
+Splunk image. A blocked request identifies `spec.image` and explains the
+prerequisite. If the policy cannot be evaluated, retry the request or check
+the operator logs for details.
+
+Reconciliation evaluates the same policy before changing the workload. This
+also covers changes caused by a new operator default image and writes that
+do not pass through this webhook.
+
 ### KVService validation with OLM
 
 The OLM bundle registers a dedicated webhook for CREATE and UPDATE of v4

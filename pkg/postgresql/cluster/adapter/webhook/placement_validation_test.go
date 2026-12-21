@@ -30,7 +30,9 @@ import (
 )
 
 func TestPostgresClusterClassStorageClassAdmission(t *testing.T) {
-	server := validation.NewWebhookServer(validation.WebhookServerOptions{Validators: validation.DefaultValidators})
+	server := validation.NewWebhookServer(validation.WebhookServerOptions{
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+	})
 	tests := []struct {
 		name   string
 		config *platformApi.CNPGConfig
@@ -72,7 +74,9 @@ func TestPostgresClusterClassStorageClassAdmission(t *testing.T) {
 }
 
 func TestPostgresClusterClassPlacementAdmission(t *testing.T) {
-	server := validation.NewWebhookServer(validation.WebhookServerOptions{Validators: validation.DefaultValidators})
+	server := validation.NewWebhookServer(validation.WebhookServerOptions{
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+	})
 	tests := []struct {
 		name     string
 		affinity platformApi.CNPGAffinityConfig

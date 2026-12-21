@@ -26,6 +26,6 @@ import (
 // SplunkVersionPolicyFunc adapts a test callback to the Splunk version policy contract.
 type SplunkVersionPolicyFunc func(context.Context, client.Reader, splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error)
 
-func (f SplunkVersionPolicyFunc) CheckPrerequisites(ctx context.Context, reader client.Reader, req splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error) {
+func (f SplunkVersionPolicyFunc) Evaluate(ctx context.Context, reader client.Reader, req splcommon.VersionPolicyRequest) (splcommon.VersionPolicyResult, error) {
 	return f(ctx, reader, req)
 }

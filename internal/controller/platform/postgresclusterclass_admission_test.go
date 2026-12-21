@@ -114,7 +114,10 @@ func installPostgresClassWebhook(t *testing.T, c client.Client, createNamespace 
 	featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, featuregatetesting.FeatureOverrides{
 		config.PostgresController: true, config.ValidationWebhook: true,
 	})
-	handler := validation.NewWebhookServer(validation.WebhookServerOptions{Validators: validation.DefaultValidators, Client: c})
+	handler := validation.NewWebhookServer(validation.WebhookServerOptions{
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          c,
+	})
 	server := httptest.NewTLSServer(http.HandlerFunc(handler.HandleValidate))
 	t.Cleanup(server.Close)
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "webhook", "manifests.yaml"))

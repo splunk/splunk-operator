@@ -31,8 +31,9 @@ func TestAdmissionPackageImportLayers(t *testing.T) {
 		if !strings.HasPrefix(dependency, prefix) {
 			continue
 		}
-		layer, _, _ := strings.Cut(strings.TrimPrefix(dependency, prefix), "/")
-		assert.Contains(t, []string{"common", "util"}, layer,
+		path := strings.TrimPrefix(dependency, prefix)
+		layer, _, _ := strings.Cut(path, "/")
+		assert.True(t, layer == "common" || layer == "util" || path == "validation/versionpolicy",
 			"admission dependency %q violates the contract in doc.go", dependency)
 	}
 }

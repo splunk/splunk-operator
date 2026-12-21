@@ -32,6 +32,7 @@ import (
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
@@ -348,7 +349,7 @@ func applyStandalone(ctx context.Context, client splcommon.ControllerClient, cr 
 	// Track previous ready replicas for scaling events
 	previousReadyReplicas := cr.Status.ReadyReplicas
 
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
 		return reconcile.Result{}, checkErr

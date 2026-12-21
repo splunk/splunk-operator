@@ -46,12 +46,12 @@ import (
 	splstorage "github.com/splunk/splunk-operator/pkg/splunk/client/storage"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
-	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/telapp"
@@ -1970,7 +1970,7 @@ func testUpgradeBlockHoldsBothSearchHeadClusterTemplates(t *testing.T) {
 	require.Positive(t, result.RequeueAfter)
 	require.Equal(t, []string{deployerImage, memberImage}, observed)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(deployer), deployer))
-	require.Equal(t, deployerImage, reconcileutil.StatefulSetTarget(deployer).Image)
+	require.Equal(t, deployerImage, versionpolicy.WorkloadImageFromStatefulSet(deployer).Image)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(members), members))
-	require.Equal(t, memberImage, reconcileutil.StatefulSetTarget(members).Image)
+	require.Equal(t, memberImage, versionpolicy.WorkloadImageFromStatefulSet(members).Image)
 }

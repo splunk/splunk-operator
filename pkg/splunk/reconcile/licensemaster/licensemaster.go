@@ -31,6 +31,7 @@ import (
 	// TODO: Remove this temporary dependency once all CRs have migrated from enterprise.
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
@@ -187,7 +188,7 @@ func applyLicenseMaster(ctx context.Context, client splcommon.ControllerClient, 
 	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, nil, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, nil, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		cr.Status.Phase = enterpriseApi.PhaseError
 		return reconcile.Result{}, checkErr

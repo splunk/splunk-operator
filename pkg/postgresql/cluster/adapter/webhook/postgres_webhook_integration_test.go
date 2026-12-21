@@ -145,7 +145,7 @@ func sendAdmissionReview(t *testing.T, server *validation.WebhookServer, ar *adm
 
 func TestPostgresClusterPgHBAIntegration(t *testing.T) {
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
 	})
 
 	tests := []struct {
@@ -349,7 +349,7 @@ func TestPostgresClusterPgHBAIntegration(t *testing.T) {
 
 func TestPostgresClusterPgHBAUpdateIntegration(t *testing.T) {
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
 	})
 
 	oldObj := &platformApi.PostgresCluster{
@@ -396,7 +396,7 @@ func TestPostgresClusterPgHBAUpdateIntegration(t *testing.T) {
 
 func TestPostgresClusterClassPgHBAIntegration(t *testing.T) {
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
 	})
 
 	tests := []struct {
@@ -532,7 +532,7 @@ func TestPostgresClusterClassPgHBAIntegration(t *testing.T) {
 
 func TestPostgresClusterClassPgHBAUpdateIntegration(t *testing.T) {
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
 	})
 
 	oldObj := &platformApi.PostgresClusterClass{
@@ -609,8 +609,8 @@ func TestCrossResourceValidationIntegration(t *testing.T) {
 	fakeClient := newFakeReader(prodClass).Build()
 
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
-		Client:     fakeClient,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          fakeClient,
 	})
 
 	tests := []struct {
@@ -713,8 +713,8 @@ func TestCrossResourceValidationUpdateIntegration(t *testing.T) {
 	fakeClient := newFakeReader(prodClass).Build()
 
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
-		Client:     fakeClient,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          fakeClient,
 	})
 
 	oldObj := &platformApi.PostgresCluster{
@@ -836,8 +836,8 @@ func TestPoolerEndpointAdmissionIntegration(t *testing.T) {
 
 	fakeClient := newFakeReader(classOne, classHA).Build()
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
-		Client:     fakeClient,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          fakeClient,
 	})
 
 	tests := []struct {
@@ -978,8 +978,8 @@ func TestBootstrapFromPITRAdmissionIntegration(t *testing.T) {
 
 	fakeClient := newFakeReader(classWithStore, classNoStore).Build()
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
-		Client:     fakeClient,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          fakeClient,
 	})
 
 	cluster := func(class string, b *platformApi.BootstrapFrom) *platformApi.PostgresCluster {
@@ -1174,7 +1174,7 @@ func TestBootstrapFromPITRAdmissionIntegration(t *testing.T) {
 
 func TestCrossResourceValidationDisabledWithoutClient(t *testing.T) {
 	server := validation.NewWebhookServer(validation.WebhookServerOptions{
-		Validators: validation.DefaultValidators,
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
 	})
 
 	obj := &platformApi.PostgresCluster{

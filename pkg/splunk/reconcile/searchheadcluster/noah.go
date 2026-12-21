@@ -37,6 +37,7 @@ import (
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
 	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 )
@@ -238,7 +239,7 @@ func applySearchHeadClusterNoah(ctx context.Context, client splcommon.Controller
 		}
 		container.Env = env
 	}
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(searchHeadStatefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(searchHeadStatefulSet))
 	if checkErr != nil {
 		return enterpriseApi.PhaseError, deployerPhase, nil, checkErr
 	}

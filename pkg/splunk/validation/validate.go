@@ -22,6 +22,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
@@ -51,37 +52,61 @@ func init() {
 
 // Validate performs validation on an AdmissionReview request
 // Returns warnings (even on success) and an error if validation fails
-func Validate(ar *admissionv1.AdmissionReview, validators map[schema.GroupVersionResource]Validator) ([]string, error) {
+func Validate(ar *admissionv1.AdmissionReview, validators ValidatorLayer) ([]string, error) {
 	return ValidateWithClient(ar, validators, nil)
 }
 
 // ValidateWithClient performs validation on an AdmissionReview request with a Kubernetes client
 // The client enables resource existence checks (e.g., verifying secrets exist)
 // Returns warnings (even on success) and an error if validation fails
-func ValidateWithClient(ar *admissionv1.AdmissionReview, validators map[schema.GroupVersionResource]Validator, k8sClient client.Client) ([]string, error) {
-	return validateWithClient(context.Background(), ar, validators, k8sClient)
+func ValidateWithClient(ar *admissionv1.AdmissionReview, validators ValidatorLayer, k8sClient client.Client) ([]string, error) {
+	return validateAdmission(context.Background(), ar, []ValidatorLayer{validators}, k8sClient)
 }
 
-// validateWithClient preserves cancellation of the HTTP admission request for all
-// Kubernetes lookups performed by typed validators.
-func validateWithClient(ctx context.Context, ar *admissionv1.AdmissionReview, validators map[schema.GroupVersionResource]Validator, k8sClient client.Client) ([]string, error) {
+// ValidationRequest contains the already decoded objects and read-only Kubernetes
+// access for one admission request. Validators must treat the objects as read-only.
+type ValidationRequest struct {
+	Operation   admissionv1.Operation
+	SubResource string
+	Object      runtime.Object
+	OldObject   runtime.Object
+	Reader      client.Reader
+
+	validationContext *ValidationContext
+}
+
+// Validator returns warnings and field errors for an admission request.
+type Validator func(context.Context, ValidationRequest) ([]string, field.ErrorList)
+
+// ValidatorLayer maps each resource to a validator for one admission layer.
+type ValidatorLayer = map[schema.GroupVersionResource]Validator
+
+// adaptValidators adapts existing per-resource validators to an admission layer.
+func adaptValidators(validators map[schema.GroupVersionResource]resourceValidator) ValidatorLayer {
+	layer := make(ValidatorLayer, len(validators))
+	for gvr, validator := range validators {
+		layer[gvr] = func(_ context.Context, req ValidationRequest) ([]string, field.ErrorList) {
+			return validateObject(validator, req)
+		}
+	}
+	return layer
+}
+
+// validateAdmission decodes the request once and runs the matching validators
+// in layer order, collecting warnings and field errors from each layer.
+func validateAdmission(ctx context.Context, ar *admissionv1.AdmissionReview, layers []ValidatorLayer, k8sClient client.Client) ([]string, error) {
 	if ar == nil || ar.Request == nil {
 		return nil, fmt.Errorf("admission review or request is nil")
 	}
 
 	req := ar.Request
-
-	// Extract GVR from request
 	gvr := schema.GroupVersionResource{
 		Group:    req.Resource.Group,
 		Version:  req.Resource.Version,
 		Resource: req.Resource.Resource,
 	}
-
-	// Lookup validator by GVR
-	validator, ok := validators[gvr]
-	if !ok {
-		return nil, fmt.Errorf("no validator registered for resource %s", gvr.String())
+	if len(layers) == 0 || layers[0][gvr] == nil {
+		return nil, fmt.Errorf("no validator registered in first layer for resource %s", gvr.String())
 	}
 
 	obj, oldObj, err := decodeAdmissionObjects(req)
@@ -89,11 +114,43 @@ func validateWithClient(ctx context.Context, ar *admissionv1.AdmissionReview, va
 		return nil, err
 	}
 
-	// Create validation context if client is available
-	var vc *ValidationContext
-	if k8sClient != nil {
-		vc = NewValidationContext(ctx, k8sClient, req.Namespace)
+	request := ValidationRequest{
+		Operation:   req.Operation,
+		SubResource: req.SubResource,
+		Object:      obj,
+		OldObject:   oldObj,
+		Reader:      k8sClient,
 	}
+	if k8sClient != nil {
+		request.validationContext = NewValidationContext(ctx, k8sClient, req.Namespace)
+	}
+
+	var warnings []string
+	var allErrs field.ErrorList
+	for _, layer := range layers {
+		if validate := layer[gvr]; validate != nil {
+			newWarnings, fieldErrs := validate(ctx, request)
+			warnings = append(warnings, newWarnings...)
+			allErrs = append(allErrs, fieldErrs...)
+		}
+	}
+	if len(allErrs) == 0 {
+		return warnings, nil
+	}
+	for _, fieldErr := range allErrs {
+		if fieldErr.Type == field.ErrorTypeInternal && fieldErr.BadValue == errVersionPolicyEvaluation {
+			return warnings, apierrors.NewInternalError(errVersionPolicyEvaluation)
+		}
+	}
+	name := req.Name
+	if metadata, err := meta.Accessor(obj); err == nil {
+		name = metadata.GetName()
+	}
+	return warnings, apierrors.NewInvalid(obj.GetObjectKind().GroupVersionKind().GroupKind(), name, allErrs)
+}
+
+func validateObject(validator resourceValidator, req ValidationRequest) ([]string, field.ErrorList) {
+	obj, oldObj, vc := req.Object, req.OldObject, req.validationContext
 
 	var fieldErrs field.ErrorList
 	var warnings []string
@@ -124,17 +181,10 @@ func validateWithClient(ctx context.Context, ar *admissionv1.AdmissionReview, va
 		return nil, nil
 	}
 
-	// If there are validation errors, return an aggregate error
-	if len(fieldErrs) > 0 {
-		groupKind := validator.GetGroupKind(obj)
-		name := validator.GetName(obj)
-		return warnings, apierrors.NewInvalid(groupKind, name, fieldErrs)
-	}
-
-	return warnings, nil
+	return warnings, fieldErrs
 }
 
-func validateDeleteOperation(validator Validator, obj runtime.Object, vc *ValidationContext) field.ErrorList {
+func validateDeleteOperation(validator resourceValidator, obj runtime.Object, vc *ValidationContext) field.ErrorList {
 	if vc != nil {
 		return validator.ValidateDeleteWithContext(obj, vc)
 	}

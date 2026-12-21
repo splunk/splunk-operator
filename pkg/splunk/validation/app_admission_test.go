@@ -46,8 +46,8 @@ func TestAppAdmissionRespectsValidationWebhook(t *testing.T) {
 					raw, err := json.Marshal(object)
 					require.NoError(t, err)
 					server := NewWebhookServer(WebhookServerOptions{
-						Validators: DefaultValidators,
-						Client:     newValidationClient(t),
+						ValidatorLayers: []ValidatorLayer{DefaultValidators},
+						Client:          newValidationClient(t),
 					})
 					_, err = server.validate(context.Background(), &admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
 						Resource:  metav1.GroupVersionResource{Group: "apps.splunk.com", Version: "v1alpha1", Resource: resource},

@@ -127,7 +127,7 @@ func TestMain(m *testing.M) {
 		// An uncached client is what mgr.GetAPIReader() returns in the operator.
 		options := &testEnv.WebhookInstallOptions
 		validator := validation.NewWebhookServer(validation.WebhookServerOptions{
-			Validators:        validation.DefaultValidators,
+			ValidatorLayers:   []validation.ValidatorLayer{validation.DefaultValidators},
 			CrossVersionGuard: validation.NewCrossVersionFieldGuard(apiServerClient),
 		})
 		server := webhook.NewServer(webhook.Options{

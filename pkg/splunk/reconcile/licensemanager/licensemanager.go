@@ -45,6 +45,7 @@ import (
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	// TODO: Remove this temporary dependency once all CRs have migrated from enterprise.
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 )
 
 const pauseRetryDelay = 30 * time.Second
@@ -260,7 +261,7 @@ func applyLicenseManager(ctx context.Context, client splcommon.ControllerClient,
 	}
 
 	mgr := k8sops.DefaultStatefulSetPodManager{}
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
 		return reconcile.Result{}, checkErr

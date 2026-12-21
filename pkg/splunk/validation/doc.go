@@ -18,6 +18,6 @@ Package validation implements admission webhooks and CR spec validation.
 
 Allowed imports from pkg/splunk/:
 
-	common/, util/
+	common/, util/, validation/versionpolicy/
 */
 package validation
