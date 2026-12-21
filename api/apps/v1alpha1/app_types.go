@@ -152,6 +152,11 @@ type AppStatus struct {
 	// +optional
 	InstalledVersion string `json:"installedVersion,omitempty"`
 
+	// DeployedVersion is the version associated with the artifact tracked in
+	// AppDeploymentContext, including while installation is in progress.
+	// +optional
+	DeployedVersion string `json:"deployedVersion,omitempty"`
+
 	// ResolvedArtifact tracks the resolved app package details
 	// +optional
 	ResolvedArtifact *ResolvedArtifact `json:"resolvedArtifact,omitempty"`

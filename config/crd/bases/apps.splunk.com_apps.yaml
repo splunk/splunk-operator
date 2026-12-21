@@ -514,6 +514,11 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              deployedVersion:
+                description: |-
+                  DeployedVersion is the version associated with the artifact tracked in
+                  AppDeploymentContext, including while installation is in progress.
+                type: string
               installedVersion:
                 description: InstalledVersion is the app version installed on target
                 type: string
