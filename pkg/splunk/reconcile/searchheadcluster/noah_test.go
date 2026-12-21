@@ -20,11 +20,13 @@ import (
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
+	shcworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/shc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -70,6 +72,19 @@ func noahClusterForSHCTest(namespace, name, authSecretName string) *enterpriseAp
 func TestApplySearchHeadClusterNoahCreatesIdentityAwareStatefulSets(t *testing.T) {
 	t.Setenv(resources.ClusterDomainEnvName, "corp.example")
 
+	observationHTTPClient := splclient.NewSearchHeadObservationHTTPClient()
+	t.Cleanup(observationHTTPClient.CloseIdleConnections)
+	observationFactory := splclient.NewSearchHeadObservationClientFactory(observationHTTPClient)
+	newPodManager := shcworkflow.NewPodManager
+	t.Cleanup(func() { shcworkflow.NewPodManager = newPodManager })
+	managerCreated := false
+	shcworkflow.NewPodManager = func(client splcommon.ControllerClient, cr *enterpriseApi.SearchHeadCluster, secret *corev1.Secret, newSplunkClient, newObservationClient shcworkflow.NewSplunkClientFunc, operations shcworkflow.Operations) shcworkflow.PodManager {
+		managerCreated = true
+		require.NotNil(t, newObservationClient)
+		assert.Same(t, observationHTTPClient, newObservationClient("", "", "").Client)
+		return newPodManager(client, cr, secret, newSplunkClient, newObservationClient, operations)
+	}
+
 	ctx := t.Context()
 	client := spltest.NewMockClientWithNamespaces("test", "default")
 	client.AddObject(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
@@ -110,8 +125,9 @@ func TestApplySearchHeadClusterNoahCreatesIdentityAwareStatefulSets(t *testing.T
 	dependency := reconcileutil.ResolveNoahDependency(ctx, client, cr, &cr.Status.Conditions, cr.Spec.NoahClusterRef)
 	require.NotNil(t, dependency.Runtime)
 	require.NoError(t, dependency.ReconcileErr)
-	searchHeadPhase, deployerPhase, searchHeadStatefulSet, err := applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime, nil)
+	searchHeadPhase, deployerPhase, searchHeadStatefulSet, err := applySearchHeadClusterNoah(ctx, client, cr, dependency.Runtime, nil, observationFactory)
 	require.NoError(t, err)
+	assert.True(t, managerCreated, "Noah apply must construct the search-head pod manager")
 	assert.NotEmpty(t, searchHeadPhase)
 	assert.Equal(t, enterpriseApi.PhaseReady, deployerPhase, "no deployer is ever deployed, so its phase is a fixed constant")
 	require.NotNil(t, searchHeadStatefulSet)
@@ -177,7 +193,7 @@ func TestApplySearchHeadClusterNoah_DeletionAbortsOnOwnerReferenceCleanupError(t
 	}
 	resources.SetVolumeDefaults(&cr.Spec.CommonSplunkSpec)
 
-	_, err := ApplySearchHeadClusterNoah(ctx, client, cr, nil)
+	_, err := ApplySearchHeadClusterNoah(ctx, client, cr, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, cr.GetFinalizers(), "enterprise.splunk.com/delete-pvc", "finalizer must survive an owner-reference cleanup failure so deletion can retry")
 }
@@ -203,7 +219,7 @@ func TestApplySearchHeadClusterNoah_PendingWhenNoahClusterMissing(t *testing.T) 
 	resources.SetVolumeDefaults(&cr.Spec.CommonSplunkSpec)
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 
-	result, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil)
+	result, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil, nil)
 
 	require.NoError(t, err)
 	assert.True(t, result.Requeue)
@@ -243,7 +259,7 @@ func TestApplySearchHeadClusterNoah_ReportsUnknownDependencyReadFailure(t *testi
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 	client.InduceErrorKind[splcommon.MockClientInduceErrorGet] = assert.AnError
 
-	_, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil)
+	_, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil, nil)
 	require.Error(t, err)
 	assert.Equal(t, enterpriseApi.PhaseError, cr.Status.Phase)
 
@@ -282,7 +298,7 @@ func TestApplySearchHeadClusterNoah_ReportsResolvedDependency(t *testing.T) {
 	resources.SetVolumeDefaults(&cr.Spec.CommonSplunkSpec)
 	require.NoError(t, client.Create(t.Context(), cr.DeepCopy()))
 
-	result, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil)
+	result, err := ApplySearchHeadClusterNoah(t.Context(), client, cr, nil, nil)
 	require.NoError(t, err)
 	assert.True(t, result.Requeue)
 

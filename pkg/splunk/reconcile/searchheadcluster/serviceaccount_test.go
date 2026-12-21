@@ -95,7 +95,7 @@ func testRequestedServiceAccountReadFailure(t *testing.T) {
 				readError:        k8serrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, account.Name, errors.New("synthetic denial")),
 			}
 
-			_, err := ApplySearchHeadCluster(ctx, fault, cr, nil)
+			_, err := ApplySearchHeadCluster(ctx, fault, cr, nil, nil)
 
 			require.True(t, fault.reached, "must reach the requested ServiceAccount GET, err=%v", err)
 			require.True(t, k8serrors.IsForbidden(err), "must preserve the requested ServiceAccount error, got %v", err)
