@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -114,12 +116,50 @@ func (d *Deployment) writeKubectlDiag(fileName string, args ...string) {
 	if err != nil {
 		output = append(output, []byte(fmt.Sprintf("\n[kubectl %s exited with error: %v]\n", strings.Join(args, " "), err))...)
 	}
-	if writeErr := os.WriteFile(fileName, output, 0644); writeErr != nil {
-		d.testenv.Log.Error(writeErr, fmt.Sprintf("Failed to write diagnostics file %s", fileName))
+	d.writeDiagnostic(fileName, output)
+}
+
+// writeDiagnosticFile publishes only complete, closed diagnostic output. The
+// owner-only temporary file shares the destination directory so rename is atomic
+// and never follows a destination symlink. A failed capture cannot publish a
+// partial log. Hidden temporary files are excluded by the artifact collector.
+func writeDiagnosticFile(fileName string, output io.Reader) error {
+	file, err := os.CreateTemp(filepath.Dir(fileName), ".diagnostic-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err := io.Copy(file, output); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), fileName)
+}
+
+// writeDiagnostic records publication failures without interrupting teardown.
+func (d *Deployment) writeDiagnostic(fileName string, output []byte) {
+	if err := writeDiagnosticFile(fileName, bytes.NewReader(output)); err != nil {
+		d.testenv.Log.Error(err, fmt.Sprintf("Failed to write log file %s", fileName))
 		return
 	}
-	d.testenv.Log.Info(fmt.Sprintf("Wrote diagnostics to file %s", fileName))
+	d.testenv.Log.Info(fmt.Sprintf("Finished writing log to file %s", fileName))
 }
+
+// Keep this command on one line in the diagnostic error footer. Each required
+// capture contributes to its final status while later captures still run. The
+// stderr log is optional until Splunk starts; a present but unreadable file is
+// still a failed capture.
+const containerArtifactDiagnosticCommand = "collection_rc=0; echo '===== splunk-container.state ====='; " +
+	"cat \"${CONTAINER_ARTIFACT_DIR:-/opt/container_artifact}/splunk-container.state\" 2>&1 || collection_rc=1; " +
+	"echo; echo '===== ansible logs (tail) ====='; " +
+	"tail -n 500 \"${CONTAINER_ARTIFACT_DIR:-/opt/container_artifact}\"/*.log 2>&1 || collection_rc=1; " +
+	"echo; echo '===== splunkd_stderr.log (tail) ====='; " +
+	"if [ -e /opt/splunk/var/log/splunk/splunkd_stderr.log ]; then " +
+	"tail -n 200 /opt/splunk/var/log/splunk/splunkd_stderr.log 2>&1 || collection_rc=1; " +
+	"else echo 'splunkd_stderr.log has not been produced'; fi; exit \"${collection_rc}\""
 
 // Teardown teardowns the deployment resources
 func (d *Deployment) Teardown() error {
@@ -152,14 +192,7 @@ func (d *Deployment) Teardown() error {
 		} else {
 			logFileName := fmt.Sprintf(podLogFile, d.GetName(), podName)
 			d.testenv.Log.Info(fmt.Sprintf("Writing %s Pod logs to file %s ", podName, logFileName))
-			logFile, err := os.Create(logFileName)
-			if err != nil {
-				d.testenv.Log.Error(err, fmt.Sprintf("Failed to create log file %s", logFileName))
-			} else {
-				logFile.Write(output)
-				d.testenv.Log.Info(fmt.Sprintf("Finished writing %s log to file %s", podName, logFileName))
-			}
-			logFile.Close()
+			d.writeDiagnostic(logFileName, output)
 		}
 
 		// splunkd.log lives inside the container filesystem and is never
@@ -174,14 +207,7 @@ func (d *Deployment) Teardown() error {
 		} else {
 			splunkdLogFileName := fmt.Sprintf(splunkdLogFile, d.GetName(), podName)
 			d.testenv.Log.Info(fmt.Sprintf("Writing %s splunkd.log to file %s ", podName, splunkdLogFileName))
-			splunkdFile, err := os.Create(splunkdLogFileName)
-			if err != nil {
-				d.testenv.Log.Error(err, fmt.Sprintf("Failed to create splunkd log file %s", splunkdLogFileName))
-			} else {
-				splunkdFile.Write(splunkdOutput)
-				splunkdFile.Close()
-				d.testenv.Log.Info(fmt.Sprintf("Finished writing %s splunkd.log to file %s", podName, splunkdLogFileName))
-			}
+			d.writeDiagnostic(splunkdLogFileName, splunkdOutput)
 		}
 
 		if collectDiag {
@@ -200,14 +226,8 @@ func (d *Deployment) Teardown() error {
 			// of the ansible provisioning logs, and splunkd_stderr.log (a splunkd
 			// start/bind failure often lands here and nowhere else). Best-effort
 			// exec -- needs a live container.
-			artifactCmd := "echo '===== splunk-container.state ====='; " +
-				"cat \"${CONTAINER_ARTIFACT_DIR:-/opt/container_artifact}/splunk-container.state\" 2>&1; " +
-				"echo; echo '===== ansible logs (tail) ====='; " +
-				"tail -n 500 \"${CONTAINER_ARTIFACT_DIR:-/opt/container_artifact}\"/*.log 2>&1; " +
-				"echo; echo '===== splunkd_stderr.log (tail) ====='; " +
-				"tail -n 200 /opt/splunk/var/log/splunk/splunkd_stderr.log 2>&1"
 			d.writeKubectlDiag(fmt.Sprintf("%s-%s.container-artifact.log", d.GetName(), podName),
-				"exec", "-n", ns, podName, "--", "bash", "-c", artifactCmd)
+				"exec", "-n", ns, podName, "--", "bash", "-c", containerArtifactDiagnosticCommand)
 		}
 	}
 
@@ -236,14 +256,7 @@ func (d *Deployment) Teardown() error {
 	} else {
 		logFileName := fmt.Sprintf(podLogFile, d.GetName(), podName)
 		d.testenv.Log.Info(fmt.Sprintf("Writing %s Operator Pod logs to file %s ", podName, logFileName))
-		logFile, err := os.Create(logFileName)
-		if err != nil {
-			d.testenv.Log.Error(err, fmt.Sprintf("Failed to create operator log file %s", logFileName))
-		} else {
-			logFile.Write(output)
-			d.testenv.Log.Info(fmt.Sprintf("Finished writing %s opertor log to file %s", podName, logFileName))
-		}
-		logFile.Close()
+		d.writeDiagnostic(logFileName, output)
 	}
 
 	if d.testenv.SkipTeardown && d.testenv.debug == "True" {

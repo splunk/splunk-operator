@@ -922,6 +922,26 @@ This prevents cleanup of CRs and namespaces so you can inspect the cluster state
 
 On teardown, the `Deployment` object automatically captures pod logs to files. After a test run, look for log files in the test output directory. In CI, these are uploaded as artifacts under `pod_logs`.
 
+### Protected Classic and EKS evidence
+
+Protected mode captures EKS integration and Classic Kraken smoke output
+privately. Set `SOK_REDACTION_EVIDENCE_FILE` to the absolute path of a private
+JSON fixture outside `ci-output`. Set `version` to `1`, map fixture identifiers
+to exact synthetic values in `credentials`, and list artifact paths relative to
+`ci-output` in `expected`, including suite-relative paths under
+`<workflow>-pod-logs/`. The collector accepts fresh logs and JUnit from the run.
+
+Check `<workflow>-evidence.json` alongside the sanitized artifacts. Verification
+fails for missing or withheld evidence, source collection errors, and invalid
+or placeholder JUnit. Setup or test failures retain their original exit code
+when cleanup also fails. A failed `kubectl` command can retain sanitized
+context and still register as a failed source. A diagnostic whose source write
+fails is withheld, so a partial file cannot satisfy a required artifact.
+
+The protected runner forwards cancellation to the workflow process group.
+It allows up to four minutes for teardown before stopping remaining commands
+and finalizing the evidence.
+
 ### Inspect the Cluster During/After a Test
 
 ```bash
