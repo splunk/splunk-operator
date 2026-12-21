@@ -12,6 +12,7 @@ webhooks:
       namespace: system
       path: /validate
   failurePolicy: Fail
+  matchPolicy: Equivalent
   name: vsplunk.enterprise.splunk.com
   rules:
   - apiGroups:

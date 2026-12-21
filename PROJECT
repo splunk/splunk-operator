@@ -152,7 +152,6 @@ resources:
 - api:
     crdVersion: v1
     namespaced: true
-  controller: true
   domain: splunk.com
   group: platform
   kind: PostgresCluster
@@ -161,7 +160,6 @@ resources:
 - api:
     crdVersion: v1
     namespaced: false
-  controller: true
   domain: splunk.com
   group: platform
   kind: PostgresClusterClass
@@ -170,7 +168,6 @@ resources:
 - api:
     crdVersion: v1
     namespaced: true
-  controller: true
   domain: splunk.com
   group: platform
   kind: PostgresDatabase
@@ -203,4 +200,31 @@ resources:
   kind: App
   path: github.com/splunk/splunk-operator/api/apps/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: splunk.com
+  group: platform
+  kind: PostgresCluster
+  path: github.com/splunk/splunk-operator/api/platform/v1
+  version: v1
+- api:
+    crdVersion: v1
+    namespaced: false
+  controller: true
+  domain: splunk.com
+  group: platform
+  kind: PostgresClusterClass
+  path: github.com/splunk/splunk-operator/api/platform/v1
+  version: v1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: splunk.com
+  group: platform
+  kind: PostgresDatabase
+  path: github.com/splunk/splunk-operator/api/platform/v1
+  version: v1
 version: "3"

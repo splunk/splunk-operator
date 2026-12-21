@@ -77,6 +77,7 @@ webhooks:
       namespace: {{ include "splunk-operator.namespace" . }}
       path: /validate
   failurePolicy: Fail
+  matchPolicy: Equivalent
   sideEffects: None
 {{- with include "splunk-operator.webhookNamespaceSelector" . }}
 {{- . | trim | nindent 2 }}

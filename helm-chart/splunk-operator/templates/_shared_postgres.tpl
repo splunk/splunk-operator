@@ -76,8 +76,10 @@
 {{- end -}}
 {{- $cluster := lookup "platform.splunk.com/v1alpha1" "PostgresCluster" $namespace $name -}}
 {{- include "splunk-operator.sharedPostgresOwner" (dict "ctx" . "object" $cluster) -}}
-{{- if and $cluster (ne (toString $cluster.spec.postgresVersion) $major) -}}
+{{- with $cluster -}}
+{{- if ne (toString .spec.postgresVersion) $major -}}
 {{- fail "shared PostgreSQL major-version changes require the documented explicit major-upgrade workflow; restore the existing sharedPostgres.postgresVersion value" -}}
+{{- end -}}
 {{- end -}}
 {{- $class := lookup "platform.splunk.com/v1alpha1" "PostgresClusterClass" "" $name -}}
 {{- include "splunk-operator.sharedPostgresOwner" (dict "ctx" . "object" $class) -}}
