@@ -387,7 +387,10 @@ func main() {
 
 	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) || config.DefaultMutableFeatureGate.Enabled(config.CrossVersionFieldProtection) {
 		validator := validation.NewWebhookServer(validation.WebhookServerOptions{
-			Validators:        validation.DefaultValidators,
+			ValidatorLayers: []validation.ValidatorLayer{
+				validation.DefaultValidators,
+				validation.NewVersionPolicyValidators(versionPolicy),
+			},
 			Client:            validation.NewDirectReadClient(mgr.GetClient(), mgr.GetAPIReader()),
 			CrossVersionGuard: validation.NewCrossVersionFieldGuard(mgr.GetAPIReader()),
 		})

@@ -38,8 +38,9 @@ var serverLog = slog.Default().With("component", "webhook-server")
 
 // WebhookServerOptions contains configuration for the webhook server
 type WebhookServerOptions struct {
-	// Validators is the map of validators by GVR
-	Validators map[schema.GroupVersionResource]Validator
+	// ValidatorLayers run in order. Each layer can register a subset of GVRs.
+	// Treat the maps as immutable after server construction.
+	ValidatorLayers []ValidatorLayer
 
 	// Client is the Kubernetes client for resource lookups (optional)
 	Client client.Client
@@ -156,7 +157,7 @@ func (s *WebhookServer) validate(ctx context.Context, ar *admissionv1.AdmissionR
 				return nil, err
 			}
 		}
-		// Version guarded requests get sent for versions where there are no validators in ValidateWithClient
+		// Version guarded requests get sent for versions where there are no validators in the admission registry
 		// so return early to avoid 'no validator registered' errors
 		if isCrossVersionGuarded(schema.GroupVersionResource{Group: req.Resource.Group, Version: req.Resource.Version, Resource: req.Resource.Resource}) {
 			return nil, nil
@@ -166,7 +167,7 @@ func (s *WebhookServer) validate(ctx context.Context, ar *admissionv1.AdmissionR
 		return nil, nil
 	}
 	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) {
-		return validateWithClient(ctx, ar, s.options.Validators, s.options.Client)
+		return validateAdmission(ctx, ar, s.options.ValidatorLayers, s.options.Client)
 	}
 	return nil, nil
 }

@@ -30,8 +30,8 @@ type ValidatableObject interface {
 	GetObjectKind() schema.ObjectKind
 }
 
-// Validator is the interface for validating Kubernetes objects
-type Validator interface {
+// resourceValidator performs operation-specific validation of a Kubernetes resource.
+type resourceValidator interface {
 	// ValidateCreate validates an object on CREATE operation
 	ValidateCreate(obj runtime.Object) field.ErrorList
 
@@ -96,7 +96,7 @@ type GenericValidator[T ValidatableObject] struct {
 	GroupKind schema.GroupKind
 }
 
-// ValidateCreate implements Validator interface
+// ValidateCreate implements resourceValidator
 func (v *GenericValidator[T]) ValidateCreate(obj runtime.Object) field.ErrorList {
 	if v.ValidateCreateFunc == nil {
 		return nil
@@ -109,7 +109,7 @@ func (v *GenericValidator[T]) ValidateCreate(obj runtime.Object) field.ErrorList
 	return v.ValidateCreateFunc(typedObj)
 }
 
-// ValidateUpdate implements Validator interface
+// ValidateUpdate implements resourceValidator
 func (v *GenericValidator[T]) ValidateUpdate(obj, oldObj runtime.Object) field.ErrorList {
 	if v.ValidateUpdateFunc == nil {
 		return nil
@@ -127,7 +127,7 @@ func (v *GenericValidator[T]) ValidateUpdate(obj, oldObj runtime.Object) field.E
 	return v.ValidateUpdateFunc(typedObj, typedOldObj)
 }
 
-// ValidateDelete implements Validator interface
+// ValidateDelete implements resourceValidator
 func (v *GenericValidator[T]) ValidateDelete(obj runtime.Object) field.ErrorList {
 	if v.ValidateDeleteFunc == nil {
 		return nil
@@ -140,7 +140,7 @@ func (v *GenericValidator[T]) ValidateDelete(obj runtime.Object) field.ErrorList
 	return v.ValidateDeleteFunc(typedObj)
 }
 
-// ValidateCreateWithContext implements Validator interface
+// ValidateCreateWithContext implements resourceValidator
 // Uses ValidateCreateWithContextFunc if set, otherwise falls back to ValidateCreate
 func (v *GenericValidator[T]) ValidateCreateWithContext(obj runtime.Object, vc *ValidationContext) field.ErrorList {
 	if v.ValidateCreateWithContextFunc != nil {
@@ -155,7 +155,7 @@ func (v *GenericValidator[T]) ValidateCreateWithContext(obj runtime.Object, vc *
 	return v.ValidateCreate(obj)
 }
 
-// ValidateUpdateWithContext implements Validator interface
+// ValidateUpdateWithContext implements resourceValidator
 // Uses ValidateUpdateWithContextFunc if set, otherwise falls back to ValidateUpdate
 func (v *GenericValidator[T]) ValidateUpdateWithContext(obj, oldObj runtime.Object, vc *ValidationContext) field.ErrorList {
 	if v.ValidateUpdateWithContextFunc != nil {
@@ -175,7 +175,7 @@ func (v *GenericValidator[T]) ValidateUpdateWithContext(obj, oldObj runtime.Obje
 	return v.ValidateUpdate(obj, oldObj)
 }
 
-// ValidateDeleteWithContext implements Validator interface
+// ValidateDeleteWithContext implements resourceValidator
 func (v *GenericValidator[T]) ValidateDeleteWithContext(obj runtime.Object, vc *ValidationContext) field.ErrorList {
 	if v.ValidateDeleteWithContextFunc != nil {
 		typedObj, ok := obj.(T)
@@ -188,12 +188,12 @@ func (v *GenericValidator[T]) ValidateDeleteWithContext(obj runtime.Object, vc *
 	return v.ValidateDelete(obj)
 }
 
-// GetGroupKind implements Validator interface
+// GetGroupKind implements resourceValidator
 func (v *GenericValidator[T]) GetGroupKind(obj runtime.Object) schema.GroupKind {
 	return v.GroupKind
 }
 
-// GetName implements Validator interface
+// GetName implements resourceValidator
 func (v *GenericValidator[T]) GetName(obj runtime.Object) string {
 	typedObj, ok := obj.(T)
 	if !ok {
@@ -202,7 +202,7 @@ func (v *GenericValidator[T]) GetName(obj runtime.Object) string {
 	return typedObj.GetName()
 }
 
-// GetWarningsOnCreate implements Validator interface
+// GetWarningsOnCreate implements resourceValidator
 func (v *GenericValidator[T]) GetWarningsOnCreate(obj runtime.Object) []string {
 	if v.WarningsOnCreateFunc == nil {
 		return nil
@@ -214,7 +214,7 @@ func (v *GenericValidator[T]) GetWarningsOnCreate(obj runtime.Object) []string {
 	return v.WarningsOnCreateFunc(typedObj)
 }
 
-// GetWarningsOnUpdate implements Validator interface
+// GetWarningsOnUpdate implements resourceValidator
 func (v *GenericValidator[T]) GetWarningsOnUpdate(obj, oldObj runtime.Object) []string {
 	if v.WarningsOnUpdateFunc == nil {
 		return nil
@@ -230,8 +230,8 @@ func (v *GenericValidator[T]) GetWarningsOnUpdate(obj, oldObj runtime.Object) []
 	return v.WarningsOnUpdateFunc(typedObj, typedOldObj)
 }
 
-// Ensure GenericValidator implements Validator
-var _ Validator = &GenericValidator[*dummyObject]{}
+// Ensure GenericValidator implements resourceValidator
+var _ resourceValidator = &GenericValidator[*dummyObject]{}
 
 // dummyObject is used only for compile-time interface check
 type dummyObject struct{}

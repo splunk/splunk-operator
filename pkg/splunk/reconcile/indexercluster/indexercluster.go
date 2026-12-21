@@ -34,6 +34,7 @@ import (
 	splunkconfig "github.com/splunk/splunk-operator/pkg/splunk/splunkconfig"
 	"github.com/splunk/splunk-operator/pkg/splunk/splunkconfig/smartbus"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
 	configworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/config"
 	indexerworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/indexercluster"
@@ -302,7 +303,7 @@ func applyIndexerClusterManager(ctx context.Context, client splcommon.Controller
 		return result, err
 	}
 
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
 		return reconcile.Result{}, checkErr
@@ -657,7 +658,7 @@ func applyIndexerCluster(ctx context.Context, client splcommon.ControllerClient,
 		return result, err
 	}
 
-	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, reconcileutil.StatefulSetTarget(statefulSet))
+	allowed, checkErr := reconcileutil.EnforceVersionPolicy(ctx, client, policy, cr, &cr.Status.Conditions, versionpolicy.WorkloadImageFromStatefulSet(statefulSet))
 	if checkErr != nil {
 		setPhaseAndConditions(enterpriseApi.PhaseError, "Could not evaluate the Splunk version policy")
 		return reconcile.Result{}, checkErr

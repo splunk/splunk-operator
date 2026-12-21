@@ -34,6 +34,7 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 )
 
 func TestVersionPolicyOutcomes(t *testing.T) {
@@ -73,7 +74,7 @@ func TestVersionPolicyOutcomes(t *testing.T) {
 			})
 
 			var conditions []metav1.Condition
-			allowed, err := EnforceVersionPolicy(t.Context(), c, policy, candidate, &conditions, WorkloadImage{Name: sts.Name, Image: candidate.Spec.Image})
+			allowed, err := EnforceVersionPolicy(t.Context(), c, policy, candidate, &conditions, versionpolicy.WorkloadImage{StatefulSetName: sts.Name, Image: candidate.Spec.Image})
 			require.Equal(t, tc.decision.Decision == splcommon.VersionPolicyAllow, allowed)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)
@@ -106,7 +107,7 @@ func TestVersionPolicyRecordsWarningsForRepeatedBlocks(t *testing.T) {
 	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "stack", Namespace: versionPolicyTestNamespace}}
 	sts := versionPolicyTestStatefulSet(splcommon.SplunkStandalone, cr.Name, "example/splunk:10.9.0")
 	c := newVersionPolicyTestClient(t, interceptor.Funcs{}, sts)
-	target := WorkloadImage{Name: sts.Name, Image: "example/splunk:10.12.0"}
+	target := versionpolicy.WorkloadImage{StatefulSetName: sts.Name, Image: "example/splunk:10.12.0"}
 	recorder := record.NewFakeRecorder(2)
 	ctx := context.WithValue(t.Context(), splcommon.EventRecorderKey, recorder)
 	block := splcommon.VersionPolicyResult{
@@ -142,7 +143,7 @@ func TestVersionPolicyDistinguishesFirstInstallAndRetainedData(t *testing.T) {
 		require.Equal(t, new(splcommon.SplunkVersion("10.12.0")), req.Requested.Version)
 		return splcommon.VersionPolicyResult{Decision: splcommon.VersionPolicyAllow}, nil
 	})
-	target := StatefulSetTarget(sts)
+	target := versionpolicy.WorkloadImageFromStatefulSet(sts)
 	allowed, err := EnforceVersionPolicy(t.Context(), c, policy, cr, &cr.Status.Conditions, target)
 	require.NoError(t, err)
 	require.True(t, allowed)
@@ -164,7 +165,7 @@ func TestVersionPolicyDistinguishesFirstInstallAndRetainedData(t *testing.T) {
 
 func TestVersionPolicyReturnsStatefulSetReadFailure(t *testing.T) {
 	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "stack", Namespace: versionPolicyTestNamespace}}
-	target := StatefulSetTarget(versionPolicyTestStatefulSet(splcommon.SplunkStandalone, cr.Name, "example/splunk:10.12.0"))
+	target := versionpolicy.WorkloadImageFromStatefulSet(versionPolicyTestStatefulSet(splcommon.SplunkStandalone, cr.Name, "example/splunk:10.12.0"))
 	readErr := errors.New("StatefulSet read failed")
 	reader := newVersionPolicyTestClient(t, interceptor.Funcs{
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {

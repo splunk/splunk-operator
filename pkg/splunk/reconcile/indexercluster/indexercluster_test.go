@@ -52,11 +52,11 @@ import (
 	splclient "github.com/splunk/splunk-operator/pkg/splunk/client/splunk"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
-	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/telapp"
 )
 
@@ -4046,7 +4046,7 @@ func testUpgradeCheckPrecedesIndexerSecretRotation(t *testing.T) {
 
 	applied.CreationTimestamp = metav1.Now()
 	require.NoError(t, c.Update(ctx, applied))
-	oldImage := reconcileutil.StatefulSetTarget(applied).Image
+	oldImage := versionpolicy.WorkloadImageFromStatefulSet(applied).Image
 	stalePod.Labels = resources.GetSplunkLabels(cr.Name, splcommon.SplunkIndexer, cr.Spec.ClusterManagerRef.Name)
 	require.NoError(t, c.Update(ctx, stalePod))
 
@@ -4062,6 +4062,6 @@ func testUpgradeCheckPrecedesIndexerSecretRotation(t *testing.T) {
 	require.Positive(t, result.RequeueAfter)
 	require.Equal(t, 1, calls)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(applied), applied))
-	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(applied).Image)
+	require.Equal(t, oldImage, versionpolicy.WorkloadImageFromStatefulSet(applied).Image)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(stalePod), stalePod))
 }

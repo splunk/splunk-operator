@@ -34,10 +34,10 @@ import (
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
-	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	reconciletest "github.com/splunk/splunk-operator/pkg/splunk/test/reconcile"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/validation/versionpolicy"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/telapp"
 	"github.com/stretchr/testify/require"
@@ -2216,7 +2216,7 @@ func testVersionPolicyBlocksAndResumes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
 	require.NoError(t, c.Get(ctx, stsKey, sts))
-	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.Equal(t, oldImage, versionpolicy.WorkloadImageFromStatefulSet(sts).Image)
 	require.NoError(t, c.Get(ctx, key, cr))
 	require.Nil(t, splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet))
 
@@ -2227,7 +2227,7 @@ func testVersionPolicyBlocksAndResumes(t *testing.T) {
 	require.Positive(t, result.RequeueAfter)
 	require.Equal(t, 3, calls)
 	require.NoError(t, c.Get(ctx, stsKey, sts))
-	require.Equal(t, oldImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.Equal(t, oldImage, versionpolicy.WorkloadImageFromStatefulSet(sts).Image)
 	require.NoError(t, c.Get(ctx, key, cr))
 	require.Empty(t, cr.Spec.Image)
 	condition = splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet)
@@ -2240,7 +2240,7 @@ func testVersionPolicyBlocksAndResumes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 4, calls)
 	require.NoError(t, c.Get(ctx, stsKey, sts))
-	require.Equal(t, newImage, reconcileutil.StatefulSetTarget(sts).Image)
+	require.Equal(t, newImage, versionpolicy.WorkloadImageFromStatefulSet(sts).Image)
 	require.NoError(t, c.Get(ctx, key, cr))
 	require.Nil(t, splcommon.GetCondition(cr.Status.Conditions, enterpriseApi.ConditionVersionPrerequisitesMet))
 }

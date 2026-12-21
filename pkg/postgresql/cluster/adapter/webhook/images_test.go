@@ -36,7 +36,10 @@ func TestPostgresClusterImageMappingAdmission(t *testing.T) {
 	target := platformApi.PostgresMajorVersion18
 	class := &platformApi.PostgresClusterClass{ObjectMeta: metav1.ObjectMeta{Name: "images"}, Spec: platformApi.PostgresClusterClassSpec{Config: &platformApi.PostgresClusterClassConfig{Instances: ptr.To(int32(1)), Storage: ptr.To(resource.MustParse("1Gi")), PostgresVersion: &source}}}
 	reader := newFakeReader(class).Build()
-	server := validation.NewWebhookServer(validation.WebhookServerOptions{Validators: validation.DefaultValidators, Client: reader})
+	server := validation.NewWebhookServer(validation.WebhookServerOptions{
+		ValidatorLayers: []validation.ValidatorLayer{validation.DefaultValidators},
+		Client:          reader,
+	})
 	cluster := &platformApi.PostgresCluster{TypeMeta: metav1.TypeMeta{APIVersion: platformApi.GroupVersion.String(), Kind: "PostgresCluster"}, ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: "default"}, Spec: platformApi.PostgresClusterSpec{Class: class.Name, Images: pgtestfixture.Images()}}
 	for _, tt := range []struct {
 		name    string

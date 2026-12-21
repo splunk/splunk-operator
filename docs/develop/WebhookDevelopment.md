@@ -72,8 +72,8 @@ var <CRD>GVR = schema.GroupVersionResource{
     Resource: "<crd>s",  // plural, lowercase
 }
 
-// Add to DefaultValidators map
-var DefaultValidators = map[schema.GroupVersionResource]Validator{
+// Add a typed validator to the default admission layer.
+var DefaultValidators = adaptValidators(map[schema.GroupVersionResource]resourceValidator{
     // ... existing validators ...
 
     <CRD>GVR: &GenericValidator[*enterpriseApi.<CRD>]{
@@ -88,7 +88,7 @@ var DefaultValidators = map[schema.GroupVersionResource]Validator{
             Kind:  "<CRD>",
         },
     },
-}
+})
 ```
 
 ## 3. Add Unit Tests
@@ -118,6 +118,22 @@ webhooks:
 - **Context-aware validation** (`ValidateCreateWithContextFunc`): For validations that need to query the Kubernetes API (checking if Secrets, ConfigMaps, or other resources exist)
 
 If your CRD doesn't need context-aware validation, you can omit `ValidateCreateWithContextFunc` and `ValidateUpdateWithContextFunc` — the webhook will automatically fall back to the basic validation functions.
+
+### Register a check shared by multiple resources
+
+Supply an ordered list of GVR maps in `WebhookServerOptions.ValidatorLayers`.
+Use `DefaultValidators` for the first layer and add one map per
+feature. A `Validator` returns warnings and a `field.ErrorList`. The dispatcher
+requires a validator for the request's GVR in the first layer and skips later
+layers without one. It decodes the objects once and appends warnings and field
+errors from each matching layer in order before building the admission response.
+
+The Splunk image policy registers its map with `NewVersionPolicyValidators`.
+In `cmd/main.go`, pass the same `common.SplunkVersionPolicy` implementation to
+that registry and the reconcilers. Both call the read-only evaluator in
+`pkg/splunk/validation/versionpolicy`. Admission maps blocks to `spec.image` and
+evaluation failures to a sanitized internal error. Reconciliation applies the
+policy immediately before workload changes and records its own status and events.
 
 # Cross-Version Field Protection
 

@@ -131,8 +131,8 @@ var (
 	}
 )
 
-// DefaultValidators is the registry of validators for all supported CRDs.
-var DefaultValidators = map[schema.GroupVersionResource]Validator{
+// DefaultValidators is the admission layer for supported CRDs. Treat it as immutable.
+var DefaultValidators = adaptValidators(map[schema.GroupVersionResource]resourceValidator{
 	// Gate creation only; existing resources must remain editable for cleanup.
 	KVServiceGVR: &GenericValidator[*servicesApi.KVService]{
 		ValidateCreateFunc:            ValidateKVServiceCreate,
@@ -346,4 +346,4 @@ var DefaultValidators = map[schema.GroupVersionResource]Validator{
 			Kind:  "App",
 		},
 	},
-}
+})
