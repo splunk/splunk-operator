@@ -1447,7 +1447,7 @@ func initPipelinePhase(afwPipeline *AppInstallPipeline, phase enterpriseApi.AppP
 }
 
 // initAppInstallPipeline creates the AFW scheduler pipelines
-func initAppInstallPipeline(ctx context.Context, appDeployContext *enterpriseApi.AppDeploymentContext, client splcommon.ControllerClient, cr splcommon.MetaObject) *AppInstallPipeline {
+func initAppInstallPipeline(appDeployContext *enterpriseApi.AppDeploymentContext, client splcommon.ControllerClient, cr splcommon.MetaObject, sts *appsv1.StatefulSet) *AppInstallPipeline {
 
 	afwPipeline := &AppInstallPipeline{}
 	afwPipeline.pplnPhases = make(map[enterpriseApi.AppPhaseType]*PipelinePhase, 3)
@@ -1456,7 +1456,7 @@ func initAppInstallPipeline(ctx context.Context, appDeployContext *enterpriseApi
 	afwPipeline.afwEntryTime = time.Now().Unix()
 	afwPipeline.cr = cr
 	afwPipeline.client = client
-	afwPipeline.sts = afwGetReleventStatefulsetByKind(ctx, cr, client)
+	afwPipeline.sts = sts
 
 	// Allocate the Download phase
 	initPipelinePhase(afwPipeline, enterpriseApi.PhaseDownload)
@@ -2192,6 +2192,14 @@ func isPhaseInfoEligibleForSchedulerEntry(ctx context.Context, appSrcName string
 func afwSchedulerEntry(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, appDeployContext *enterpriseApi.AppDeploymentContext, appFrameworkConfig *enterpriseApi.AppFrameworkSpec) (bool, error) {
 
 	scopedLog := logging.FromContext(ctx).With("func", "afwSchedulerEntry", "name", cr.GetName(), "namespace", cr.GetNamespace())
+	// Fetch once and retain the object throughout this scheduler entry. The App
+	// reconciler may have observed the StatefulSet before it was deleted, so a
+	// later scheduler fetch must not be dereferenced without checking it.
+	sts := afwGetReleventStatefulsetByKind(ctx, cr, client)
+	if sts == nil || sts.Spec.Replicas == nil {
+		scopedLog.InfoContext(ctx, "waiting for the target stateful set before scheduling app framework work")
+		return true, nil
+	}
 
 	// return error, if there is no storage defined for the Operator pod
 	if !isPersistentVolConfigured() {
@@ -2205,7 +2213,7 @@ func afwSchedulerEntry(ctx context.Context, client splcommon.ControllerClient, c
 		return true, fmt.Errorf("failed to update storage tracker, error: %v", err)
 	}
 
-	afwPipeline := initAppInstallPipeline(ctx, appDeployContext, client, cr)
+	afwPipeline := initAppInstallPipeline(appDeployContext, client, cr, sts)
 
 	// Start the download phase manager
 	afwPipeline.phaseWaiter.Add(1)
@@ -2225,7 +2233,6 @@ func afwSchedulerEntry(ctx context.Context, client splcommon.ControllerClient, c
 
 		deployInfoList := appSrcDeployInfo.AppDeploymentInfoList
 
-		sts := afwGetReleventStatefulsetByKind(ctx, cr, client)
 		podName := getApplicablePodNameForAppFramework(cr, 0)
 
 		podExecClient := splutil.GetPodExecClient(client, cr, podName)
