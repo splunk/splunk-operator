@@ -103,8 +103,8 @@ tests:
                     command: [/manager]
                     args: [controller, --leader-elect]
                     image: &image "mirror.example.com/cnpg:tested@sha256:\
-                      d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e05\
-                      5da59ace4064bf20"
+                      1258cb38604970d3e47a4c81028d3c201794211b4a7253b8\
+                      3db1a6cf11a08103"
                     env: &env
                       - {name: OPERATOR_IMAGE_NAME, value: *image}
                       - name: OPERATOR_NAMESPACE

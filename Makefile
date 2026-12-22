@@ -203,7 +203,7 @@ docs-preview: ## Preview documentation locally with Jekyll (requires Ruby and bu
 HELM_OPERATOR_CHART = helm-chart/splunk-operator
 HELM_UF_CHART = helm-chart/splunk-universalforwarder
 HELM_ENTERPRISE_CHART = helm-chart/splunk-enterprise
-POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-12-03/release-manifest.json
+POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-12-18/release-manifest.json
 NACK_RELEASE_MANIFEST ?= docs/messaging/nack/release-manifest.json
 NACK_CHART_CACHE ?= $(subst ",,$(LOCALBIN))/nack-crds
 
