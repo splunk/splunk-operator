@@ -21,6 +21,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -273,12 +274,17 @@ type fakePodExecClient struct {
 	targetPodName string
 	installed     bool
 	// runErr, when set, makes every RunPodExecCommand call fail.
-	runErr error
-	calls  int
+	runErr   error
+	calls    int
+	commands []string
 }
 
 func (f *fakePodExecClient) RunPodExecCommand(ctx context.Context, streamOptions *remotecommand.StreamOptions, baseCmd []string) (string, string, error) {
 	f.calls++
+	if command, ok := streamOptions.Stdin.(*strings.Reader); ok {
+		contents, _ := io.ReadAll(command)
+		f.commands = append(f.commands, string(contents))
+	}
 	if f.runErr != nil {
 		return "", "", f.runErr
 	}
