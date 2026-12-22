@@ -45,7 +45,7 @@ require (
 	github.com/wk8/go-ordered-map/v2 v2.1.8
 	go.uber.org/zap v1.28.0
 	gocloud.dev v0.51.0
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/sync v0.25.0
 	google.golang.org/api v0.319.0
 	gopkg.in/ini.v1 v1.67.3
