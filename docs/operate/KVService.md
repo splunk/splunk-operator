@@ -19,7 +19,8 @@ the unreleased `enterprise.splunk.com/v4` KVService API is not served.
 
 Namespace labels and an address annotation select KVService for v4 Standalone,
 IndexerCluster, SearchHeadCluster, ClusterManager, LicenseManager and
-MonitoringConsole, and their v3 counterparts. SearchHeadCluster members and their
+MonitoringConsole, and their v3 counterparts, unless the CR opts out as described
+below. SearchHeadCluster members and their
 deployer share the namespace-selected settings. IngestorCluster does not receive
 these settings. Noah SearchHeadClusters do not deploy a deployer.
 
@@ -54,10 +55,11 @@ input on 10.6.x regardless of the enablement flag and skips its writes on manage
 10.9 workloads. Splunk 10.9 images contain the updated Ansible policy, so this
 compatibility input does not reset a migrated external backend.
 SOK also sets `SPLUNK_KVSERVICE_ENABLED=true` for these clients from the same
-namespace decision that supplies the connection string. Disabled clients receive
+namespace decision that supplies the connection string, after applying any per-CR
+opt-out. Disabled clients receive
 `SPLUNK_KVSERVICE_ENABLED=false`. This variable is operator-owned and reserved;
 admission rejects it in `spec.extraEnv`. Generated pod configuration also replaces
-stored overrides so its value matches the namespace configuration.
+stored overrides so its value matches the namespace selection and per-CR policy.
 
 For enabled clients, SOK omits `defaultKVStoreType` and
 `postgresMigrateOnStartup` from generated defaults. Use images whose Ansible
@@ -81,6 +83,48 @@ enablement flag to `false`:
 defaultKVStoreType = local
 postgresMigrateOnStartup = false
 ```
+
+### Opt out one Enterprise CR
+
+Set the following label on a supported Enterprise CR to select local KV Store
+for only that CR, including its deployer where present:
+
+```yaml
+metadata:
+  labels:
+    platform.splunk.com/kvservice: "disabled"
+```
+
+Omitting the label or setting it to `"enabled"` inherits namespace selection;
+it does not enable KVService in an unlabelled namespace. Only the strings `"enabled"`
+and `"disabled"` are accepted. Other values block reconciliation with an actionable
+error until corrected or removed. Label updates trigger reconciliation.
+IngestorCluster and NoahCluster ignore this label. New CR types must be added
+explicitly to the supported-client list.
+
+SOK generates `defaultKVStoreType=local`, `postgresMigrateOnStartup=false` and
+`shutDownMongo=false`, and sets `SPLUNK_KVSERVICE_ENABLED=false`. Updated Ansible
+removes the previously managed connection string, tenant and cursor default.
+Unrelated customer configuration is preserved; remove conflicting customer
+overrides as part of the cutover. Shared KVService resources and tenant databases
+are retained. Other CRs keep using the namespace-selected service. A per-CR opt-out
+also works when namespace KVService address metadata is missing or invalid.
+
+For Helm-managed workloads, use the existing role's `additionalLabels`:
+
+```yaml
+searchHeadCluster:
+  additionalLabels:
+    platform.splunk.com/kvservice: "disabled"
+```
+
+This changes configuration, not collection data. Follow the reverse-migration
+backup/restore procedure and protect writes before changing an existing deployment.
+Coordinate an SHC backend cutover rather than relying on an ordinary rolling
+restart: local MongoDB members may need a majority before the first restarted pod
+becomes ready. Keep KVService configured on shared indexers that still serve other
+search heads using external KV Store. Leave namespace labels and annotations in
+place for CRs that continue using KVService.
 
 ### Inputlookup cursor default and customer override
 

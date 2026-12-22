@@ -303,3 +303,18 @@ tests:
       - equal:
           path: items[0].metadata.namespace
           value: other
+
+  - it: opts out one CR through existing additionalLabels
+    set:
+      standalone.enabled: true
+      standalone.additionalLabels:
+        platform.splunk.com/kvservice: disabled
+      searchHeadCluster.enabled: true
+    asserts:
+      - equal:
+          path: metadata.labels["platform.splunk.com/kvservice"]
+          value: disabled
+        template: templates/enterprise_v4_standalone.yaml
+      - notExists:
+          path: items[0].metadata.labels["platform.splunk.com/kvservice"]
+        template: templates/enterprise_v4_searchheadcluster.yaml

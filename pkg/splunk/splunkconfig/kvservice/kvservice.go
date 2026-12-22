@@ -20,7 +20,10 @@ import (
 	"github.com/splunk/splunk-operator/pkg/splunk/util"
 )
 
-type feature struct{ connectionString, tenant string }
+type feature struct {
+	connectionString, tenant string
+	allowMongoStartup        bool
+}
 
 var _ splunkconfig.ConfFeature = (*feature)(nil)
 
@@ -30,6 +33,12 @@ var _ splunkconfig.ConfFeature = (*feature)(nil)
 // Connection settings use system/local; overridable lookup defaults use 100-sok.
 func Conf(connectionString, tenant string) splunkconfig.ConfFeature {
 	return &feature{connectionString: connectionString, tenant: tenant}
+}
+
+// LocalConf selects local KV Store and permits MongoDB startup after a per-CR
+// opt-out. Data restoration remains a separate migration step.
+func LocalConf() splunkconfig.ConfFeature {
+	return &feature{allowMongoStartup: true}
 }
 
 func (*feature) Name() string { return "kvservice" }
@@ -56,6 +65,9 @@ func (f *feature) Contribute(role common.InstanceType) (splunkconfig.ConfSet, er
 			// Preserve local KV Store startup behavior when KVService is disabled.
 			settings["defaultKVStoreType"] = "local"
 			settings["postgresMigrateOnStartup"] = "false"
+			if f.allowMongoStartup {
+				settings["shutDownMongo"] = "false"
+			}
 		}
 		entries := []common.ConfFileEntry{{
 			ConfFileName: "server",

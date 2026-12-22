@@ -326,3 +326,89 @@ func TestNamespaceKVServiceChangesUpdateAndRestoreLocalPodDefaults(t *testing.T)
 	assert.Equal(t, "false", env["SPLUNK_KVSERVICE_ENABLED"])
 	assert.Contains(t, env["SPLUNK_DEFAULTS_URL"], "/mnt/sok-defaults/")
 }
+
+func TestKVServiceLabelOptOut(t *testing.T) {
+	for _, tc := range kvServiceClientCRs() {
+		t.Run(tc.name, func(t *testing.T) {
+			c := kvServiceClientFixture(t)
+			tc.cr.SetName("consumer")
+			tc.cr.SetNamespace("workload")
+			tc.cr.SetUID(types.UID(tc.name))
+			gv := enterpriseApi.GroupVersion
+			if strings.HasPrefix(tc.name, "v3") {
+				gv = enterpriseApiV3.GroupVersion
+			}
+			tc.cr.GetObjectKind().SetGroupVersionKind(gv.WithKind(reflect.TypeOf(tc.cr).Elem().Name()))
+			build := func() (configworkflow.KVServiceClientConfig, *appsv1.StatefulSet) {
+				t.Helper()
+				defaults, err := configworkflow.EnsureKVServiceDefaults(t.Context(), c, tc.cr, tc.role)
+				require.NoError(t, err)
+				sts, err := k8sops.GetSplunkStatefulSet(t.Context(), c, tc.cr, tc.spec, tc.role, 1, nil, defaults.AsStatefulSetOption())
+				require.NoError(t, err)
+				return defaults, sts
+			}
+			enabled, initial := build()
+			tc.cr.SetLabels(map[string]string{splcommon.LabelKVService: splcommon.LabelKVServiceDisabled})
+			tc.spec.ExtraEnv = []corev1.EnvVar{{Name: "SPLUNK_KVSERVICE_ENABLED", Value: "true"}}
+			disabled, local := build()
+			assert.NotEqual(t, enabled.Name, disabled.Name)
+			assert.NotEqual(t, initial.Spec.Template, local.Spec.Template)
+			assert.Equal(t, splcommon.ConfFileStanzas{
+				"kvstore": {"defaultKVStoreType": "local", "postgresMigrateOnStartup": "false", "shutDownMongo": "false"},
+			}, disabled.Entries[0].Value.Stanzas)
+			assert.Contains(t, local.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{Name: "SPLUNK_KVSERVICE_ENABLED", Value: "false"})
+			if tc.role != k8sops.SplunkIndexer {
+				assert.Empty(t, disabled.Entries[1].Value.Stanzas, "withdraw previously managed cursor defaults")
+			}
+			repeated, _ := build()
+			assert.Equal(t, disabled.Name, repeated.Name)
+			peer := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Namespace: "workload"}}
+			_, active, err := k8sops.GetKVServiceSettings(t.Context(), c, peer, k8sops.SplunkStandalone)
+			require.NoError(t, err)
+			assert.True(t, active, "other CRs in the namespace keep their KVService settings")
+			tc.cr.SetLabels(map[string]string{splcommon.LabelKVService: splcommon.LabelKVServiceEnabled})
+			reenabled, _ := build()
+			assert.Equal(t, enabled.Name, reenabled.Name)
+			tc.cr.SetLabels(nil)
+			inherited, _ := build()
+			assert.Equal(t, enabled.Name, inherited.Name)
+		})
+	}
+}
+
+func TestKVServiceLabelPolicy(t *testing.T) {
+	t.Setenv("WATCH_NAMESPACE", "")
+	c := spltest.NewMockClient()
+	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = errors.New("namespace unavailable")
+	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: "workload"}}
+	cr.SetLabels(map[string]string{splcommon.LabelKVService: splcommon.LabelKVServiceDisabled})
+	settings, enabled, err := k8sops.GetKVServiceSettings(t.Context(), c, cr, k8sops.SplunkStandalone)
+	require.NoError(t, err, "opt-out must not depend on valid namespace metadata")
+	assert.False(t, enabled)
+	assert.Equal(t, k8sops.KVServiceSettings{ForceLocal: true}, settings)
+	for _, value := range []string{"", "Disabled", "0", "false"} {
+		cr.Labels[splcommon.LabelKVService] = value
+		_, enabled, err = k8sops.GetKVServiceSettings(t.Context(), c, cr, k8sops.SplunkStandalone)
+		var terminal *splcommon.TerminalError
+		require.ErrorAs(t, err, &terminal)
+		assert.Contains(t, terminal.Message, splcommon.LabelKVService)
+		assert.Contains(t, terminal.Message, "remove it to inherit namespace settings")
+		assert.False(t, enabled)
+	}
+	cr.Labels[splcommon.LabelKVService] = splcommon.LabelKVServiceEnabled
+	_, _, err = k8sops.GetKVServiceSettings(t.Context(), c, cr, k8sops.SplunkStandalone)
+	require.ErrorContains(t, err, "namespace unavailable", "correcting the label resumes namespace discovery")
+	delete(c.InduceErrorKind, splcommon.MockClientInduceErrorGet)
+	c.AddObject(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "workload"}})
+	settings, enabled, err = k8sops.GetKVServiceSettings(t.Context(), c, cr, k8sops.SplunkStandalone)
+	require.NoError(t, err)
+	assert.False(t, enabled, "an enabled CR must not enable an unlabelled namespace")
+	assert.Empty(t, settings)
+	for _, excluded := range []splcommon.MetaObject{&enterpriseApi.IngestorCluster{}, &enterpriseApi.NoahCluster{}} {
+		excluded.SetLabels(map[string]string{splcommon.LabelKVService: splcommon.LabelKVServiceDisabled})
+		settings, enabled, err = k8sops.GetKVServiceSettings(t.Context(), c, excluded, k8sops.SplunkIngestor)
+		require.NoError(t, err)
+		assert.Empty(t, settings)
+		assert.False(t, enabled)
+	}
+}
