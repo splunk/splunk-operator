@@ -45,29 +45,29 @@ versions are independent of PostgreSQL image versions.
 
 ## Published release
 
-The December 3, 2026 release is in `releases/postgresok-2026-12-03/`. Include the build identifier `postgresok-fa0f736e-44515732` if you report an issue. The [November 27 manifest](../releases/postgresok-2026-11-27/release-manifest.json) and [November 6 manifest](../releases/postgresok-2026-11-06/release-manifest.json) remain available.
+The December 18, 2026 release is in `releases/postgresok-2026-12-18/`. Include the build identifier `postgresok-adbdfb9f-45289502` if you report an issue. The [December 3 manifest](../releases/postgresok-2026-12-03/release-manifest.json), [November 27 manifest](../releases/postgresok-2026-11-27/release-manifest.json) and [November 6 manifest](../releases/postgresok-2026-11-06/release-manifest.json) remain available.
 It contains six images and two Helm charts. Each image includes `linux/amd64`
 and `linux/arm64`.
 
 | Component | Published version tag | Docker Hub |
 | --- | --- | --- |
-| CNPG | `v1-30-1-splunk.3-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-cnpg/tags) |
-| PostgreSQL 17 | `17.12-splunk.4-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-postgresql/tags) |
-| PostgreSQL 18 | `18.7-splunk.5-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-postgresql/tags) |
-| PgBouncer | `pgbouncer-1-26-0-splunk.4-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-pgbouncer/tags) |
-| Barman controller | `v0-15-1-splunk.10-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-plugin-barman-cloud/tags) |
-| Barman sidecar | `v0-15-1-splunk.10-ci.4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-plugin-barman-cloud-sidecar/tags) |
-| CNPG chart | `0.29.1-splunk.1.p44483704.g4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-helm-cloudnative-pg/tags) |
-| Barman chart | `0.8.1-splunk.1.p44483704.g4591179d9060` | [Tags](https://hub.docker.com/r/splunk/postgresok-helm-plugin-barman-cloud/tags) |
+| CNPG | `v1-30-1-splunk.5-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-cnpg/tags) |
+| PostgreSQL 17 | `17.12-splunk.6-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-postgresql/tags) |
+| PostgreSQL 18 | `18.7-splunk.7-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-postgresql/tags) |
+| PgBouncer | `pgbouncer-1-26-0-splunk.6-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-pgbouncer/tags) |
+| Barman controller | `v0-15-1-splunk.12-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-plugin-barman-cloud/tags) |
+| Barman sidecar | `v0-15-1-splunk.12-ci.eaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-plugin-barman-cloud-sidecar/tags) |
+| CNPG chart | `0.29.1-splunk.1.p45226886.geaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-helm-cloudnative-pg/tags) |
+| Barman chart | `0.8.1-splunk.1.p45226886.geaf24f516f7f` | [Tags](https://hub.docker.com/r/splunk/postgresok-helm-plugin-barman-cloud/tags) |
 
 The published image tags include a `-ci.` suffix. Use the complete tags unchanged,
 together with the digests in the release manifest.
 
 ## Select and verify a release
 
-The public [release manifest](../releases/postgresok-2026-12-03/release-manifest.json),
-[production signing public key](../releases/postgresok-2026-12-03/postgresok-production-signing.pub),
-and [key fingerprint](../releases/postgresok-2026-12-03/postgresok-production-signing.spki.sha256)
+The public [release manifest](../releases/postgresok-2026-12-18/release-manifest.json),
+[production signing public key](../releases/postgresok-2026-12-18/postgresok-production-signing.pub),
+and [key fingerprint](../releases/postgresok-2026-12-18/postgresok-production-signing.spki.sha256)
 are linked above. Save all three files in the same directory. The manifest covers
 all six images and both charts. This public catalog retains artifact versions,
 source revisions, public references, digests, and chart package checksums.
@@ -75,7 +75,7 @@ It omits internal registry locations and CI evidence links and uses the
 `public-release` manifest format, version 1. Its SHA-256 is:
 
 ```text
-664d7ba8e6e4645a217d761e3c1f95d1dd8797c388f7e09a4486a291f7b7d931
+feebd9450dd69b3c097a1365fdcb3735bde0ac070688f15a3451e20d7e2ba2f4
 ```
 
 From that directory, check the manifest against the SHA-256 above:
@@ -85,7 +85,7 @@ set -euo pipefail
 export RELEASE_MANIFEST="$PWD/release-manifest.json"
 MANIFEST_SHA256="$(shasum -a 256 "$RELEASE_MANIFEST" | awk '{print $1}')"
 test "$MANIFEST_SHA256" = \
-  "664d7ba8e6e4645a217d761e3c1f95d1dd8797c388f7e09a4486a291f7b7d931"
+  "feebd9450dd69b3c097a1365fdcb3735bde0ac070688f15a3451e20d7e2ba2f4"
 ```
 
 The checksum detects changes to the file. It does not identify the publisher or replace signature verification. Use the manifest's `public` references to download artifacts. You need only public registry access and the verification files above.

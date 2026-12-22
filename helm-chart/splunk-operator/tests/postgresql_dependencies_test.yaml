@@ -12,7 +12,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: &cnpgImage registry-1.docker.io/splunk/postgresok-cnpg:v1-30-1-splunk.3-ci.4591179d9060@sha256:d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e055da59ace4064bf20
+          value: &cnpgImage registry-1.docker.io/splunk/postgresok-cnpg:v1-30-1-splunk.5-ci.eaf24f516f7f@sha256:1258cb38604970d3e47a4c81028d3c201794211b4a7253b83db1a6cf11a08103
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -27,7 +27,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: registry-1.docker.io/splunk/postgresok-plugin-barman-cloud:v0-15-1-splunk.10-ci.4591179d9060@sha256:a2b31543f9d1f220a1225908061758df1dde17a642bdf05fafff67d54e0058df
+          value: registry-1.docker.io/splunk/postgresok-plugin-barman-cloud:v0-15-1-splunk.12-ci.eaf24f516f7f@sha256:db3a0688c136b520dd672f09a76e0d10feb2298432866c8bc00e65f567c20c71
       - equal:
           path: spec.selector.matchLabels["app.kubernetes.io/name"]
           value: plugin-barman-cloud
@@ -37,7 +37,7 @@ tests:
     asserts:
       - equal:
           path: data.SIDECAR_IMAGE
-          value: registry-1.docker.io/splunk/postgresok-plugin-barman-cloud-sidecar:v0-15-1-splunk.10-ci.4591179d9060@sha256:97c5b015aea8882e8d571d100afcfb57f34412937e4fc9ecd1dbe2f5d247c956
+          value: registry-1.docker.io/splunk/postgresok-plugin-barman-cloud-sidecar:v0-15-1-splunk.12-ci.eaf24f516f7f@sha256:3ef026cf6f6eba9b256a18432a2fbb59fab21adaccd3dee1a3ec99f8246e20d6
   - it: passes CNPG mirror credentials and bootstrap reference together
     template: charts/cloudnative-pg/templates/deployment.yaml
     set:
@@ -50,7 +50,7 @@ tests:
           value: [{name: cnpg-reader}]
       - equal:
           path: spec.template.spec.containers[0].image
-          value: &cnpgMirrorImage mirror.example.com/backend/cnpg:v1-30-1-splunk.3-ci.4591179d9060@sha256:d5c93205e688300ed904bd5ec13dfad4ae6708b2cc040e055da59ace4064bf20
+          value: &cnpgMirrorImage mirror.example.com/backend/cnpg:v1-30-1-splunk.5-ci.eaf24f516f7f@sha256:1258cb38604970d3e47a4c81028d3c201794211b4a7253b83db1a6cf11a08103
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -69,7 +69,7 @@ tests:
           value: [{name: barman-reader}]
       - equal:
           path: spec.template.spec.containers[0].image
-          value: mirror.example.com/backend/barman:v0-15-1-splunk.10-ci.4591179d9060@sha256:a2b31543f9d1f220a1225908061758df1dde17a642bdf05fafff67d54e0058df
+          value: mirror.example.com/backend/barman:v0-15-1-splunk.12-ci.eaf24f516f7f@sha256:db3a0688c136b520dd672f09a76e0d10feb2298432866c8bc00e65f567c20c71
   - it: passes an independent Barman sidecar mirror
     template: charts/plugin-barman-cloud/templates/configmap.yaml
     set:
@@ -79,7 +79,7 @@ tests:
     asserts:
       - equal:
           path: data.SIDECAR_IMAGE
-          value: workloads.example.com/backend/sidecar:v0-15-1-splunk.10-ci.4591179d9060@sha256:97c5b015aea8882e8d571d100afcfb57f34412937e4fc9ecd1dbe2f5d247c956
+          value: workloads.example.com/backend/sidecar:v0-15-1-splunk.12-ci.eaf24f516f7f@sha256:3ef026cf6f6eba9b256a18432a2fbb59fab21adaccd3dee1a3ec99f8246e20d6
   - it: leaves bundled controllers opt-in by default
     asserts:
       - hasDocuments:
