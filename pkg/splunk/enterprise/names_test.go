@@ -16,8 +16,8 @@
 package enterprise
 
 import (
-	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
@@ -80,14 +80,6 @@ func TestGetSplunkDefaultsName(t *testing.T) {
 	}
 }
 
-func TestGetSplunkMonitoringconsoleConfigMapName(t *testing.T) {
-	got := GetSplunkMonitoringconsoleConfigMapName("t1", SplunkMonitoringConsole)
-	want := "splunk-t1-monitoring-console"
-	if got != want {
-		t.Errorf("GetSplunkMonitoringconsoleConfigMapName(\"%s\",\"%s\") = %s; want %s", "t1", SplunkMonitoringConsole, got, want)
-	}
-}
-
 func TestGetSplunkStatefulsetUrls(t *testing.T) {
 	test := func(want string, namespace string, instanceType InstanceType, identifier string, replicas int32, hostnameOnly bool) {
 		got := GetSplunkStatefulsetUrls(namespace, instanceType, identifier, replicas, hostnameOnly)
@@ -103,6 +95,33 @@ func TestGetSplunkStatefulsetUrls(t *testing.T) {
 		"splunktest", SplunkIndexer, "t2", 4, false)
 }
 
+func TestRedactSplunkAuthRedactsRawAndShellQuotedPassword(t *testing.T) {
+	adminPwd := "a'b"
+	cmd := "raw=" + adminPwd + " quoted=" + shellQuote(adminPwd)
+
+	redacted := redactSplunkAuth(cmd, adminPwd)
+
+	if strings.Contains(redacted, adminPwd) {
+		t.Errorf("redacted command contains raw password: %s", redacted)
+	}
+	if strings.Contains(redacted, shellQuote(adminPwd)) {
+		t.Errorf("redacted command contains shell-quoted password: %s", redacted)
+	}
+	if strings.Count(redacted, "****") != 2 {
+		t.Errorf("redacted command = %s; want both password forms redacted", redacted)
+	}
+}
+
+func TestRedactSplunkAuthPreservesCommandWithEmptyPassword(t *testing.T) {
+	cmd := "splunk list app"
+
+	redacted := redactSplunkAuth(cmd, "")
+
+	if redacted != cmd {
+		t.Errorf("redactSplunkAuth() = %s; want %s", redacted, cmd)
+	}
+}
+
 func TestGetSplunkImage(t *testing.T) {
 	var specImage string
 
@@ -113,12 +132,13 @@ func TestGetSplunkImage(t *testing.T) {
 		}
 	}
 
+	t.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", "")
 	test("splunk/splunk")
 
-	os.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", "splunk-test/splunk")
+	t.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", "splunk-test/splunk")
 	test("splunk-test/splunk")
-	os.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", "splunk/splunk")
 
+	t.Setenv("RELATED_IMAGE_SPLUNK_ENTERPRISE", "splunk/splunk")
 	specImage = "splunk/splunk-test"
 	test("splunk/splunk-test")
 }

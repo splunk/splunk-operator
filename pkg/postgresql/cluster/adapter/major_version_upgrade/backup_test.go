@@ -21,7 +21,8 @@ import (
 	"errors"
 	"testing"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	backuptypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/backup"
 	"github.com/stretchr/testify/assert"
@@ -35,19 +36,25 @@ import (
 
 // fakeBackupBackend is a controllable stand-in for onDemandBackupClient.
 type fakeBackupBackend struct {
-	backupNowErr error
-	getResult    backuptypes.BackupResult
-	getFound     bool
-	getErr       error
-	capturedReq  backuptypes.BackupRequest
+	backupNowErr     error
+	backupNowCalls   int
+	foundAfterCreate bool
+	getResult        backuptypes.BackupResult
+	getFound         bool
+	getErr           error
+	capturedReq      backuptypes.BackupRequest
 }
 
 func (f *fakeBackupBackend) BackupNow(_ context.Context, _ client.Object, req backuptypes.BackupRequest) (bool, error) {
+	f.backupNowCalls++
 	f.capturedReq = req
 	return true, f.backupNowErr
 }
 
 func (f *fakeBackupBackend) GetBackup(_ context.Context, _ client.Object, _, _ string) (backuptypes.BackupResult, bool, error) {
+	if f.foundAfterCreate && f.backupNowCalls == 0 {
+		return backuptypes.BackupResult{}, false, f.getErr
+	}
 	return f.getResult, f.getFound, f.getErr
 }
 
@@ -63,12 +70,24 @@ func newBackupTestAdapter(t *testing.T, method backuptypes.BackupMethod, pluginN
 	t.Helper()
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
+	require.NoError(t, cnpgv1.AddToScheme(scheme))
 
-	owner := &enterprisev4.PostgresCluster{
+	owner := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg-demo", Namespace: "default"},
 	}
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner).Build()
+	cluster := &cnpgv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: owner.Name, Namespace: owner.Namespace},
+		Status: cnpgv1.ClusterStatus{
+			Phase:           cnpgv1.PhaseHealthy,
+			Instances:       1,
+			ReadyInstances:  1,
+			CurrentPrimary:  "pg-demo-1",
+			TargetPrimary:   "pg-demo-1",
+			InstancesStatus: map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {"pg-demo-1"}},
+		},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner, cluster).Build()
 	key := types.NamespacedName{Name: owner.Name, Namespace: owner.Namespace}
 
 	adapter := &RollbackCapabilityAdapter{
@@ -81,11 +100,54 @@ func newBackupTestAdapter(t *testing.T, method backuptypes.BackupMethod, pluginN
 	return adapter, key
 }
 
+func TestCreateBackupWaitsForCNPGHealthyTargetStatus(t *testing.T) {
+	backend := &fakeBackupBackend{}
+	adapter, key := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
+
+	cluster := &cnpgv1.Cluster{}
+	require.NoError(t, adapter.client.Get(t.Context(), key, cluster))
+	cluster.Status.InstancesStatus = nil
+	require.NoError(t, adapter.client.Update(t.Context(), cluster))
+
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PostUpgradeBackupName)
+	require.ErrorIs(t, err, mvutypes.ErrRollbackCapabilityNotReady)
+	assert.Contains(t, err.Error(), `target primary "pg-demo-1"`)
+	assert.Nil(t, info)
+	assert.Zero(t, backend.backupNowCalls, "must not create a CNPG Backup before its target is healthy in cluster status")
+
+	cluster.Status.InstancesStatus = map[cnpgv1.PodStatus][]string{cnpgv1.PodHealthy: {cluster.Status.TargetPrimary}}
+	require.NoError(t, adapter.client.Update(t.Context(), cluster))
+	backend.foundAfterCreate = true
+	backend.getFound = true
+	backend.getResult = backuptypes.BackupResult{Done: true}
+
+	info, err = adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PostUpgradeBackupName)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	assert.Equal(t, 1, backend.backupNowCalls)
+}
+
+func TestCreateBackupObservesExistingBackupWhileCNPGIsUpgrading(t *testing.T) {
+	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: true}}
+	adapter, key := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
+
+	cluster := &cnpgv1.Cluster{}
+	require.NoError(t, adapter.client.Get(t.Context(), key, cluster))
+	cluster.Status.Phase = cnpgv1.PhaseMajorUpgrade
+	cluster.Status.InstancesStatus = nil
+	require.NoError(t, adapter.client.Update(t.Context(), cluster))
+
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	assert.Zero(t, backend.backupNowCalls, "an existing backup must not be recreated")
+}
+
 func TestCreateBackupReturnsMissingWhenNotDone(t *testing.T) {
 	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: false}}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.ErrorIs(t, err, mvutypes.ErrBackupStatusMissing)
 	assert.Nil(t, info)
 }
@@ -94,7 +156,7 @@ func TestCreateBackupReturnsMissingWhenNotFound(t *testing.T) {
 	backend := &fakeBackupBackend{getFound: false}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.ErrorIs(t, err, mvutypes.ErrBackupStatusMissing)
 	assert.Nil(t, info)
 }
@@ -106,7 +168,7 @@ func TestCreateBackupWrapsBackupFailedError(t *testing.T) {
 	}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.ErrorIs(t, err, mvutypes.ErrUpgradeFlowFailed)
 	assert.Contains(t, err.Error(), "disk full")
 	assert.Nil(t, info)
@@ -116,7 +178,7 @@ func TestCreateBackupReturnsDoneWithVolumeSnapshotStatus(t *testing.T) {
 	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: true}}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.NoError(t, err)
 	require.NotNil(t, info)
 	require.NotNil(t, info.BackupStatus)
@@ -127,7 +189,7 @@ func TestCreateBackupReturnsDoneWithoutVolumeSnapshotStatusForPluginMethod(t *te
 	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: true}}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodPlugin, "barman-cloud.cloudnative-pg.io", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.NoError(t, err)
 	require.NotNil(t, info)
 	require.NotNil(t, info.BackupStatus)
@@ -137,20 +199,20 @@ func TestCreateBackupReturnsDoneWithoutVolumeSnapshotStatusForPluginMethod(t *te
 }
 
 func TestCreateBackupPassesMethodAndPluginToBackend(t *testing.T) {
-	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: true}}
+	backend := &fakeBackupBackend{foundAfterCreate: true, getFound: true, getResult: backuptypes.BackupResult{Done: true}}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodPlugin, "barman-cloud.cloudnative-pg.io", backend)
 
-	_, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	_, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.NoError(t, err)
 	assert.Equal(t, backuptypes.BackupMethodPlugin, backend.capturedReq.Method)
 	assert.Equal(t, "barman-cloud.cloudnative-pg.io", backend.capturedReq.PluginName)
 }
 
 func TestCreateBackupProducesDeterministicName(t *testing.T) {
-	backend := &fakeBackupBackend{getFound: true, getResult: backuptypes.BackupResult{Done: true}}
+	backend := &fakeBackupBackend{foundAfterCreate: true, getFound: true, getResult: backuptypes.BackupResult{Done: true}}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	info, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	info, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.NoError(t, err)
 	// Name is "{owner.Name}-{generated suffix}" — deterministic across reconciles.
 	expectedName := "pg-demo-" + mvutypes.PreUpgradeBackupName(testBackupIntent())
@@ -163,10 +225,10 @@ func TestCreateBackupPreAndPostNamesAreDifferent(t *testing.T) {
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 	intent := testBackupIntent()
 
-	infoA, err := adapter.CreateBackup(context.Background(), intent, mvutypes.PreUpgradeBackupName)
+	infoA, err := adapter.CreateBackup(t.Context(), intent, mvutypes.PreUpgradeBackupName)
 	require.NoError(t, err)
 
-	infoB, err := adapter.CreateBackup(context.Background(), intent, mvutypes.PostUpgradeBackupName)
+	infoB, err := adapter.CreateBackup(t.Context(), intent, mvutypes.PostUpgradeBackupName)
 	require.NoError(t, err)
 
 	assert.NotEqual(t, infoA.BackupName, infoB.BackupName, "pre- and post-upgrade backup names must differ")
@@ -174,7 +236,7 @@ func TestCreateBackupPreAndPostNamesAreDifferent(t *testing.T) {
 
 func TestCreateBackupPropagatesOwnerFetchError(t *testing.T) {
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 
 	// No objects registered — Get will return NotFound.
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -185,7 +247,7 @@ func TestCreateBackupPropagatesOwnerFetchError(t *testing.T) {
 		method:  backuptypes.BackupMethodVolumeSnapshot,
 	}
 
-	_, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	_, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fetching PostgresCluster")
 }
@@ -195,7 +257,7 @@ func TestCreateBackupPropagatesBackupNowError(t *testing.T) {
 	backend := &fakeBackupBackend{backupNowErr: backupNowErr}
 	adapter, _ := newBackupTestAdapter(t, backuptypes.BackupMethodVolumeSnapshot, "", backend)
 
-	_, err := adapter.CreateBackup(context.Background(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
+	_, err := adapter.CreateBackup(t.Context(), testBackupIntent(), mvutypes.PreUpgradeBackupName)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "backend unavailable")
 }

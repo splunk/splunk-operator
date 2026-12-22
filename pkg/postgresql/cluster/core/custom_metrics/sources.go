@@ -14,17 +14,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package custom_metrics
+package custommetrics
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mtypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
 )
 
@@ -84,7 +85,7 @@ func (r *run) resolveSource(ctx context.Context, ref sourceRef) ([]mtypes.Resolv
 }
 
 // Cluster packages precede committed database packages.
-func (m *Model) gatherSourceRefs(ctx context.Context, cluster *enterprisev4.PostgresCluster) ([]sourceRef, mtypes.DatabaseContributionSnapshot, error) {
+func (m *Model) gatherSourceRefs(ctx context.Context, cluster *platformv1alpha1.PostgresCluster) ([]sourceRef, mtypes.DatabaseContributionSnapshot, error) {
 	var refs []sourceRef
 
 	if cluster.Spec.Monitoring != nil {
@@ -126,20 +127,15 @@ func (m *Model) gatherSourceRefs(ctx context.Context, cluster *enterprisev4.Post
 // Older resources win; contributor identity breaks timestamp ties. Stable sort
 // preserves selector declaration order within one contribution.
 func sortDatabaseQuerySets(sets []mtypes.DatabaseQuerySet) {
-	sort.SliceStable(sets, func(i, j int) bool {
-		a, b := sets[i], sets[j]
-		if !a.CreationTimestamp.Equal(b.CreationTimestamp) {
-			return a.CreationTimestamp.Before(b.CreationTimestamp)
-		}
-		if a.DatabaseName != b.DatabaseName {
-			return a.DatabaseName < b.DatabaseName
-		}
+	slices.SortStableFunc(sets, func(a, b mtypes.DatabaseQuerySet) int {
 		an, auid := contributorSortIdentity(a.Contributor)
 		bn, buid := contributorSortIdentity(b.Contributor)
-		if an != bn {
-			return an < bn
-		}
-		return auid < buid
+		return cmp.Or(
+			a.CreationTimestamp.Compare(b.CreationTimestamp),
+			cmp.Compare(a.DatabaseName, b.DatabaseName),
+			cmp.Compare(an, bn),
+			cmp.Compare(auid, buid),
+		)
 	})
 }
 

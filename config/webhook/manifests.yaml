@@ -28,7 +28,25 @@ webhooks:
     - clustermanagers
     - licensemanagers
     - monitoringconsoles
+    - ingestorclusters
+    - kvservices
+  - apiGroups:
+    - platform.splunk.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
     - postgresclusters
     - postgresclusterclasses
+    - postgresdatabases
+  - apiGroups:
+    - platform.splunk.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - DELETE
+    resources:
     - postgresdatabases
   sideEffects: None

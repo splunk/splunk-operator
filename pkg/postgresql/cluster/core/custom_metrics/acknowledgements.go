@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package custom_metrics
+package custommetrics
 
 import (
-	"sort"
+	"slices"
 
 	mtypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
 )
@@ -122,8 +122,8 @@ func (f *acknowledgementFailure) addDetail(detail string) {
 }
 
 func (f acknowledgementFailure) message() string {
-	details := append([]string(nil), f.details...)
-	sort.Strings(details)
+	details := slices.Clone(f.details)
+	slices.Sort(details)
 	return joinDiagnostics(details)
 }
 
@@ -134,6 +134,17 @@ func invalidAcknowledgements(
 	fallback acknowledgementFailure,
 ) []mtypes.DatabaseAcknowledgement {
 	result := pendingAcknowledgements(contributions, previous, "CustomMetricsPending", "Blocked by an invalid custom-metrics contribution")
+	prior := previousAcknowledgements(previous)
+	for i := range result {
+		old, found := prior[acknowledgementKey(result[i].Identity)]
+		if found &&
+			old.Status == mtypes.AcknowledgementTrue &&
+			old.DesiredRevision == result[i].DesiredRevision &&
+			old.AppliedRevision == result[i].DesiredRevision {
+			old.Identity = result[i].Identity
+			result[i] = old
+		}
+	}
 	for i := range result {
 		if failure, found := failures[acknowledgementKey(result[i].Identity)]; found {
 			result[i].Status = mtypes.AcknowledgementFalse

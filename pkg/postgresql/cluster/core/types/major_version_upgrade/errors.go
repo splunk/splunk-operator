@@ -18,9 +18,9 @@ package majorversionupgradetypes
 
 import (
 	"errors"
+	"fmt"
 
-	reconciliationTypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
-	"k8s.io/utils/ptr"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 )
 
 var (
@@ -39,126 +39,183 @@ var (
 	ErrUpgradeFlowPending          = errors.New("major upgrade flow is pending")
 	ErrPreUpgradeBackupNotReady    = errors.New("major upgrade pre-upgrade backup is not ready")
 	ErrPostUpgradeBackupNotReady   = errors.New("major upgrade post-upgrade backup is not ready")
+	ErrCandidatePluginPending      = fmt.Errorf("%w: green CNPG plugin startup is pending", ErrUpgradeFlowPending)
 
 	// Terminal errors mean the operator should move the workflow to Failed and
 	// surface that external intervention is required.
 	ErrInvalidUpgradeIntent               = errors.New("major upgrade intent is invalid")
 	ErrUnsupportedUpgradeStrategy         = errors.New("major upgrade strategy is unsupported")
+	ErrBlueGreenStrategyUnavailable       = errors.New("blue/green major upgrade strategy is not implemented")
 	ErrRollbackCapabilityMissing          = errors.New("major upgrade rollback capability port is not configured")
 	ErrBackupProviderMissing              = errors.New("major upgrade backup provider is not configured")
+	ErrTargetWALArchiveMissing            = errors.New("blue/green completion requires class-configured Barman WAL archiving; snapshot-only protection cannot establish the target recovery baseline")
 	ErrRollbackCapabilityUnavailable      = errors.New("major upgrade rollback capability is unavailable")
 	ErrUpgradeFlowFailed                  = errors.New("major upgrade flow failed")
+	ErrCandidatePluginTimedOut            = fmt.Errorf("%w: green CNPG plugin startup timed out", ErrUpgradeFlowFailed)
 	ErrUpgradeVerificationFailed          = errors.New("major upgrade verification failed")
 	ErrUpgradeUnrecoverablePreConversion  = errors.New("major upgrade failed before data directory conversion")
 	ErrUpgradeUnrecoverablePostConversion = errors.New("major upgrade failed after data directory conversion")
+
+	// ErrCandidateInvalid is a terminal blue/green failure after which a retry
+	// cannot reuse the attempt. Return it only for evidence that invalidates
+	// what green was built from or what it holds:
+	//   - drift of the frozen baseline: configuration, credentials, CA,
+	//     schema and access fingerprints, and the database, role, object,
+	//     publication, subscription, slot, and sequence inventories;
+	//   - broken logical history: an invalidated slot, a subscription apply
+	//     error, or a changed publication, subscription, or replication
+	//     credential owned by the attempt;
+	//   - green content or identity that no longer matches the attempt: a
+	//     mismatched schema import, tampered write guards, or a changed or
+	//     replaced environment.
+	// Eligibility checks before the baseline is frozen, unavailable
+	// dependencies, wiring errors, and failed operations whose inputs remain
+	// valid stay ErrUpgradeFlowFailed and may be retried.
+	ErrCandidateInvalid = errors.New("blue/green attempt must be rebuilt")
 )
 
-func ReportFromError(err error) reconciliationTypes.Report {
+// AsCandidateInvalid classifies a terminal failure from a shared check as
+// rebuild evidence. Other errors are returned unchanged.
+func AsCandidateInvalid(err error) error {
+	if err == nil || errors.Is(err, ErrCandidateInvalid) || !IsTerminalFlowFailure(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCandidateInvalid, err)
+}
+
+// IsTerminalFlowFailure reports a flow failure that must stop the workflow
+// until explicit user action. Classify through it instead of matching
+// ErrUpgradeFlowFailed directly, so every terminal flow sentinel is covered.
+func IsTerminalFlowFailure(err error) bool {
+	return errors.Is(err, ErrUpgradeFlowFailed) || errors.Is(err, ErrCandidateInvalid)
+}
+
+func ReportFromError(err error) reconciliationtypes.Report {
 	switch {
 	case err == nil:
-		return reconciliationTypes.Report{}
+		return reconciliationtypes.Report{}
 
 	case errors.Is(err, ErrUpgradeIntentMissing):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Scheduled),
 			Reason: ReasonUpgradeIntentMissing, Message: reportMessageUpgradeIntentMissing,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeAlreadyComplete):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Completed),
 			Reason: ReasonUpgradeAlreadyComplete, Message: reportMessageUpgradeAlreadyComplete,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeNoop):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Scheduled),
 			Reason: ReasonUpgradeNoop, Message: reportMessageUpgradeNoop,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 
 	case errors.Is(err, ErrStateTemporarilyUnavailable):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Scheduled),
 			Reason: ReasonStateLoadFailed, Message: reportMessageStateTemporarilyUnavailable,
-			Retry: true, Sleep: ptr.To(reportSleepQuickRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepQuickRetrySeconds)}
 	case errors.Is(err, ErrStatusPersistConflict):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Scheduled),
 			Reason: ReasonStatusPersistConflict, Message: reportMessageStatusPersistConflict,
-			Retry: true, Sleep: ptr.To(reportSleepQuickRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepQuickRetrySeconds)}
 	case errors.Is(err, ErrPreUpgradeBackupNotReady):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(PreUpgradeBackup),
 			Reason: ReasonPreUpgradeBackupNotReady, Message: reportMessagePreUpgradeBackupNotReady,
-			Retry: true, Sleep: ptr.To(reportSleepRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepRetrySeconds)}
 	case errors.Is(err, ErrPostUpgradeBackupNotReady):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(PostUpgradeBackup),
 			Reason: ReasonPostUpgradeBackupNotReady, Message: reportMessagePostUpgradeBackupNotReady,
-			Retry: true, Sleep: ptr.To(reportSleepRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepRetrySeconds)}
 	case errors.Is(err, ErrRollbackCapabilityNotReady):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(PreUpgradeBackup),
 			Reason: ReasonBackupStatusMissing, Message: reportMessageRollbackCapabilityNotReady,
-			Retry: true, Sleep: ptr.To(reportSleepRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepRetrySeconds)}
 	case errors.Is(err, ErrBackupStatusMissing):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(PreUpgradeBackup),
 			Reason: ReasonBackupStatusMissing, Message: reportMessageBackupStatusMissing,
-			Retry: true, Sleep: ptr.To(reportSleepRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepRetrySeconds)}
+	case errors.Is(err, ErrCandidatePluginPending):
+		return reconciliationtypes.Report{
+			Name: UseCaseName, Phase: string(Upgrading),
+			Reason: ReasonCandidatePluginPending, Message: "Waiting for green CNPG plugin startup to recover. The operator will retry automatically; blue remains authoritative.",
+			Retry: true, Sleep: new(reportSleepQuickRetrySeconds)}
 	case errors.Is(err, ErrUpgradeFlowPending):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Upgrading),
 			Reason: ReasonUpgradeFlowPending, Message: reportMessageUpgradeFlowPending,
-			Retry: true, Sleep: ptr.To(reportSleepLongRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepLongRetrySeconds)}
 
 	case errors.Is(err, ErrInvalidUpgradeIntent):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonInvalidUpgradeIntent, Message: reportMessageInvalidUpgradeIntent,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUnsupportedUpgradeStrategy):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUnsupportedUpgradeStrategy, Message: reportMessageUnsupportedUpgradeStrategy,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
+	case errors.Is(err, ErrBlueGreenStrategyUnavailable):
+		return reconciliationtypes.Report{
+			Name: UseCaseName, Phase: string(Failed),
+			Reason: ReasonBlueGreenStrategyUnavailable, Message: reportMessageBlueGreenStrategyUnavailable,
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrRollbackCapabilityMissing):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonRollbackCapabilityMissing, Message: reportMessageRollbackCapabilityMissing,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrBackupProviderMissing):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonBackupProviderMissing, Message: reportMessageBackupProviderMissing,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrRollbackCapabilityUnavailable):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonRollbackCapabilityFailed, Message: reportMessageRollbackCapabilityUnavailable,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
+	case errors.Is(err, ErrCandidateInvalid):
+		return reconciliationtypes.Report{
+			Name: UseCaseName, Phase: string(Failed),
+			Reason: ReasonCandidateRebuildRequired, Message: reportMessageCandidateRebuildRequired,
+			Retry: false, Sleep: new(reportSleepNone)}
+	case errors.Is(err, ErrCandidatePluginTimedOut):
+		return reconciliationtypes.Report{
+			Name: UseCaseName, Phase: string(Failed),
+			Reason: ReasonCandidatePluginTimedOut, Message: "Green CNPG plugin startup did not recover before its deadline. Check the green Cluster and plugin logs, correct the dependency, then retry or cancel the attempt. Blue remains authoritative.",
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeFlowFailed):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUpgradeFlowFailed, Message: reportMessageUpgradeFlowFailed,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeVerificationFailed):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUpgradeVerificationFailed, Message: reportMessageUpgradeVerificationFailed,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeUnrecoverablePreConversion):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUpgradeUnrecoverablePreConversion, Message: reportMessageUpgradeUnrecoverablePreConversion,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	case errors.Is(err, ErrUpgradeUnrecoverablePostConversion):
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Failed),
 			Reason: ReasonUpgradeUnrecoverablePostConversion, Message: reportMessageUpgradeUnrecoverablePostConversion,
-			Retry: false, Sleep: ptr.To(reportSleepNone)}
+			Retry: false, Sleep: new(reportSleepNone)}
 	default:
-		return reconciliationTypes.Report{
+		return reconciliationtypes.Report{
 			Name: UseCaseName, Phase: string(Scheduled),
 			Reason: ReasonUnknownMajorUpgradeError, Message: reportMessageUnknownMajorUpgradeError,
-			Retry: true, Sleep: ptr.To(reportSleepRetrySeconds)}
+			Retry: true, Sleep: new(reportSleepRetrySeconds)}
 	}
 }

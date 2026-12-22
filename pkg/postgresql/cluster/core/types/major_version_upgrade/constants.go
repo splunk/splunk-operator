@@ -18,6 +18,7 @@ package majorversionupgradetypes
 
 const (
 	MajorUpgradeFlowPgUpgrade string = "pgUpgrade"
+	MajorUpgradeFlowBlueGreen string = "blueGreen"
 )
 
 const (
@@ -30,12 +31,17 @@ const (
 	ReasonPreUpgradeBackupNotReady           = "PreUpgradeBackupBaselineNotReady"
 	ReasonPostUpgradeBackupNotReady          = "PostUpgradeBackupBaselineNotReady"
 	ReasonPreflightCheckPassed               = "PreflightCheckPassed"
+	ReasonCandidateReady                     = "CandidateReady"
+	ReasonCandidatePluginPending             = "CandidatePluginPending"
+	ReasonCandidatePluginTimedOut            = "CandidatePluginTimedOut"
+	ReasonCandidateRebuildRequired           = "CandidateRebuildRequired"
 	ReasonRollbackCapabilityMissing          = "RollbackCapabilityPortMissing"
 	ReasonBackupProviderMissing              = "BackupProviderMissing"
 	ReasonRollbackCapabilityFailed           = "RollbackCapabilityFailed"
 	ReasonStateLoadFailed                    = "MajorUpgradeStateLoadFailed"
 	ReasonStatusPersistConflict              = "StatusPersistConflict"
 	ReasonUnsupportedUpgradeStrategy         = "UnsupportedUpgradeStrategy"
+	ReasonBlueGreenStrategyUnavailable       = "BlueGreenStrategyUnavailable"
 	ReasonUnknownMajorUpgradeError           = "UnknownMajorUpgradeError"
 	ReasonUpgradeAlreadyComplete             = "UpgradeAlreadyComplete"
 	ReasonUpgradeFlowFailed                  = "UpgradeFlowFailed"
@@ -48,19 +54,65 @@ const (
 	ReasonUpgradeUnrecoverablePostConversion = "UpgradeUnrecoverablePostConversion"
 )
 
+// Reasons for the blue/green gate-availability conditions.
+const (
+	ReasonAttemptTerminal              = "AttemptTerminal"
+	ReasonBeforeEndpointCommit         = "BeforeEndpointCommit"
+	ReasonCancellationBlocked          = "CancellationBlocked"
+	ReasonCancellationInProgress       = "CancellationInProgress"
+	ReasonCancellationRequested        = "CancellationRequested"
+	ReasonCancelled                    = "Cancelled"
+	ReasonCancelledEnvironmentRetained = "CancelledEnvironmentRetained"
+	ReasonCleaned                      = "Cleaned"
+	ReasonCleanupNotReady              = "CleanupNotReady"
+	ReasonCommittedFailForward         = "CommittedFailForward"
+	ReasonCompletedEnvironmentRetained = "CompletedEnvironmentRetained"
+	ReasonEnvironmentRetained          = "EnvironmentRetained"
+	ReasonNoRetainedEnvironment        = "NoRetainedEnvironment"
+	ReasonNoTerminalFailure            = "NoTerminalFailure"
+	ReasonRetryAnnotationRequired      = "RetryAnnotationRequired"
+)
+
+const (
+	messageAttemptTerminal              = "The attempt has reached a terminal production state."
+	messageCancellationAvailable        = "The attempt can be cancelled until the endpoint commit."
+	messageCancellationRequested        = "Cancellation is latched for this attempt and cannot be reversed."
+	messageCancelledEnvironmentRetained = "The attempt is cancelled; the fenced green candidate is retained until cleanup."
+	messageCleaned                      = "The attempt's retained environment has been cleaned up."
+	messageCleanupNotReady              = "Cleanup requires a Completed attempt with verified recoverability or a Cancelled attempt."
+	messageCommittedFailForward         = "The endpoint commit happened; recovery can only continue toward green."
+	messageCompletedEnvironmentRetained = "The attempt is complete; the fenced blue environment is retained until cleanup."
+	messageEnvironmentRetained          = "A retained environment blocks another major upgrade until cleanup completes."
+	messageNoRetainedEnvironment        = "The attempt retains no environment that requires cleanup."
+	messageNoTerminalFailure            = "The attempt has no terminal failure to retry."
+	messageRetryAvailable               = "Set a newer platform.splunk.com/major-upgrade-retry-at timestamp to retry once."
+)
+
+const (
+	MessageCancellationInProgress = "Cancelling the attempt: restoring blue access, removing replication and temporary credentials, then fencing green."
+	MessageCancelled              = "The attempt is cancelled. Blue is authoritative; the fenced green candidate is retained until cleanup."
+)
+
 const (
 	UseCaseName = "MajorVersionUpgrade"
 )
 
 const (
-	AnnotationMajorUpgradeRetryAt = "enterprise.splunk.com/major-upgrade-retry-at"
+	AnnotationMajorUpgradeRetryAt = "platform.splunk.com/major-upgrade-retry-at"
 )
 
 const (
 	ConditionMajorUpgradeProgressing      = "MajorUpgradeProgressing"
 	ConditionMajorUpgradeRetryableFailure = "MajorUpgradeRetryableFailure"
 	ConditionMajorUpgradeTerminalFailure  = "MajorUpgradeTerminalFailure"
+	ConditionMajorUpgradeRetryConsumed    = "MajorUpgradeRetryConsumed"
 	ConditionMajorUpgradeCompleted        = "MajorUpgradeCompleted"
+	ConditionReadyToStart                 = "ReadyToStart"
+	ConditionReadyForSwitchover           = "ReadyForSwitchover"
+	ConditionCancellationAvailable        = "CancellationAvailable"
+	ConditionRetryAvailable               = "RetryAvailable"
+	ConditionCleanupAvailable             = "CleanupAvailable"
+	ConditionCleanupRequired              = "CleanupRequired"
 )
 
 const (
@@ -71,12 +123,14 @@ const (
 )
 
 const (
-	MessagePreflightCheckPassed      = "The PostgreSQL major upgrade preflight checks passed."
-	MessagePgUpgradeStarted          = "The PostgreSQL pg_upgrade flow has started."
-	MessagePgUpgradeStartPending     = "The PostgreSQL pg_upgrade flow has not started yet. The operator will retry."
-	MessagePgUpgradeObservedComplete = "The PostgreSQL pg_upgrade flow completed and is ready for verification."
-	MessagePgUpgradeStillRunning     = "The PostgreSQL pg_upgrade flow is still running."
-	MessagePgUpgradeFinalized        = "The PostgreSQL major upgrade completed verification and is ready for the post-upgrade backup."
+	MessagePreflightCheckPassed         = "The PostgreSQL major upgrade preflight checks passed."
+	MessageCandidateReady               = "The target-major blue/green candidate is synchronized and ready for switchover."
+	MessagePgUpgradeStarted             = "The PostgreSQL pg_upgrade flow has started."
+	MessagePgUpgradeStartPending        = "The PostgreSQL pg_upgrade flow has not started yet. The operator will retry."
+	MessagePgUpgradeObservedComplete    = "The PostgreSQL pg_upgrade flow completed and is ready for verification."
+	MessagePgUpgradeVerificationPending = "The PostgreSQL pg_upgrade conversion is complete; waiting for the CNPG Cluster to return to Ready."
+	MessagePgUpgradeStillRunning        = "The PostgreSQL pg_upgrade flow is still running."
+	MessagePgUpgradeFinalized           = "The PostgreSQL major upgrade completed verification and is ready for the post-upgrade backup."
 )
 
 const (
@@ -92,9 +146,11 @@ const (
 	reportMessagePostUpgradeBackupNotReady          = "Waiting for post-upgrade backup to become available."
 	reportMessageInvalidUpgradeIntent               = "The PostgreSQL major upgrade request is invalid. Update the upgrade intent before retrying."
 	reportMessageUnsupportedUpgradeStrategy         = "The requested PostgreSQL major upgrade strategy is not supported."
+	reportMessageBlueGreenStrategyUnavailable       = "The blueGreen major upgrade API is declared, but its runtime flow is not implemented. Leave allow false until that flow is released."
 	reportMessageRollbackCapabilityMissing          = "The operator is not configured with rollback capability for PostgreSQL major upgrades."
 	reportMessageBackupProviderMissing              = "Major upgrades require an enabled volumeSnapshot or barmanObjectStore backup provider."
 	reportMessageRollbackCapabilityUnavailable      = "Rollback capability could not be established. Manual intervention is required before upgrade can continue."
+	reportMessageCandidateRebuildRequired           = "The blue/green attempt can no longer be proved valid. Cancel it, clean up the retained environment, and start a new attempt."
 	reportMessageUpgradeFlowFailed                  = "The PostgreSQL major upgrade failed while executing the upgrade flow. Manual intervention is required."
 	reportMessageUpgradeVerificationFailed          = "The PostgreSQL major upgrade verification failed. Manual intervention is required."
 	reportMessageUnknownMajorUpgradeError           = "The PostgreSQL major upgrade encountered an unexpected error. The operator will retry."

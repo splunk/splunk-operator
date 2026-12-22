@@ -15,6 +15,8 @@ you can use to manage Splunk Enterprise deployments in your Kubernetes cluster.
 - [Custom Resource Guide](#custom-resource-guide)
   - [Metadata Parameters](#metadata-parameters)
   - [Common Spec Parameters for All Resources](#common-spec-parameters-for-all-resources)
+    - [KV Store Default Type](#kv-store-default-type)
+    - [Namespace KVService configuration](#namespace-kvservice-configuration)
   - [Common Spec Parameters for Splunk Enterprise Resources](#common-spec-parameters-for-splunk-enterprise-resources)
   - [LicenseManager Resource Spec Parameters](#licensemanager-resource-spec-parameters)
   - [Standalone Resource Spec Parameters](#standalone-resource-spec-parameters)
@@ -121,6 +123,7 @@ configuration parameters:
 | readinessInitialDelaySeconds       | number     | Sets the initialDelaySeconds for Readiness probe (default: 10)                           |
 | extraEnv       | [EnvVar](https://v1-17.docs.kubernetes.io/docs/reference/generated/kubernetes-api/v1.17/#envvar-v1-core)     | Sets the extra environment variables to be passed to the Splunk instance containers. WARNING: Setting environment variables used by Splunk or Ansible will affect Splunk installation and operation                           |
 | schedulerName         | string     | Name of [Scheduler](https://kubernetes.io/docs/concepts/scheduling/kube-scheduler/) to use for pod placement (defaults to "default-scheduler") |
+| runtimeClassName      | string     | Name of a [RuntimeClass](https://kubernetes.io/docs/concepts/containers/runtime-class/) used to run the pods. The named RuntimeClass must already exist in the cluster or the pods will not run. Optional; when omitted, the cluster's default runtime handler is used. |
 | podAnnotations        | map[string]string | Sets annotations on Splunk instance pods. These annotations can override operator-provided pod annotations, including the Istio sidecar traffic annotations. |
 | affinity              | [Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.17/#affinity-v1-core) | [Kubernetes Affinity](https://kubernetes.io/docs/concepts/configuration/assign-pod-node/#affinity-and-anti-affinity) rules that control how pods are assigned to particular nodes |
 | resources             | [ResourceRequirements](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.17/#resourcerequirements-v1-core) | The settings for allocating [compute resource requirements](https://kubernetes.io/docs/concepts/configuration/manage-compute-resources-container/) to use for each pod instance. Missing CPU and memory keys receive operator defaults unless `disableResourceDefaults` is `true`. The default settings should be considered for demo/test purposes. Please see [Hardware Resource Requirements](https://github.com/splunk/splunk-operator/blob/develop/docs/GettingStarted.md#hardware-resources-requirements) for production values.|
@@ -144,16 +147,34 @@ spec:
 
 ### KV Store Default Type
 
-SOK configures Splunk Enterprise pods to use local KV Store by default by injecting `SPLUNK_KVSTORE_DEFAULT_TYPE=local` into managed pods, except for `IngestorCluster`. Splunk Ansible consumes this variable and writes `[kvstore] defaultKVStoreType` to `server.conf`. This setting requires Splunk Enterprise 10.6.0 or later.
+SOK supplies `SPLUNK_KVSTORE_DEFAULT_TYPE=local` on Standalone, Indexer, Search
+Head, Cluster Manager/Master, License Manager/Master, Monitoring Console, and
+SHC Deployer workloads for backward compatibility with 10.6 images using older
+Ansible. Ingestor and backend roles receive no injected default; new roles must
+explicitly opt in to this compatibility policy. Updated Ansible
+applies that input on 10.6.x for either enablement value and skips its writes on
+managed 10.9 workloads, which always use updated Ansible.
 
-The only supported value is `local`. If the variable is set in `spec.extraEnv`, it must use the same value:
+SOK sets `SPLUNK_KVSERVICE_ENABLED=true/false` for supported Enterprise consumers.
+When enabled, generated defaults supply the connection settings and omit
+`defaultKVStoreType` and `postgresMigrateOnStartup`, preserving Splunk's backend
+choice. When disabled, they write `defaultKVStoreType = local` and
+`postgresMigrateOnStartup = false` to `$SPLUNK_HOME/etc/system/local/server.conf`.
+SHC deployers receive the same client defaults as their search-head members.
+IngestorCluster does not receive these client defaults.
 
-```yaml
-spec:
-  extraEnv:
-    - name: SPLUNK_KVSTORE_DEFAULT_TYPE
-      value: "local"
-```
+The enablement flag is operator-owned and reserved in `spec.extraEnv`. See
+[KVService configuration](KVService.md#enterprise-client-configuration)
+for the image compatibility requirements.
+
+For external KVService configuration, see [Namespace KVService configuration](#namespace-kvservice-configuration).
+
+### Namespace KVService configuration
+
+For namespace enablement and tenant labels, see
+[KV Service tenant labels](KVServiceTenantLabels.md). For the address annotation,
+supported workloads, and client behavior, see
+[Enterprise client configuration](KVService.md#enterprise-client-configuration).
 
 ## Common Spec Parameters for Splunk Enterprise Resources
 
@@ -263,6 +284,28 @@ the `SearchHeadCluster` resource provides the following `Spec` configuration par
 | Key      | Type    | Description                                                  |
 | -------- | ------- | ------------------------------------------------------------ |
 | replicas | integer | The number of search heads cluster members (minimum of 3, which is the default) |
+| noahClusterRef | [LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#localobjectreference-v1-core) | Selects Noah coordination by name. The referenced `NoahCluster` must be in the same namespace. This field is mutually exclusive with `clusterManagerRef` and the deprecated `clusterMasterRef`. |
+
+To select Noah coordination instead of the classic architecture:
+
+```yaml
+apiVersion: enterprise.splunk.com/v4
+kind: SearchHeadCluster
+metadata:
+  name: example
+spec:
+  replicas: 3
+  noahClusterRef:
+    name: noah
+```
+
+The presence of `noahClusterRef` selects Noah mode. An empty reference or a
+configuration that also names a Cluster Manager is rejected. The controller
+validates the referenced `NoahCluster` and authentication Secret before
+creating workloads, then configures and reconciles the deployer and search-head
+members using the existing SearchHeadCluster lifecycle. Search heads and the
+deployer are not managed as Noah indexer peers. Noah support is intended for
+functional development and validation and is not yet production hardened.
 
 ### Search Head Deployer Resource
 
@@ -404,10 +447,58 @@ metadata:
   name: example
 spec:
   replicas: 3
-  clusterManagerRef: 
+  clusterManagerRef:
     name: example-cm
 ```
-Note:  `clusterManagerRef` is required field in case of IndexerCluster resource since it will be used to connect the IndexerCluster to ClusterManager resource.
+
+`clusterManagerRef` is required for a classic IndexerCluster. To select Noah
+coordination instead, omit the classic reference and set `noahClusterRef`:
+
+```yaml
+apiVersion: enterprise.splunk.com/v4
+kind: IndexerCluster
+metadata:
+  name: example
+spec:
+  replicas: 3
+  noahClusterRef:
+    name: noah
+```
+
+`noahClusterRef` is a same-namespace reference and cannot be combined with
+`clusterManagerRef` or the deprecated `clusterMasterRef`. An empty reference is
+also rejected. The controller validates the referenced `NoahCluster` and
+authentication Secret before creating workloads. It coordinates initial peer
+registration, one-at-a-time scale-out and rollout, and reports Ready only when
+the expected Kubernetes Pods are ready and their current Noah peer
+incarnations are active and up.
+
+SOK uses Noah's v1 REST API with HMAC v3 authentication. It does not negotiate
+or downgrade the protocol. Noah build `0.0.1419` is the earliest known build
+that supports this authentication contract.
+
+Noah IndexerCluster scale-in removes the highest ordinal one at a time through
+normal Kubernetes graceful Pod termination. Before reducing the StatefulSet,
+the controller durably records the exact Pod incarnation being removed. It
+deletes that ordinal's PVC using the classic IndexerCluster policy, unregisters
+the peer after the Pod disappears, and waits until Noah reports the peer as
+down or no longer lists it before continuing.
+
+Scale-in does not currently request Noah cache warming before termination. This
+can increase temporary cache loss, repair work, or stack impact compared with a
+future cache-warm scale-in, but it does not bypass Splunk's normal SIGTERM
+shutdown. Forced Pod deletion or expiry of the termination grace period is not
+equivalent to graceful scale-in. Deleting the custom resource removes the
+workload through normal Kubernetes graceful termination without waiting for
+Noah peer or bucket-map cleanup. PVCs follow the classic deletion policy: they
+are retained unless the optional `enterprise.splunk.com/delete-pvc` finalizer
+is present.
+
+For both classic and Noah IndexerClusters, SOK creates a PodDisruptionBudget
+with `maxUnavailable: 1`. It limits concurrent voluntary disruptions, such as
+node drains, to one indexer Pod. It does not govern Pods deleted directly by
+SOK during rollout or scale-in; those operations are serialized by the
+IndexerCluster lifecycle workflow.
 
 In addition to [Common Spec Parameters for All Resources](#common-spec-parameters-for-all-resources)
 and [Common Spec Parameters for All Splunk Enterprise Resources](#common-spec-parameters-for-all-splunk-enterprise-resources),
@@ -416,6 +507,7 @@ the `IndexerCluster` resource provides the following `Spec` configuration parame
 | Key        | Type    | Required | Description                                           |
 | ---------- | ------- | -------- | ----------------------------------------------------- |
 | replicas   | integer | Yes | The number of indexer peers. Must be at least 3 |
+| noahClusterRef | [LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#localobjectreference-v1-core) | No | Selects Noah coordination by name. The referenced `NoahCluster` must be in the same namespace. |
 | queueRef   | corev1.ObjectReference | No | Message queue reference. Set together with `objectStorageRef` to enable index-only mode |
 | objectStorageRef   | corev1.ObjectReference | No | Object storage reference. Set together with `queueRef` |
 
@@ -448,6 +540,50 @@ the `IngestorCluster` resource provides the following `Spec` configuration param
 | replicas   | integer | No | The number of ingestor pods (defaults to 1) |
 | queueRef   | corev1.ObjectReference | Yes | Message queue reference |
 | objectStorageRef   | corev1.ObjectReference | Yes | Object storage reference |
+| users | []SplunkUser | No | Additional Splunk users to create or update on every pod. See [Additional Users](#additional-users) |
+
+### Additional Users
+
+`spec.users` declares Splunk users other than `admin`. Each entry has a `name`, a list of `roles`, and a `passwordSecretRef` naming a Secret in the same namespace whose `password` key holds the user's password:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: observability-user
+stringData:
+  password: s3cr3t-value
+---
+apiVersion: enterprise.splunk.com/v4
+kind: IngestorCluster
+metadata:
+  name: ic
+spec:
+  replicas: 3
+  queueRef:
+    name: queue
+  objectStorageRef:
+    name: os
+  users:
+    - name: internal_observability
+      roles: [observability_role]
+      passwordSecretRef:
+        name: observability-user
+```
+
+| Key | Type | Required | Description |
+| --- | ---- | -------- | ----------- |
+| name | string | Yes | Splunk username. Lowercase letters, digits, `_` and `-` only, unique within the list, and not `admin` |
+| roles | []string | Yes | At least one non-empty, unique role. Roles must already exist in Splunk, either built in or defined through Splunk configuration |
+| passwordSecretRef.name | string | Yes | Name of a Secret in the same namespace. Must be a non-empty DNS-1123 subdomain (enforced by the validating webhook) |
+
+SOK reads each referenced Secret and writes the users into the CR's credentials Secret (`sok-ingestorcluster-creds-<hash>`), which is mounted into the pods and appended last to `SPLUNK_DEFAULTS_URL`. splunk-ansible then creates or updates each user through the splunkd REST API after splunkd starts.
+
+- SOK only reads the referenced Secrets. It does not add owner references to them, modify them, or delete them.
+- Changing a password, the roles, or the list of users produces a new credentials Secret, so the ingestor pods roll and pick up the change.
+- The roles in `spec.users` replace the user's roles on every pod start. Changes made outside the CR, for example in Splunk Web, are reverted the next time the pods roll.
+- Removing an entry from `spec.users` does not delete the user from Splunk.
+- If a referenced Secret is missing, or has no non-empty `password` key, the CR enters the `Error` phase with a terminal failure and a `ResolveUsersFailed` event. SOK watches the referenced Secrets and resumes when one is created or fixed.
 
 ### Queue and ObjectStorage Reference Updates
 
@@ -732,6 +868,7 @@ Some failure states are non-recoverable without external intervention. When the 
 | The CR spec fails validation during reconciliation (e.g. missing required field, invalid value) | `<CR type> spec validation failed` | All |
 | The Queue or ObjectStorage CR referenced by an IndexerCluster or IngestorCluster cannot be found | `Referenced Queue or ObjectStorage CR not found` | IndexerCluster, IngestorCluster |
 | `clusterManagerRef` is empty at the point where it is required at runtime | `empty Cluster Manager reference` | IndexerCluster |
+| A Secret referenced by `spec.users[].passwordSecretRef` is missing or has no non-empty `password` key | `referenced spec.users password Secret not found or missing its password key` | IngestorCluster |
 
 **Detecting a terminal failure**
 
@@ -774,6 +911,11 @@ For a missing Queue or ObjectStorage CR (IndexerCluster, IngestorCluster):
 1. Create the missing CR in the namespace specified by the corresponding object reference, or in the cluster's namespace when no reference namespace is set.
 2. The operator resumes automatically on the next reconcile cycle.
 
+For a missing or incomplete `spec.users` password Secret (IngestorCluster):
+1. Read the `ResolveUsersFailed` event with `kubectl describe` to find the user and Secret name.
+2. Create the Secret in the CR's namespace, or add a non-empty `password` key to it.
+3. The operator detects the Secret change and resumes automatically.
+
 For a spec validation failure:
 1. Check the `Stalled` condition `message` and operator logs to identify the invalid field.
 2. Correct the spec with `kubectl edit` or `kubectl patch`.
@@ -785,6 +927,12 @@ For an empty ClusterManager reference (IndexerCluster):
 
 #### Pause Annotations
 The Splunk Operator controller reconciles every Splunk Enterprise CR. However, there might be circumstances wherein the influence of the Splunk Operator is not desired and needs to be paused. Every Splunk Enterprise CR has its own pause annotation associated with it, which when configured ensures that the Splunk Operator controller reconcile is paused for it. Below is a table listing the pause annotations:
+
+**What pausing affects:**
+When a CR is paused, the Splunk Operator returns before normal reconcile work after updating the `Paused` condition — no spec changes are applied, no scaling operations are performed, no app installs or upgrades are triggered, and no rolling restarts are initiated. The CR is requeued periodically, but only the pause/status check runs until the annotation is removed.
+
+**What pausing does not affect:**
+Pausing only suspends the Splunk Operator's reconcile loop for that CR. Standard Kubernetes components continue operating normally: the kubelet still enforces liveness, readiness, and startup probes and will restart containers that fail them; the StatefulSet controller still manages pod replacement if pods are deleted; and any other controllers (e.g. cert-manager, ingress) continue their own reconciliation. Pausing does not stop or freeze the running Splunk pods themselves.
 
 | Customer Resource Definition | Annotation |
 | ----------- | --------- |
@@ -801,7 +949,7 @@ The Splunk Operator controller reconciles every Splunk Enterprise CR. However, t
 
 `Note: Removal of the annotation resets the default behavior`
 
-Here is an example of a standalone with the pause annotation set. In this state, the Splunk Operator requeues the reconcillation without performing any reconcile operations unless the annotatation is removed.
+Here is an example of a standalone with the pause annotation set. In this state, the Splunk Operator requeues the reconciliation without performing any reconcile operations unless the annotation is removed.
 
 ```
 apiVersion: enterprise.splunk.com/v4

@@ -16,13 +16,14 @@ package postgrescontrollers
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	pgtesthelpers "github.com/splunk/splunk-operator/test/postgrescontrollers/helpers"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/test/testenv"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -49,11 +50,13 @@ var _ = Describe("postgrescontrollers, integration, postgres-validation", Label(
 			kubeClient := testcaseEnvInst.GetKubeClient()
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "validate-class", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -76,11 +79,13 @@ var _ = Describe("postgrescontrollers, integration, postgres-validation", Label(
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
 			initialStorage := resource.MustParse("10Gi")
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "validate-storage", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 					Storage:               &initialStorage,
 				},
 			}
@@ -109,12 +114,14 @@ var _ = Describe("postgrescontrollers, integration, postgres-validation", Label(
 			kubeClient := testcaseEnvInst.GetKubeClient()
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages(platformv1alpha1.PostgresMajorVersion17, platformv1alpha1.PostgresMajorVersion18)
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "validate-pgversion", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
-					PostgresVersion:       ptr.To("18"),
+					ClusterDeletionPolicy: new("Delete"),
+					PostgresVersion:       new("18"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -125,10 +132,39 @@ var _ = Describe("postgrescontrollers, integration, postgres-validation", Label(
 
 			By("attempting to downgrade postgresVersion to a lower major")
 			patch := client.MergeFrom(pgCluster.DeepCopy())
-			pgCluster.Spec.PostgresVersion = ptr.To("17")
+			pgCluster.Spec.PostgresVersion = new("17")
 			err := kubeClient.Patch(ctx, pgCluster, patch)
 			Expect(err).To(HaveOccurred(), "expected apiserver to reject major version downgrade")
 			Expect(err.Error()).To(ContainSubstring("postgresVersion"))
+		},
+	)
+
+	It("postgrescontrollers, integration, postgres-validation: apiserver rejects enabled backup without a provider",
+		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "feature:postgres"),
+		NodeTimeout(testenv.ShortTimeout),
+		func(ctx SpecContext) {
+			ns := testcaseEnvInst.GetName()
+			schedule := "* * * * *"
+			pgClass := &platformv1alpha1.PostgresClusterClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "postgres-backup-validation-" + ns},
+				Spec: platformv1alpha1.PostgresClusterClassSpec{
+					Provisioner: "postgresql.cnpg.io",
+					Config: &platformv1alpha1.PostgresClusterClassConfig{
+						Instances: new(int32(1)),
+						Backup: &platformv1alpha1.BackupConfig{
+							Enabled:  new(true),
+							Schedule: &schedule,
+						},
+					},
+					CNPG: &platformv1alpha1.CNPGConfig{},
+				},
+			}
+
+			err := testcaseEnvInst.GetKubeClient().Create(ctx, pgClass)
+			Expect(err).To(HaveOccurred(), "expected apiserver to reject enabled backup without a provider")
+			Expect(err.Error()).To(ContainSubstring(
+				"cnpg.backup.volumeSnapshot or cnpg.backup.barmanObjectStore must be set when config.backup.enabled is true",
+			))
 		},
 	)
 })

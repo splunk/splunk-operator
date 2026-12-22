@@ -31,6 +31,9 @@ cluster. Do not use it unchanged for a workload that stores data you need to ret
 For choosing a production, shared-cluster, or pooled-connection configuration after the first
 connection works, see [Integration & Onboarding Guide](integration-patterns.md).
 
+For Helm, follow [SOK backend setup](../deploy/Helm.md#postgresql-backend-controllers)
+and skip the standalone backend installation below.
+
 ## Setup and prerequisites
 
 This guide starts with an existing Kubernetes cluster; creating the cluster itself is outside its
@@ -63,9 +66,9 @@ Confirm the three consumer-facing Postgres Operator CRDs and the backend CNPG CR
 
 ```bash
 kubectl get crd \
-  postgresclusterclasses.enterprise.splunk.com \
-  postgresclusters.enterprise.splunk.com \
-  postgresdatabases.enterprise.splunk.com \
+  postgresclusterclasses.platform.splunk.com \
+  postgresclusters.platform.splunk.com \
+  postgresdatabases.platform.splunk.com \
   clusters.postgresql.cnpg.io
 ```
 
@@ -125,13 +128,13 @@ uninstalls and reinstalls its CRDs.
 
 #### A. Install the CNPG backend
 
-The Postgres Operator currently uses CNPG as its backend provisioner and requires the CNPG 1.29 API.
-Install the current patch release from that release line and wait for its controller. Consumers
+The Postgres Operator currently uses CNPG as its backend provisioner and requires the CNPG 1.30 API.
+Install the pinned 1.30.1 release and wait for its controller. Consumers
 will use the Postgres Operator CRs later in this guide rather than creating CNPG resources directly.
 
 ```bash
 kubectl apply --server-side -f \
-  https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.29/releases/cnpg-1.29.2.yaml
+  https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.1/releases/cnpg-1.30.1.yaml
 kubectl rollout status deployment/cnpg-controller-manager \
   -n cnpg-system --timeout=2m
 ```
@@ -240,9 +243,9 @@ kubectl rollout status deployment/splunk-operator-controller-manager \
 kubectl get deployment splunk-operator-controller-manager -n splunk-operator \
   -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
 kubectl get crd \
-  postgresclusterclasses.enterprise.splunk.com \
-  postgresclusters.enterprise.splunk.com \
-  postgresdatabases.enterprise.splunk.com \
+  postgresclusterclasses.platform.splunk.com \
+  postgresclusters.platform.splunk.com \
+  postgresdatabases.platform.splunk.com \
   clusters.postgresql.cnpg.io
 ```
 
@@ -280,7 +283,7 @@ class exists and you are allowed to create one, apply this development-only clas
 
 ```bash
 cat <<'EOF' | kubectl apply -f -
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-dev
@@ -292,7 +295,7 @@ spec:
     instances: 1
     # Why: set an explicit small PVC size instead of relying on the class default.
     storage: 10Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     # Resource requests and limits apply to the single PostgreSQL pod.
     resources:
       requests:
@@ -317,19 +320,89 @@ EOF
 The class's configuration is shared by every cluster that refers to it. For a production workload,
 use the platform-approved class rather than creating or changing one yourself.
 
+### Class storage and placement
+
+A platform-owned class can select a StorageClass and PostgreSQL pod placement.
+Include this fragment when defining a new class, using labels and storage that
+exist in your cluster:
+
+```yaml
+spec:
+  cnpg:
+    storageClass: encrypted-ssd
+    affinity:
+      enablePodAntiAffinity: true
+      podAntiAffinityType: required
+      topologyKey: kubernetes.io/hostname
+      nodeSelector:
+        pool: database
+      tolerations: []
+```
+
+Omitting `storageClass` preserves existing storage selection; `storageClass: ""`
+explicitly disables default-class selection for new PVCs. Omitting `affinity`
+preserves existing placement. An explicit `affinity: {}` enables preferred
+anti-affinity on `kubernetes.io/hostname` and clears the class-owned node selector
+and tolerations. Other independently managed affinity fields are preserved.
+With ValidationWebhook enabled, class admission validates Kubernetes label syntax
+and CNPG toleration rules, including `NoExecute` for `tolerationSeconds` and an
+empty value for `operator: Exists`.
+
+Class policy is immutable; create a new class for a different
+policy. Changing a class does not migrate existing volumes. Placement applies to
+PostgreSQL instances; PgBouncer uses provider placement. Required anti-affinity
+needs an eligible node for every PostgreSQL instance.
+
 ## 3. Create a PostgreSQL cluster
 
 Apply a `PostgresCluster` to ask the Postgres Operator to provision and manage the PostgreSQL
 cluster through the class policy selected in step 2:
 
+PostgreSQL 17 is the default major for class configuration. PostgreSQL 18 remains
+available when explicitly selected and supplied in the cluster's image mapping.
+
+Before creating a PostgresCluster, set `TEST_PG17_IMAGE` to your approved PostgreSQL
+17 `tag@sha256` reference and `TEST_PGBOUNCER_IMAGE` to your pinned PgBouncer reference
+when pooling is enabled. PostgreSQL tags must start with their mapped numeric major;
+`rel-17-...` build tags require a published numeric-leading alias before use here.
+Use the verified release references from [Public PostgreSQL artifacts](public-artifacts.md)
+as the variable values. SOK does not publish images or discover release references.
+
+There is no public-image fallback. `spec.images.imagePullSecrets` is optional;
+SOK does not select a default Secret. Supplied references must name Secrets in
+the cluster namespace and are passed to both PostgreSQL and PgBouncer pods.
+Secret names must be lowercase DNS subdomains of at most 253 characters.
+The CRD checks image structure, tags, digest shape and Secret-name presence/length.
+The admission webhook and reconciler check the image mapping and PgBouncer
+requirements after applying class defaults. Supply compatible images and valid
+registry Secret names; SOK does not check image availability or compatibility.
+Images are supplied on each cluster, not inherited
+from a class. Inline shell heredocs below expand these variables; standalone YAML
+samples require `envsubst` first:
+
+```bash
+: "${TEST_PG17_IMAGE:?Set the approved PostgreSQL 17 tag@sha256 reference}"
+: "${TEST_PGBOUNCER_IMAGE:?Set the approved PgBouncer tag@sha256 reference}"
+envsubst '${TEST_PG17_IMAGE} ${TEST_PGBOUNCER_IMAGE}' \
+  < config/samples/platform_v1alpha1_postgrescluster_dev.yaml > /tmp/postgrescluster.yaml
+# Review the rendered file before applying it to your authorized namespace.
+```
+
 ```bash
 cat <<EOF | kubectl apply -f -
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: quickstart-postgres
   namespace: $NAMESPACE
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   # The class name is immutable after the cluster is created.
   class: $CLASS
   # Why: a throwaway quickstart should clean up its managed backend when deleted.
@@ -349,12 +422,12 @@ backend and CNPG initializes the data volume. If the wait times out, see
 ## 4. Create an application database
 
 Apply a `PostgresDatabase` to ask the Postgres Operator to create the `appdb` database,
-`appdb_admin` and `appdb_rw` PostgreSQL roles, their credential Secrets, and a database connection
+`appdb_admin` and `appdb_rw` PostgreSQL roles (the default names), their credential Secrets, and a database connection
 ConfigMap.
 
 ```bash
 cat <<EOF | kubectl apply -f -
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: quickstart-db
@@ -375,6 +448,10 @@ kubectl wait --namespace "$NAMESPACE" \
   --for=jsonpath='{.status.phase}'=Ready \
   postgresdatabase/quickstart-db --timeout=5m
 ```
+
+For database creation and runtime settings such as encoding, locale,
+connection limits, tablespaces, and connection disablement, see
+[PostgresDatabase options](postgresdatabase-options.md).
 
 ## 5. Retrieve connection details and connect
 
@@ -406,7 +483,7 @@ spec:
   restartPolicy: Never
   containers:
     - name: psql
-      image: postgres:18
+      image: postgres:17
       command: ["psql"]
       args: ["-c", "select current_database(), current_user;"]
       env:
@@ -492,9 +569,9 @@ installed in the current cluster or `kubectl` is using the wrong context. Rechec
 ```bash
 kubectl config current-context
 kubectl get crd \
-  postgresclusterclasses.enterprise.splunk.com \
-  postgresclusters.enterprise.splunk.com \
-  postgresdatabases.enterprise.splunk.com
+  postgresclusterclasses.platform.splunk.com \
+  postgresclusters.platform.splunk.com \
+  postgresdatabases.platform.splunk.com
 ```
 
 Use the appropriate [setup path](#setup-and-prerequisites) if a CRD is missing.
@@ -507,7 +584,7 @@ whether the current user can create classes:
 ```bash
 kubectl get postgresclusterclass postgresql-dev
 kubectl auth can-i create postgresclusterclasses \
-  --api-group=enterprise.splunk.com
+  --api-group=platform.splunk.com
 ```
 
 Use an approved existing class when one is available. For `Forbidden`, request the required
@@ -554,7 +631,7 @@ kubectl get configmap "$DATABASE_CONFIG" -n "$NAMESPACE"
 kubectl get secret "$RW_SECRET" -n "$NAMESPACE"
 ```
 
-`ImagePullBackOff` means the node cannot obtain `postgres:18`. Missing ConfigMap or Secret errors
+`ImagePullBackOff` means the node cannot obtain `postgres:17`. Missing ConfigMap or Secret errors
 mean the `PostgresDatabase` has not finished reconciling or the names do not match the documented
 contract. Connection timeouts can also indicate a NetworkPolicy blocking access to the published
 endpoint. Resolve the reported condition, delete the failed Pod, and apply the client manifest
@@ -596,15 +673,15 @@ the read-only pooler require more than one effective database instance, so do no
 class to `instances: 1`.
 
 This is an adapted quickstart profile, not a verbatim copy of the repository's
-[`postgresql-prod` sample](../../config/samples/enterprise_v4_postgresclusterclass_prod.yaml): it
-uses PostgreSQL `18` rather than the sample's pinned `18.1`, omits its workload-specific OLTP
+[`postgresql-prod` sample](../../config/samples/platform_v1alpha1_postgresclusterclass_prod.yaml): it
+uses PostgreSQL `17` like the sample, omits its workload-specific OLTP
 `postgresqlConfig` tuning, and explicitly enables both PgBouncer endpoints rather than relying on
 their `true` defaults. It adds the backup configuration from the
-[`postgresql-backup` sample](../../config/samples/enterprise_v4_postgresclusterclass_backup.yaml).
-Use the production sample as the baseline when its version pin and tuning match the workload.
+[`postgresql-backup` sample](../../config/samples/platform_v1alpha1_postgresclusterclass_backup.yaml).
+Use the production sample as the baseline when its version and tuning match the workload.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-prod
@@ -614,7 +691,7 @@ spec:
     # Why: three instances provide a primary and replicas for HA.
     instances: 3
     storage: 100Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "2"
@@ -656,8 +733,8 @@ spec:
 ```
 
 The `volumeSnapshot` fields come from the current
-[`CNPGVolumeSnapshotConfig` API](../../api/enterprise/v4/postgresclusterclass_types.go) and match
-the repository's [`postgresql-backup` sample](../../config/samples/enterprise_v4_postgresclusterclass_backup.yaml).
+[`CNPGVolumeSnapshotConfig` API](../../api/platform/v1alpha1/postgresclusterclass_types.go) and match
+the repository's [`postgresql-backup` sample](../../config/samples/platform_v1alpha1_postgresclusterclass_backup.yaml).
 Choose the snapshot class approved for the target environment; `csi-hostpath-snapclass` is the
 repository's development sample, not a portable production default. See
 [Automated Backups via Volume Snapshots](backup-volume-snapshots.md) for the required platform
@@ -670,7 +747,7 @@ database resources per workload so their generated credentials can be scoped ind
 Kubernetes RBAC.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-shared
@@ -680,7 +757,7 @@ spec:
     # Why: a shared failure domain should have replicas.
     instances: 3
     storage: 100Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "2"
@@ -702,17 +779,24 @@ spec:
         max_client_conn: "300"
         default_pool_size: "30"
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: shared-postgres
   namespace: shared-ns
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: postgresql-shared
   # Why: deleting the CR should not immediately delete data shared by several teams.
   clusterDeletionPolicy: Retain
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: team-a-db
@@ -725,7 +809,7 @@ spec:
       # Why: delete the database, roles, generated Secrets, and ConfigMap with this CR.
       deletionPolicy: Delete
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: team-b-db
@@ -754,7 +838,7 @@ or connection policy. This example enforces TLS at the PostgreSQL access-policy 
 cluster when its CR is deleted.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-dedicated
@@ -764,7 +848,7 @@ spec:
     # Why: production dedicated workloads need a replica for HA.
     instances: 3
     storage: 200Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "4"
@@ -779,17 +863,24 @@ spec:
   cnpg:
     primaryUpdateMethod: switchover
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: orders-postgres
   namespace: orders
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: postgresql-dedicated
   # Why: preserve the independently managed cluster if this CR is removed.
   clusterDeletionPolicy: Retain
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: orders-db
@@ -816,7 +907,7 @@ enable or disable the inherited pooler endpoints. This complete class creates on
 pooler, which is appropriate when replicas are reserved for HA rather than application reads.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-pooler-transaction
@@ -826,7 +917,7 @@ spec:
     # Why: pooler replicas and a switchover policy need database replicas.
     instances: 3
     storage: 100Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "2"

@@ -21,16 +21,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	mon "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/custom_metrics"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
-	reconciliationTypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 	usecases "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases"
+	tlsport "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/tls"
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	monitoring "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -49,27 +53,95 @@ import (
 type CustomMetricsFactory func(provisioner string, target monitoring.Target) (*mon.Model, error)
 
 func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.Request, newRoleSweeper ports.NewRoleSweeperFunc, backupBackend BackupBackend, customMetricsFactory CustomMetricsFactory, recoveryBackend RecoveryBackend) (ctrl.Result, error) {
-	c := rc.Client
-	logger := logging.FromContext(ctx).With("func", "PostgresClusterService")
-	logger.DebugContext(ctx, "reconciling PostgresCluster")
-
-	var postgresSecretName string
-
-	// 1. Fetch the PostgresCluster instance, stop if not found.
-	postgresCluster := &enterprisev4.PostgresCluster{}
-	if err := c.Get(ctx, req.NamespacedName, postgresCluster); err != nil {
+	if rc == nil || rc.Client == nil || rc.APIReader == nil {
+		return ctrl.Result{}, fmt.Errorf("PostgresCluster reconciliation requires a client and uncached API reader")
+	}
+	parent := new(platformv1alpha1.PostgresCluster)
+	// A cached parent may predate a consumed switchover gate and select ordinary
+	// reconciliation, where class or credential failures can prevent recovery.
+	// Read current ownership first; refreshCutoverParent only observes runtime
+	// writes after the recovery path has already been selected.
+	if err := rc.APIReader.Get(ctx, req.NamespacedName, parent); err != nil {
 		if apierrors.IsNotFound(err) {
-			logger.InfoContext(ctx, "PostgresCluster deleted, skipping reconciliation")
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, fmt.Errorf("failed to fetch PostgresCluster: %w", err)
+		return ctrl.Result{}, fmt.Errorf("reading current PostgresCluster: %w", err)
 	}
-	if postgresCluster.Status.Resources == nil {
-		postgresCluster.Status.Resources = &enterprisev4.PostgresClusterResources{}
+	ctx = logging.WithLogger(ctx, logging.FromContext(ctx).With("func", "PostgresClusterService", "postgresCluster", parent.Name))
+	if parent.DeletionTimestamp != nil {
+		return handleFinalizer(ctx, rc, parent, backupBackend)
 	}
+	// Mode ownership comes from durable protocol state, not component blocking.
+	stage := cutoverStage(parent)
+	latest := mvutypes.LatestAttempt(parent.Status.PostgresMajorUpgradeStatus)
+	pendingCancellation := latest != nil && mvutypes.BlueGreenCancellationPending(&parent.Spec, *latest)
+	if parent.DeletionTimestamp == nil && (stage.OwnsRecovery() || pendingCancellation) {
+		class := new(platformv1alpha1.PostgresClusterClass)
+		configErr := rc.APIReader.Get(ctx, client.ObjectKey{Name: parent.Spec.Class}, class)
+		var merged *MergedConfig
+		if configErr == nil {
+			merged = GetMergedConfig(class, parent)
+		} else {
+			logging.FromContext(ctx).WarnContext(ctx, "class unavailable during mandatory cutover recovery", "error", configErr)
+		}
+		return reconcileCutoverHandoff(ctx, rc, parent, stage, class, merged, configErr, newRoleSweeper, customMetricsFactory)
+	}
+	if parent.DeletionTimestamp == nil && mvutypes.ClusterCleanupPending(parent) {
+		result, cleanupErr := reconcileEnvironmentCleanup(ctx, rc, parent)
+		if err := refreshCutoverParent(ctx, rc.APIReader, parent); err != nil {
+			return result, errors.Join(cleanupErr, err)
+		}
+		ordinary := *rc
+		if rc.UseCaseRegistryProvider != nil {
+			ordinary.UseCaseRegistryProvider = func(key types.NamespacedName, cluster *platformv1alpha1.PostgresCluster, config *MergedConfig) map[string]usecases.Factory {
+				registry := maps.Clone(rc.UseCaseRegistryProvider(key, cluster, config))
+				delete(registry, mvutypes.UseCaseName)
+				return registry
+			}
+		}
+		ordinaryResult, ordinaryErr := reconcileOrdinaryCluster(ctx, &ordinary, parent, newRoleSweeper, backupBackend, customMetricsFactory, recoveryBackend)
+		return soonerRequeue(result, ordinaryResult), errors.Join(cleanupErr, ordinaryErr)
+	}
+	return reconcileOrdinaryCluster(ctx, rc, parent, newRoleSweeper, backupBackend, customMetricsFactory, recoveryBackend)
+}
 
-	logger = logger.With("postgresCluster", postgresCluster.Name)
-	ctx = logging.WithLogger(ctx, logger)
+func reconcileEnvironmentCleanup(ctx context.Context, rc *ReconcileContext, parent *platformv1alpha1.PostgresCluster) (ctrl.Result, error) {
+	if rc.UseCaseRegistryProvider == nil {
+		return ctrl.Result{}, fmt.Errorf("retirement requires its use case registry")
+	}
+	factory := rc.UseCaseRegistryProvider(client.ObjectKeyFromObject(parent), parent, nil)[mvutypes.UseCaseName]
+	if factory == nil {
+		return ctrl.Result{}, fmt.Errorf("retirement use case is unavailable")
+	}
+	runtime, err := factory()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if runtime == nil {
+		return ctrl.Result{}, fmt.Errorf("retirement runtime is unavailable")
+	}
+	if err := runtime.Prerequisites(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
+	active, err := runtime.Schedule(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !active {
+		return ctrl.Result{}, fmt.Errorf("pending retirement was not scheduled")
+	}
+	report, err := runtime.Act(ctx)
+	return soonerRequeue(resultFromUseCaseReport(&report), ctrl.Result{RequeueAfter: time.Second}), err
+}
+
+func reconcileOrdinaryCluster(ctx context.Context, rc *ReconcileContext, postgresCluster *platformv1alpha1.PostgresCluster, newRoleSweeper ports.NewRoleSweeperFunc, backupBackend BackupBackend, customMetricsFactory CustomMetricsFactory, recoveryBackend RecoveryBackend) (ctrl.Result, error) {
+	c := rc.Client
+	logger := logging.FromContext(ctx)
+	var postgresSecretName string
+	authority, err := rc.resolveClusterCard(postgresCluster)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("resolving authoritative CNPG environment: %w", err)
+	}
 
 	currentPhase := func() string {
 		if postgresCluster.Status.Phase == nil {
@@ -86,7 +158,7 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		rc.emitClusterPhaseTransition(postgresCluster, oldPhase, currentPhase(), reason, message)
 		return nil
 	}
-	updateComponentHealthStatus := func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+	updateComponentHealthStatus := func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 		oldPhase := currentPhase()
 		if err := setStatusFromHealth(ctx, c, rc.Metrics, postgresCluster, before, health); err != nil {
 			return err
@@ -94,38 +166,21 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		rc.emitClusterPhaseTransition(postgresCluster, oldPhase, currentPhase(), health.Reason, health.Message)
 		return nil
 	}
-	updatePhaseStatus := func(phase reconcileClusterPhases) error {
-		oldPhase := currentPhase()
-		readinessDuration, completedReadinessCycle, err := setPhaseStatus(ctx, c, postgresCluster, phase)
-		if err != nil {
-			return err
+	initializePendingPhase := func() (bool, error) {
+		if postgresCluster.Status.Phase != nil {
+			return false, nil
 		}
-		if completedReadinessCycle && rc.Metrics != nil {
-			rc.Metrics.ObserveProvisioningDuration(
-				ports.ControllerCluster,
-				readinessDuration,
-			)
-		}
-		rc.emitClusterPhaseTransition(postgresCluster, oldPhase, currentPhase(), "", "")
-		return nil
+		return true, advanceClusterPhase(ctx, rc, postgresCluster, pendingClusterPhase)
 	}
 
-	// Finalizer handling must come before any other processing.
-	if err := handleFinalizer(ctx, rc, postgresCluster); err != nil {
-		if apierrors.IsNotFound(err) {
-			logger.InfoContext(ctx, "PostgresCluster already deleted, skipping finalizer update")
-			return ctrl.Result{}, nil
-		}
-		rc.emitWarning(postgresCluster, EventCleanupFailed, fmt.Sprintf("cleanup failed for PostgresCluster %s — check operator logs", postgresCluster.Name))
-		statusErr := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterDeleteFailed,
-			fmt.Sprintf("Failed to delete resources during cleanup: %v", err), failedClusterPhase)
-		return ctrl.Result{}, errors.Join(fmt.Errorf("failed to handle finalizer: %w", err), statusErr)
-	}
-	if postgresCluster.GetDeletionTimestamp() != nil {
-		logger.InfoContext(ctx, "deletion cleanup complete, finalizer removed")
-		return ctrl.Result{}, nil
+	if err := validateAuthoritativeCNPGEnvironment(ctx, c, authority); err != nil {
+		rc.emitWarning(postgresCluster, EventClusterCreateFailed, fmt.Sprintf("authoritative CNPG environment is invalid for PostgresCluster %s — check operator logs", postgresCluster.Name))
+		statusErr := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterGetFailed,
+			fmt.Sprintf("Failed to validate authoritative CNPG environment: %v", err), failedClusterPhase)
+		return ctrl.Result{}, errors.Join(fmt.Errorf("validating authoritative CNPG environment: %w", err), statusErr)
 	}
 
+	finalizerAdded := false
 	// Add finalizer if not present.
 	if !controllerutil.ContainsFinalizer(postgresCluster, PostgresClusterFinalizerName) {
 		controllerutil.AddFinalizer(postgresCluster, PostgresClusterFinalizerName)
@@ -133,11 +188,33 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 			return ctrl.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 		}
 		logger.InfoContext(ctx, "finalizer added")
+		finalizerAdded = true
+	}
+
+	// A status-only update does not re-enqueue this resource, so initialize the
+	// observable phase and explicitly schedule the normal reconciliation path.
+	initialized, err := initializePendingPhase()
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			logger.WarnContext(ctx, "conflict initializing PostgresCluster phase, will requeue")
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("failed to initialize PostgresCluster phase: %w", err)
+	}
+	if initialized {
+		logger.InfoContext(ctx, "initialized PostgresCluster phase", "phase", pendingClusterPhase)
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if finalizerAdded {
 		return ctrl.Result{}, nil
 	}
 
+	if postgresCluster.Status.Resources == nil {
+		postgresCluster.Status.Resources = &platformv1alpha1.PostgresClusterResources{}
+	}
+
 	// Load the referenced PostgresClusterClass.
-	clusterClass := &enterprisev4.PostgresClusterClass{}
+	clusterClass := &platformv1alpha1.PostgresClusterClass{}
 	if err := c.Get(ctx, client.ObjectKey{Name: postgresCluster.Spec.Class}, clusterClass); err != nil {
 		rc.emitWarning(postgresCluster, EventClusterClassNotFound, fmt.Sprintf("ClusterClass %s not found for PostgresCluster %s", postgresCluster.Spec.Class, postgresCluster.Name))
 		statusErr := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterClassNotFound,
@@ -145,11 +222,14 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		return ctrl.Result{}, errors.Join(fmt.Errorf("failed to fetch PostgresClusterClass %s: %w", postgresCluster.Spec.Class, err), statusErr)
 	}
 
+	if rc.EnvironmentNamer == nil {
+		return ctrl.Result{}, fmt.Errorf("environment namer is required")
+	}
 	customMetricsModel, err := customMetricsFactory(clusterClass.Spec.Provisioner, monitoring.Target{
 		Namespace:    postgresCluster.Namespace,
 		FeatureName:  postgresCluster.Name,
 		FeatureUID:   string(postgresCluster.UID),
-		ProviderName: postgresCluster.Name,
+		ProviderName: rc.EnvironmentNamer.AuthoritativeEnvironmentName(postgresCluster.Name, authority),
 	})
 	if err != nil {
 		rc.emitWarning(postgresCluster, EventConfigMergeFailed, fmt.Sprintf("unsupported provisioner for PostgresCluster %s — check operator logs", postgresCluster.Name))
@@ -189,10 +269,11 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		logger.InfoContext(ctx, "superuser secret name derived", "name", postgresSecretName)
 	}
 
-	contracts := &reconcileContracts{}
+	contracts := &reconcileContracts{Authority: authority, EnvironmentNamer: rc.EnvironmentNamer}
 	components := []component{
 		newSecretModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, postgresSecretName, contracts),
-		newObjectStoreModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, mergedConfig),
+		newObjectStoreModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, mergedConfig, contracts),
+		newServerTLSModel(rc.ServerTLSManager, rc, updateComponentHealthStatus, postgresCluster, clusterClass, mergedConfig, contracts),
 		newClusterModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, clusterClass, mergedConfig, contracts),
 		newCustomMetricsModel(customMetricsModel, rc, updateComponentHealthStatus, postgresCluster, contracts),
 		newManagedRolesModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, contracts, newRoleSweeper),
@@ -200,53 +281,39 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 		newBackupModel(backupBackend, rc, updateComponentHealthStatus, postgresCluster, mergedConfig, contracts),
 		newConfigMapModel(c, rc.Scheme, rc, updateComponentHealthStatus, postgresCluster, contracts),
 	}
-	if err := validateComponentOrder(components); err != nil {
+	if err := validateComponentOrder(components, []contractKey{contractAuthority, contractEnvironmentNamer}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("invalid component wiring: %w", err)
 	}
 
-	useCaseReconciler := newUseCaseReconciler(rc, req.NamespacedName, postgresCluster, mergedConfig)
+	useCaseReconciler := newUseCaseReconciler(rc, client.ObjectKeyFromObject(postgresCluster), postgresCluster, mergedConfig)
 	if useCaseReconciler != nil {
-		// Prerequisites are checked inside Schedule: a use case whose prereqs
-		// are unmet is silently deferred — it does not block components and
-		// does not Act this pass.
 		if err := useCaseReconciler.Schedule(ctx); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	blocked := blockedComponents(useCaseReconciler)
+	result, err := reconcileOrdinaryWork(ctx, rc, postgresCluster, useCaseReconciler, components)
+	if err == nil && useCaseReconciler.HasDeferredPrerequisites() {
+		result = soonerRequeue(result, ctrl.Result{RequeueAfter: retryDelay})
+	}
+	return result, err
+}
+
+func reconcileOrdinaryWork(ctx context.Context, rc *ReconcileContext, parent *platformv1alpha1.PostgresCluster, reconciler *usecases.Reconciler, components []component) (ctrl.Result, error) {
+	blocked := blockedComponents(reconciler)
 	if len(blocked) > 0 {
-		if err := startReadinessCycle(ctx, c, postgresCluster); err != nil {
+		if err := startReadinessCycle(ctx, rc.Client, parent); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-
-	result, err := runComponents(ctx, logger, components, blocked)
-	if err != nil {
+	result, err := runComponents(ctx, logging.FromContext(ctx), components, blocked)
+	if err != nil || result != (ctrl.Result{}) {
 		return result, err
 	}
-	if result != (ctrl.Result{}) {
-		return result, nil
+	report, err := reconcileUseCases(ctx, reconciler)
+	if report != nil || err != nil {
+		return resultFromUseCaseReport(report), err
 	}
-
-	useCaseReport, useCaseErr := reconcileUseCases(ctx, useCaseReconciler)
-	if useCaseReport != nil || useCaseErr != nil {
-		if useCaseErr != nil {
-			logger.ErrorContext(ctx, "use case reconciliation failed",
-				"error", useCaseErr,
-				"name", useCaseReport.Name,
-				"reason", useCaseReport.Reason,
-				"phase", useCaseReport.Phase)
-		} else {
-			logger.InfoContext(ctx, "use case reconciled",
-				"name", useCaseReport.Name,
-				"reason", useCaseReport.Reason,
-				"phase", useCaseReport.Phase)
-		}
-		return resultFromUseCaseReport(useCaseReport), useCaseErr
-	}
-
-	logger.DebugContext(ctx, "reconciliation complete")
-	if err := updatePhaseStatus(readyClusterPhase); err != nil {
+	if err := advanceClusterPhase(ctx, rc, parent, readyClusterPhase); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -255,11 +322,27 @@ func PostgresClusterService(ctx context.Context, rc *ReconcileContext, req ctrl.
 	return ctrl.Result{}, nil
 }
 
-func newUseCaseReconciler(rc *ReconcileContext, key types.NamespacedName, cluster *enterprisev4.PostgresCluster, mergedConfig *MergedConfig) *usecases.Reconciler {
+func advanceClusterPhase(ctx context.Context, rc *ReconcileContext, parent *platformv1alpha1.PostgresCluster, phase reconcileClusterPhases) error {
+	oldPhase := ""
+	if parent.Status.Phase != nil {
+		oldPhase = *parent.Status.Phase
+	}
+	duration, completed, err := setPhaseStatus(ctx, rc.Client, parent, phase)
+	if err != nil {
+		return err
+	}
+	if completed && rc.Metrics != nil {
+		rc.Metrics.ObserveProvisioningDuration(ports.ControllerCluster, duration)
+	}
+	rc.emitClusterPhaseTransition(parent, oldPhase, string(phase), "", "")
+	return nil
+}
+
+func newUseCaseReconciler(rc *ReconcileContext, key types.NamespacedName, cluster *platformv1alpha1.PostgresCluster, mergedConfig *MergedConfig) *usecases.Reconciler {
 	if rc == nil || rc.UseCaseRegistryProvider == nil {
 		return nil
 	}
-	var spec *enterprisev4.PostgresClusterSpec
+	var spec *platformv1alpha1.PostgresClusterSpec
 	if cluster != nil {
 		spec = &cluster.Spec
 	}
@@ -273,14 +356,14 @@ func blockedComponents(reconciler *usecases.Reconciler) map[string]struct{} {
 	return reconciler.BlocksComponents()
 }
 
-func reconcileUseCases(ctx context.Context, reconciler *usecases.Reconciler) (*reconciliationTypes.Report, error) {
+func reconcileUseCases(ctx context.Context, reconciler *usecases.Reconciler) (*reconciliationtypes.Report, error) {
 	if reconciler == nil {
 		return nil, nil
 	}
 	return reconciler.Reconcile(ctx)
 }
 
-func resultFromUseCaseReport(report *reconciliationTypes.Report) ctrl.Result {
+func resultFromUseCaseReport(report *reconciliationtypes.Report) ctrl.Result {
 	if report == nil || !report.Retry {
 		return ctrl.Result{}
 	}
@@ -290,7 +373,7 @@ func resultFromUseCaseReport(report *reconciliationTypes.Report) ctrl.Result {
 	return ctrl.Result{Requeue: true}
 }
 
-func writeComponentStatus(updateStatus healthStatusUpdater, before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+func writeComponentStatus(updateStatus healthStatusUpdater, before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 	if updateStatus == nil {
 		return nil
 	}
@@ -342,7 +425,7 @@ func runComponents(ctx context.Context, logger *slog.Logger, components []compon
 
 // types/dto candidate
 type componentHealth struct {
-	State     pgcConstants.State
+	State     pgcconstants.State
 	Condition conditionTypes
 	// Allows degraded optional features without failing cluster readiness.
 	ConditionStatus *metav1.ConditionStatus
@@ -358,13 +441,13 @@ type componentHealth struct {
 // phase to Ready — that is the responsibility of the top-level reconciler once all
 // components have converged (via updatePhaseStatus at the end of Reconcile).
 func newReadyHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
-	return componentHealth{Condition: cond, State: pgcConstants.Ready, Reason: reason, Message: msg}
+	return componentHealth{Condition: cond, State: pgcconstants.Ready, Reason: reason, Message: msg}
 }
 
 // newFailedHealth marks a component that hit a terminal error it cannot recover from
 // on its own — operator intervention or a spec change is required.
 func newFailedHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
-	return componentHealth{Condition: cond, State: pgcConstants.Failed, Reason: reason, Message: msg, Phase: failedClusterPhase}
+	return componentHealth{Condition: cond, State: pgcconstants.Failed, Reason: reason, Message: msg, Phase: failedClusterPhase}
 }
 
 func newDegradedHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
@@ -372,7 +455,7 @@ func newDegradedHealth(cond conditionTypes, reason conditionReasons, msg string)
 	return componentHealth{
 		Condition:       cond,
 		ConditionStatus: &status,
-		State:           pgcConstants.Ready,
+		State:           pgcconstants.Ready,
 		Reason:          reason,
 		Message:         msg,
 	}
@@ -381,20 +464,20 @@ func newDegradedHealth(cond conditionTypes, reason conditionReasons, msg string)
 // newPendingHealth marks a component that is blocked waiting for an upstream object
 // to be created. The cluster stays at Pending and is requeued until the dependency appears.
 func newPendingHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
-	return componentHealth{Condition: cond, State: pgcConstants.Pending, Reason: reason, Message: msg, Phase: pendingClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
+	return componentHealth{Condition: cond, State: pgcconstants.Pending, Reason: reason, Message: msg, Phase: pendingClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
 }
 
 // newProvisioningHealth marks a component whose upstream object exists but has not
 // reached its desired state yet — e.g. a CNPG cluster that is still initialising replicas.
 func newProvisioningHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
-	return componentHealth{Condition: cond, State: pgcConstants.Provisioning, Reason: reason, Message: msg, Phase: provisioningClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
+	return componentHealth{Condition: cond, State: pgcconstants.Provisioning, Reason: reason, Message: msg, Phase: provisioningClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
 }
 
 // newConfiguringHealth marks a component whose upstream resource is healthy but is
 // actively applying a change — e.g. a switchover, rolling restart, or config rollout.
 // The cluster is operational but not yet settled; requeued until the change completes.
 func newConfiguringHealth(cond conditionTypes, reason conditionReasons, msg string) componentHealth {
-	return componentHealth{Condition: cond, State: pgcConstants.Configuring, Reason: reason, Message: msg, Phase: configuringClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
+	return componentHealth{Condition: cond, State: pgcconstants.Configuring, Reason: reason, Message: msg, Phase: configuringClusterPhase, Result: ctrl.Result{RequeueAfter: retryDelay}}
 }
 
 type component interface {
@@ -406,7 +489,7 @@ type component interface {
 	Provides() []contractKey
 }
 
-type healthStatusUpdater func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error
+type healthStatusUpdater func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error
 
 // classifyReconcileErr inspects reconcileErr and returns the appropriate componentHealth
 // and error for the two sentinel cases every Observe method must handle before doing its
@@ -444,11 +527,11 @@ type poolerEmitter interface {
 	emitPoolerCreationTransition(obj client.Object, conditions []metav1.Condition)
 }
 
-func isIntermediateState(state pgcConstants.State) bool {
+func isIntermediateState(state pgcconstants.State) bool {
 	switch state {
-	case pgcConstants.Pending,
-		pgcConstants.Provisioning,
-		pgcConstants.Configuring:
+	case pgcconstants.Pending,
+		pgcconstants.Provisioning,
+		pgcconstants.Configuring:
 		return true
 	default:
 		return false
@@ -458,10 +541,11 @@ func isIntermediateState(state pgcConstants.State) bool {
 // setStatus sets the phase, condition and persists the status.
 // It skips the API write when the resulting status is identical to the current
 // state, avoiding unnecessary etcd churn and ResourceVersion bumps on stable clusters.
-func setStatus(ctx context.Context, c client.Client, metrics ports.Recorder, cluster *enterprisev4.PostgresCluster, before *enterprisev4.PostgresClusterStatus, condType conditionTypes, status metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileClusterPhases) error {
+func setStatus(ctx context.Context, c client.Client, metrics ports.Recorder, cluster *platformv1alpha1.PostgresCluster, before *platformv1alpha1.PostgresClusterStatus, condType conditionTypes, status metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileClusterPhases) error {
 	if phase != "" {
 		p := string(phase)
 		cluster.Status.Phase = &p
+		applyReadyCondition(cluster, phase, status, reason, message)
 	}
 	cluster.Status.ObservedGeneration = &cluster.Generation
 	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
@@ -487,9 +571,30 @@ func setStatus(ctx context.Context, c client.Client, metrics ports.Recorder, clu
 	return nil
 }
 
-func setStatusFromHealth(ctx context.Context, c client.Client, metrics ports.Recorder, cluster *enterprisev4.PostgresCluster, before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+// applyReadyCondition derives the aggregate Ready condition from the phase this write is
+// transitioning to. setStatus's non-ready-phase calls always pair with ConditionFalse by
+// construction (see newFailedHealth/newPendingHealth/newProvisioningHealth/newConfiguringHealth),
+// so — unlike the database package — forwarding the triggering reason/message verbatim is safe here.
+func applyReadyCondition(cluster *platformv1alpha1.PostgresCluster, phase reconcileClusterPhases, status metav1.ConditionStatus, reason conditionReasons, message string) {
+	readyStatus, readyReason, readyMessage := metav1.ConditionFalse, reason, message
+	switch {
+	case phase == readyClusterPhase:
+		readyStatus, readyReason, readyMessage = metav1.ConditionTrue, reasonClusterReady, "All PostgresCluster components are ready"
+	case status != metav1.ConditionFalse:
+		readyReason, readyMessage = conditionReasons(phase), fmt.Sprintf("PostgresCluster is in phase %s", phase)
+	}
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type:               string(readyCondition),
+		Status:             readyStatus,
+		Reason:             string(readyReason),
+		Message:            readyMessage,
+		ObservedGeneration: cluster.Generation,
+	})
+}
+
+func setStatusFromHealth(ctx context.Context, c client.Client, metrics ports.Recorder, cluster *platformv1alpha1.PostgresCluster, before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 	conditionStatus := metav1.ConditionFalse
-	if health.State == pgcConstants.Ready {
+	if health.State == pgcconstants.Ready {
 		conditionStatus = metav1.ConditionTrue
 	}
 	if health.ConditionStatus != nil {
@@ -501,7 +606,7 @@ func setStatusFromHealth(ctx context.Context, c client.Client, metrics ports.Rec
 // beginReadinessCycle persists the start of a single time-to-Ready cycle. Initial
 // provisioning starts at creation. Later cycles start when a persisted Ready
 // cluster becomes non-Ready, or when a new generation resumes a failed cycle.
-func beginReadinessCycle(cluster *enterprisev4.PostgresCluster, before *enterprisev4.PostgresClusterStatus, phase reconcileClusterPhases) {
+func beginReadinessCycle(cluster *platformv1alpha1.PostgresCluster, before *platformv1alpha1.PostgresClusterStatus, phase reconcileClusterPhases) {
 	if phase == "" || phase == readyClusterPhase || cluster.Status.LastTransitionTime != nil {
 		return
 	}
@@ -522,7 +627,7 @@ func beginReadinessCycle(cluster *enterprisev4.PostgresCluster, before *enterpri
 
 // startReadinessCycle records a readiness cycle when an active use case blocks
 // normal component reconciliation before a non-Ready status can be written.
-func startReadinessCycle(ctx context.Context, c client.Client, cluster *enterprisev4.PostgresCluster) error {
+func startReadinessCycle(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster) error {
 	before := cluster.Status.DeepCopy()
 	beginReadinessCycle(cluster, before, provisioningClusterPhase)
 	if equality.Semantic.DeepEqual(*before, cluster.Status) {
@@ -536,10 +641,12 @@ func startReadinessCycle(ctx context.Context, c client.Client, cluster *enterpri
 
 // setPhaseStatus persists a final phase and returns the duration only when that
 // successful write completes an active time-to-Ready cycle.
-func setPhaseStatus(ctx context.Context, c client.Client, cluster *enterprisev4.PostgresCluster, phase reconcileClusterPhases) (float64, bool, error) {
+func setPhaseStatus(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster, phase reconcileClusterPhases) (float64, bool, error) {
 	before := cluster.Status.DeepCopy()
 	p := string(phase)
 	cluster.Status.Phase = &p
+	beginReadinessCycle(cluster, before, phase)
+	applyReadyCondition(cluster, phase, metav1.ConditionTrue, "", "")
 	completedReadinessCycle := phase == readyClusterPhase && cluster.Status.LastTransitionTime != nil
 	var lastTransitionTime time.Time
 	if completedReadinessCycle {
@@ -572,56 +679,78 @@ func deleteCNPGCluster(ctx context.Context, c client.Client, cnpgCluster *cnpgv1
 	return nil
 }
 
-// handleFinalizer processes deletion cleanup: removes poolers, then deletes or orphans the CNPG Cluster
-// based on ClusterDeletionPolicy, then removes the finalizer.
-func handleFinalizer(ctx context.Context, rc *ReconcileContext, cluster *enterprisev4.PostgresCluster) error {
+// finalizeManagedEnvironments applies the conventional environment plan.
+func finalizeManagedEnvironments(ctx context.Context, rc *ReconcileContext, cluster *platformv1alpha1.PostgresCluster, authority identitytypes.ClusterCard, backupBackend BackupBackend) error {
 	c := rc.Client
 	scheme := rc.Scheme
-	logger := logging.FromContext(ctx).With("func", "handleFinalizer")
-	if cluster.GetDeletionTimestamp() == nil {
-		logger.InfoContext(ctx, "PostgresCluster not marked for deletion, skipping finalizer logic")
-		return nil
+	logger := logging.FromContext(ctx)
+	if rc.EnvironmentNamer == nil {
+		return fmt.Errorf("environment namer is required")
 	}
-	if !controllerutil.ContainsFinalizer(cluster, PostgresClusterFinalizerName) {
-		logger.InfoContext(ctx, "finalizer not present on PostgresCluster, skipping finalizer logic")
-		return nil
-	}
-
-	cnpgCluster := &cnpgv1.Cluster{}
-	err := c.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, cnpgCluster)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			cnpgCluster = nil
-			logger.InfoContext(ctx, "CNPG cluster not found during cleanup")
-		} else {
-			return fmt.Errorf("fetching CNPG cluster: %w", err)
-		}
-	}
-	logger.InfoContext(ctx, "finalizer cleanup started")
 
 	policy := ""
 	if cluster.Spec.ClusterDeletionPolicy != nil {
 		policy = *cluster.Spec.ClusterDeletionPolicy
 	}
+	if policy == clusterDeletionPolicyRetain {
+		if err := requireSafeRetainFinalization(cluster); err != nil {
+			return err
+		}
+	}
+	planned, err := finalizationPlan(policy, authority)
+	if err != nil {
+		return err
+	}
 
-	if err := deleteConnectionPoolers(ctx, c, cluster); err != nil {
-		return fmt.Errorf("deleting connection poolers: %w", err)
+	cnpgClusters, err := managedCNPGClusters(ctx, c, cluster, authority)
+	if err != nil {
+		return fmt.Errorf("fetching CNPG clusters: %w", err)
+	}
+	logger.InfoContext(ctx, "finalizer cleanup started")
+	observed := make(map[string]*cnpgv1.Cluster, len(cnpgClusters))
+	for _, cnpgCluster := range cnpgClusters {
+		observed[cnpgCluster.Name] = cnpgCluster
+	}
+
+	for _, action := range planned {
+		environment := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{
+			Name:      action.Environment.Identity.Name,
+			Namespace: action.Environment.Identity.Namespace,
+		}}
+		if err := deleteConnectionPoolersForEnvironment(ctx, c, cluster, environment, rc.EnvironmentNamer); err != nil {
+			return fmt.Errorf("deleting connection poolers for environment %q: %w", environment.Name, err)
+		}
+		if err := deleteScheduledBackupsForEnvironment(ctx, backupBackend, cluster, environment.Name); err != nil {
+			return fmt.Errorf("deleting scheduled backups for environment %q: %w", environment.Name, err)
+		}
 	}
 
 	switch policy {
 	case clusterDeletionPolicyDelete:
 		logger.InfoContext(ctx, "ClusterDeletionPolicy 'Delete', CNPG Cluster deletion started")
-		if cnpgCluster != nil {
+		for _, action := range planned {
+			if action.Action != finalizationActionDelete {
+				return fmt.Errorf("unexpected finalization action %q for environment %q", action.Action, action.Environment.Identity.Name)
+			}
+			cnpgCluster := observed[action.Environment.Identity.Name]
 			if err := deleteCNPGCluster(ctx, c, cnpgCluster); err != nil {
 				return fmt.Errorf("deleting CNPG Cluster: %w", err)
 			}
-		} else {
+		}
+		if len(cnpgClusters) == 0 {
 			logger.InfoContext(ctx, "CNPG Cluster not found, skipping deletion")
 		}
 
 	case clusterDeletionPolicyRetain:
 		logger.InfoContext(ctx, "ClusterDeletionPolicy 'Retain', orphaning CNPG Cluster")
-		if cnpgCluster != nil {
+		for _, action := range planned {
+			if action.Action != finalizationActionRetain {
+				return fmt.Errorf("unexpected finalization action %q for environment %q", action.Action, action.Environment.Identity.Name)
+			}
+			cnpgCluster := observed[action.Environment.Identity.Name]
+			if cnpgCluster == nil {
+				continue
+			}
 			originalCNPG := cnpgCluster.DeepCopy()
 			refRemoved, err := removeOwnerRef(scheme, cluster, cnpgCluster)
 			if err != nil {
@@ -636,7 +765,7 @@ func handleFinalizer(ctx context.Context, rc *ReconcileContext, cluster *enterpr
 			// archiver, or — if the ObjectStore lingers — S3 growing unbounded with no owner to
 			// reclaim it). This mirrors the volume-snapshot survivor, which retains its dormant
 			// backup config but runs no active archiver. Existing S3 backups are untouched.
-			if removeBarmanWALArchiverPlugin(cnpgCluster) {
+			if RemoveBarmanWALArchiverPlugin(cnpgCluster) {
 				logger.InfoContext(ctx, "stripped barman-cloud WAL archiver plugin from retained CNPG Cluster")
 			}
 			if err := patchObject(ctx, c, originalCNPG, cnpgCluster, "CNPGCluster"); err != nil {
@@ -669,20 +798,48 @@ func handleFinalizer(ctx context.Context, rc *ReconcileContext, cluster *enterpr
 			}
 		}
 
-	default:
-		return fmt.Errorf("unknown ClusterDeletionPolicy %q: must be %q or %q", policy, clusterDeletionPolicyDelete, clusterDeletionPolicyRetain)
 	}
 
-	controllerutil.RemoveFinalizer(cluster, PostgresClusterFinalizerName)
-	if err := c.Update(ctx, cluster); err != nil {
-		if apierrors.IsNotFound(err) {
-			logger.InfoContext(ctx, "PostgresCluster already deleted, skipping finalizer update")
-			return nil
+	// The class supplies the TLS cleanup policy. Its lifecycle is not currently
+	// coupled to PostgresCluster; if it has already been removed, TLS cleanup is
+	// skipped and the finalizer continues. CPI-2233 tracks durable finalization
+	// metadata for that case.
+	if rc.ServerTLSManager != nil {
+		class := &platformv1alpha1.PostgresClusterClass{}
+		if err := c.Get(ctx, client.ObjectKey{Name: cluster.Spec.Class}, class); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("fetching PostgresClusterClass for TLS cleanup: %w", err)
+		} else if err == nil {
+			certificates := certificateConfigForClass(class)
+			if certificates != nil && certificates.Mode != nil && *certificates.Mode == platformv1alpha1.PostgresCertificateModeCertManager {
+				request := tlsport.FinalizeRequest{
+					Identity: serverTLSIdentity(cluster),
+					Retain:   policy == clusterDeletionPolicyRetain,
+				}
+				if !request.Retain && resolvedServerTLSRetentionPolicy(certificates) == platformv1alpha1.PostgresCertificateRetentionPolicyDelete {
+					request.DeleteCASecret = true
+				}
+				if err := rc.ServerTLSManager.Finalize(ctx, request); err != nil {
+					return fmt.Errorf("finalizing server TLS resources: %w", err)
+				}
+			}
 		}
-		return fmt.Errorf("removing finalizer: %w", err)
 	}
-	rc.emitNormal(cluster, EventCleanupComplete, fmt.Sprintf("cleanup complete for PostgresCluster %s (policy: %s)", cluster.Name, policy))
-	logger.InfoContext(ctx, "finalizer removed, cleanup complete")
+
+	return nil
+}
+
+// deleteScheduledBackupsForEnvironment removes both operator-owned backup
+// schedules for one environment. The backend applies the logical-cluster
+// ownership guard, so a same-named foreign schedule is preserved.
+func deleteScheduledBackupsForEnvironment(ctx context.Context, backend BackupBackend, cluster *platformv1alpha1.PostgresCluster, environmentName string) error {
+	if backend == nil {
+		return fmt.Errorf("backup backend is required")
+	}
+	for _, name := range []string{scheduledBackupName(environmentName), objectStoreBackupName(environmentName)} {
+		if _, err := backend.DeleteScheduled(ctx, cluster, name, cluster.Namespace); err != nil {
+			return fmt.Errorf("deleting ScheduledBackup %q: %w", name, err)
+		}
+	}
 	return nil
 }
 
@@ -700,11 +857,11 @@ func removeOwnerRef(scheme *runtime.Scheme, owner, obj client.Object) (bool, err
 	return true, nil
 }
 
-// removeBarmanWALArchiverPlugin drops the operator-managed barman-cloud plugin entry from the
+// RemoveBarmanWALArchiverPlugin drops the operator-managed barman-cloud plugin entry from the
 // CNPG cluster spec, leaving any plugins owned by other controllers/users intact. It returns
 // true if an entry was removed. Used when orphaning a cluster on Retain so the survivor stops
 // archiving WAL to an ObjectStore that is about to be garbage-collected.
-func removeBarmanWALArchiverPlugin(cnpgCluster *cnpgv1.Cluster) bool {
+func RemoveBarmanWALArchiverPlugin(cnpgCluster *cnpgv1.Cluster) bool {
 	filtered := cnpgCluster.Spec.Plugins[:0:0]
 	removed := false
 	for _, p := range cnpgCluster.Spec.Plugins {

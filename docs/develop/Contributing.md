@@ -8,6 +8,10 @@ nav_order: 1
 
 This document is the single source of truth on contributing towards this codebase. Feel free to browse the [open issues](https://github.com/splunk/splunk-operator/issues) and file new ones - all feedback is welcome!
 
+For implementation guidance on API design, package boundaries, reconciliation,
+testing, and validation, see the [SOK Code Contribution
+Guide](CodeContributionGuide).
+
 ## Prerequisites
 
 When contributing to this repository, first discuss the issue with a [repository maintainer](#maintainers) via GitHub issue, Slack message, or email.
@@ -212,16 +216,18 @@ If you need help, tag one of the active maintainers of this project in a post or
 ```
 # Active maintainers marked with (*)
 
-(*) Vivek Reddy
 (*) Raizel Lieberman
 (*) Patryk Wasielewski
 (*) Igor Grzankowski
 (*) Kasia Kozioł
 (*) Jakub Buczak
-(*) Qing Wang
 (*) Gabriel Mendoza
-(*) Minjie Qiu
-(*) Yuhan Yang
+(*) Don Ross
+(*) Anudeep Shetty
+(*) Bao-Nhi Vu
+(*) Toby Vestal
+(*) Venkata Jayanth Duppalapudi
+() Vivek Reddy
 () Sirish Mohan
 () Gaurav Gupta
 () Subba Gontla
@@ -232,5 +238,8 @@ If you need help, tag one of the active maintainers of this project in a post or
 () Ajeet Kumar
 () Jeff Rybczynski
 () Patrick Ogdin
+() Qing Wang
+() Minjie Qiu
+() Yuhan Yang
 
 ```

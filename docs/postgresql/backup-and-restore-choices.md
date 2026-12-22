@@ -4,6 +4,12 @@ parent: PostgreSQL
 nav_order: 0
 ---
 
+Image references below are template variables. Set them to approved complete
+`tag@sha256` references and render standalone YAML with `envsubst` before applying.
+See [image configuration](quickstart.md#3-create-a-postgresql-cluster) for the
+required numeric-leading PostgreSQL tags and same-namespace pull Secrets.
+
+
 # Backup and Restore Choices
 
 This page helps platform administrators choose a PostgreSQL backup method, configure the platform, and select a restore path. It covers the supported choices at a practical level. The detailed provider and recovery procedures are linked at the [end](#detailed-procedures).
@@ -83,7 +89,7 @@ For Barman object storage:
 The following class enables both backup methods. Remove the provider block that is not required.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: production
@@ -137,12 +143,19 @@ The schedule is standard five-field cron. The operator translates it for CNPG. W
 The cluster inherits `enabled` and `schedule` from its class when `spec.backup` is omitted:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: my-app-db
   namespace: team-alpha
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: production
 ```
 
@@ -173,12 +186,19 @@ Restore behavior is selected when creating a new `PostgresCluster` through `spec
 Use this when recovery to the snapshot point is sufficient:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: mydb-restored
   namespace: <namespace>
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: production
   bootstrapFrom:
     volumeSnapshot:
@@ -306,3 +326,4 @@ The restored cluster can have its own backup schedule and provider behavior afte
 - [Automated Backups via Volume Snapshots](backup-volume-snapshots.md)
 - [Automated Backups via Object Storage](backup-object-storage.md)
 - [Restoring a PostgresCluster](restore-from-volume-snapshot.md)
+- [Disaster Recovery Runbook](disaster-recovery.md)

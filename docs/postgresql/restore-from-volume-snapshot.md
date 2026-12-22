@@ -4,6 +4,12 @@ parent: PostgreSQL
 nav_order: 6
 ---
 
+Image references below are template variables. Set them to approved complete
+`tag@sha256` references and render standalone YAML with `envsubst` before applying.
+See [image configuration](quickstart.md#3-create-a-postgresql-cluster) for the
+required numeric-leading PostgreSQL tags and same-namespace pull Secrets.
+
+
 # Restoring a PostgresCluster
 
 This guide covers restoring a PostgreSQL cluster from a backup. It is intended for **users** who need to recover a `PostgresCluster`. Three restore modes are supported:
@@ -61,12 +67,19 @@ Choose a snapshot with `READYTOUSE = true`. Snapshot names follow the pattern `<
 Create a new `PostgresCluster` with `spec.bootstrapFrom.volumeSnapshot.storage` set to the snapshot name:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: mydb-restored
   namespace: <namespace>
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: <your-class>
   clusterDeletionPolicy: Delete
   bootstrapFrom:
@@ -139,7 +152,7 @@ This means: after a restore, no application role can authenticate until you expl
 Create a `PostgresDatabase` resource pointing at the restored cluster for each database your application uses:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: myapp-db-restored
@@ -216,12 +229,19 @@ PITR recovers the cluster to an arbitrary point **between** backups — a timest
 Combine a volume snapshot (the base backup) with a `walArchive` (the WAL source) and a `recoveryTarget`:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: mydb-restored
   namespace: <namespace>
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: <your-class>          # must define cnpg.backup.barmanObjectStore
   bootstrapFrom:
     volumeSnapshot:
@@ -298,12 +318,19 @@ For a snapshot-based restore of a large database with `instances > 1`, only the 
 When a base backup exists in object storage (not just WAL), you can restore entirely from the object store with no volume snapshot. Use the top-level `objectStorage` source:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: mydb-restored
   namespace: <namespace>
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: <your-class>          # must define cnpg.backup.barmanObjectStore
   bootstrapFrom:
     objectStorage:

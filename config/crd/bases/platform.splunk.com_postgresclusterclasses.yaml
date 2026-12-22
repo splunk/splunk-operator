@@ -65,6 +65,83 @@ spec:
                   Only used when Provisioner is "postgresql.cnpg.io"
                   These settings CANNOT be overridden in PostgresCluster CR (platform policy).
                 properties:
+                  affinity:
+                    description: |-
+                      Affinity configures database pod placement. Omission preserves the provider's
+                      existing placement; an explicit empty object applies anti-affinity defaults
+                      and clears the class-owned node selector and tolerations. Pooler pods use
+                      their independent provider defaults.
+                    properties:
+                      enablePodAntiAffinity:
+                        default: true
+                        description: EnablePodAntiAffinity separates database pods;
+                          defaults to true.
+                        type: boolean
+                      nodeSelector:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          NodeSelector restricts eligible nodes using Kubernetes label keys and values.
+                          An empty selector clears existing class-owned selection when affinity is set.
+                        type: object
+                      podAntiAffinityType:
+                        default: preferred
+                        description: PodAntiAffinityType selects preferred or required
+                          separation; defaults to preferred.
+                        enum:
+                        - preferred
+                        - required
+                        type: string
+                      tolerations:
+                        description: |-
+                          Tolerations allow database pods onto tainted nodes using CNPG's toleration rules.
+                          An empty list clears existing class-owned tolerations when affinity is set.
+                        items:
+                          description: |-
+                            The pod this Toleration is attached to tolerates any taint that matches
+                            the triple <key,value,effect> using the matching operator <operator>.
+                          properties:
+                            effect:
+                              description: |-
+                                Effect indicates the taint effect to match. Empty means match all taint effects.
+                                When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                              type: string
+                            key:
+                              description: |-
+                                Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                                If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                              type: string
+                            operator:
+                              description: |-
+                                Operator represents a key's relationship to the value.
+                                Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                                Exists is equivalent to wildcard for value, so that a pod can
+                                tolerate all taints of a particular category.
+                                Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                              type: string
+                            tolerationSeconds:
+                              description: |-
+                                TolerationSeconds represents the period of time the toleration (which must be
+                                of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                                it is not set, which means tolerate the taint forever (do not evict). Zero and
+                                negative values will be treated as 0 (evict immediately) by the system.
+                              format: int64
+                              type: integer
+                            value:
+                              description: |-
+                                Value is the taint value the toleration matches to.
+                                If the operator is Exists, the value should be empty, otherwise just a regular string.
+                              type: string
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      topologyKey:
+                        default: kubernetes.io/hostname
+                        description: TopologyKey is the node label used for separation;
+                          defaults to kubernetes.io/hostname.
+                        minLength: 1
+                        type: string
+                    type: object
                   backup:
                     description: |-
                       Backup contains CNPG-specific backup configuration.
@@ -99,8 +176,7 @@ spec:
                               The referenced Secret must exist in the same namespace as the PostgresCluster.
                             properties:
                               accessKeyId:
-                                description: AccessKeyId references the Secret key
-                                  containing the AWS access key ID.
+                                description: AccessKeyID selects the Secret key.
                                 properties:
                                   key:
                                     description: The key of the secret to select from.  Must
@@ -272,6 +348,12 @@ spec:
                     - restart
                     - switchover
                     type: string
+                  storageClass:
+                    description: |-
+                      StorageClass selects the storage provisioner for newly created database PVCs.
+                      Omission preserves CNPG's existing storage class selection. An explicit empty
+                      string disables default-class selection. Changes do not migrate existing PVCs.
+                    type: string
                 type: object
               config:
                 default: {}
@@ -321,31 +403,6 @@ spec:
                           When omitted it is treated as true (see poolerReadWriteWanted).
                         type: boolean
                     type: object
-                  imagePullSecrets:
-                    description: |-
-                      ImagePullSecrets references Secrets in the same namespace used by CNPG to
-                      pull the PostgreSQL image. A PostgresCluster.spec.imagePullSecrets override
-                      takes precedence.
-                    items:
-                      description: |-
-                        LocalObjectReference contains enough information to let you locate the
-                        referenced object inside the same namespace.
-                      properties:
-                        name:
-                          default: ""
-                          description: |-
-                            Name of the referent.
-                            This field is effectively required, but due to backwards compatibility is
-                            allowed to be empty. Instances of this type with an empty value here are
-                            almost certainly wrong.
-                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                          type: string
-                      type: object
-                      x-kubernetes-map-type: atomic
-                    type: array
-                    x-kubernetes-validations:
-                    - message: imagePullSecrets.name must not be empty
-                      rule: self.all(x, has(x.name) && x.name.size() > 0)
                   instances:
                     default: 1
                     description: |-
@@ -385,39 +442,13 @@ spec:
                     items:
                       type: string
                     type: array
-                  postgresImage:
-                    description: |-
-                      PostgresImage sets the default CNPG PostgreSQL image for clusters using
-                      this class. A PostgresCluster.spec.postgresImage override takes
-                      precedence. The image must include a tag whose leading PostgreSQL major
-                      version matches the effective postgresVersion. The "latest" tag and
-                      digest-only references are rejected; tag-plus-digest references are
-                      supported.
-                    type: string
-                    x-kubernetes-validations:
-                    - message: postgresImage must be an image reference, not a URL
-                      rule: '!self.contains(''://'')'
-                    - message: postgresImage must not contain whitespace
-                      rule: '!self.matches(''.*[ \t\r\n].*'')'
-                    - message: postgresImage must include a tag; digest-only references
-                        are not supported
-                      rule: self.split('@')[0].split('/')[self.split('@')[0].split('/').size()
-                        - 1].contains(':')
-                    - message: postgresImage must not use the latest tag
-                      rule: self.split('@')[0].split(':')[self.split('@')[0].split(':').size()
-                        - 1] != 'latest'
-                    - message: postgresImage tag is not a valid image tag
-                      rule: self.split('@')[0].split(':')[self.split('@')[0].split(':').size()
-                        - 1].matches('^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
-                    - message: postgresImage digest is not a valid OCI digest
-                      rule: self.split('@').size() <= 2 && (!self.contains('@') ||
-                        self.split('@')[1].matches('^[A-Za-z][A-Za-z0-9]*(?:[+._-][A-Za-z][A-Za-z0-9]*)*:[0-9A-Fa-f]{32,}$'))
                   postgresVersion:
-                    default: "18"
+                    default: "17"
                     description: |-
                       PostgresVersion is the PostgreSQL version (major or major.minor).
-                      Examples: "18" (latest 18.x), "18.1" (specific minor), "17", "16"
-                    pattern: ^[0-9]+(\.[0-9]+)?$
+                      The major selects the pinned image in PostgresCluster.spec.images.postgresql.
+                      Defaults to PostgreSQL 17.
+                    pattern: ^(17|18)(\.[0-9]+)?$
                     type: string
                   postgresqlConfig:
                     additionalProperties:
@@ -515,6 +546,77 @@ spec:
                 enum:
                 - postgresql.cnpg.io
                 type: string
+              tls:
+                description: |-
+                  TLS configures the TLS certificate policy for clusters using this class.
+                  This policy is immutable with the rest of the class.
+                properties:
+                  certificates:
+                    description: Certificates configures the server certificate source.
+                    properties:
+                      duration:
+                        description: Duration is the requested certificate lifetime.
+                        type: string
+                      issuerRef:
+                        description: IssuerRef is required when mode is certManager.
+                        properties:
+                          group:
+                            default: cert-manager.io
+                            description: Group is the issuer API group.
+                            enum:
+                            - cert-manager.io
+                            type: string
+                          kind:
+                            default: Issuer
+                            description: Kind is the issuer resource kind. Supported
+                              values are Issuer and ClusterIssuer.
+                            enum:
+                            - Issuer
+                            - ClusterIssuer
+                            type: string
+                          name:
+                            description: Name is the issuer resource name.
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      mode:
+                        default: cnpgDefault
+                        description: Mode selects either the CloudNativePG default
+                          or cert-manager certificate flow.
+                        enum:
+                        - cnpgDefault
+                        - certManager
+                        type: string
+                      renewBefore:
+                        description: RenewBefore is the requested certificate renewal
+                          lead time. It must be less than Duration.
+                        type: string
+                      secretRetentionPolicy:
+                        default: Retain
+                        description: SecretRetentionPolicy controls copied server
+                          CA Secret deletion.
+                        enum:
+                        - Retain
+                        - Delete
+                        type: string
+                      serverUsages:
+                        description: |-
+                          ServerUsages overrides the cert-manager certificate usages. The default is
+                          digital signature, key encipherment, and server auth.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                    x-kubernetes-validations:
+                    - message: issuerRef is required when mode is certManager
+                      rule: '!has(self.mode) || self.mode != ''certManager'' || has(self.issuerRef)'
+                    - message: renewBefore must be less than duration
+                      rule: '!has(self.duration) || !has(self.renewBefore) || duration(self.renewBefore)
+                        < duration(self.duration)'
+                type: object
             required:
             - provisioner
             type: object

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,27 +18,20 @@ package controller
 
 import (
 	"context"
-	"log/slog"
+	"fmt"
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	"github.com/splunk/splunk-operator/internal/controller/common"
-	"github.com/splunk/splunk-operator/pkg/logging"
-	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-
-	"github.com/pkg/errors"
 	metrics "github.com/splunk/splunk-operator/pkg/splunk/client/metrics"
-	enterprise "github.com/splunk/splunk-operator/pkg/splunk/enterprise"
-	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	clustermanager "github.com/splunk/splunk-operator/pkg/splunk/reconcile/clustermanager"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -71,6 +64,7 @@ type ClusterManagerReconciler struct {
 //+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -82,93 +76,9 @@ type ClusterManagerReconciler struct {
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.10.0/pkg/reconcile
 func (r *ClusterManagerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	// your logic here
 	metrics.ReconcileCounters.With(metrics.GetPrometheusLabels(req, "ClusterManager")).Inc()
 	defer recordInstrumentionData(time.Now(), req, "controller", "ClusterManager")
-
-	logger := slog.Default().With("controller", "ClusterManager", "name", req.Name, "namespace", req.Namespace, "reconcileID", controller.ReconcileIDFromContext(ctx))
-	ctx = logging.WithLogger(ctx, logger)
-
-	// Fetch the ClusterManager
-	instance := &enterpriseApi.ClusterManager{}
-	err := r.Get(ctx, req.NamespacedName, instance)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			// Request object not found, could have been deleted after
-			// reconcile request.  Owned objects are automatically
-			// garbage collected. For additional cleanup logic use
-			// finalizers.  Return and don't requeue
-			return ctrl.Result{}, nil
-		}
-		// Error reading the object - requeue the request.
-		return ctrl.Result{}, errors.Wrap(err, "could not load cluster manager data")
-	}
-
-	// If the reconciliation is paused, set the Paused condition and requeue
-	if instance.GetAnnotations()[enterpriseApi.ClusterManagerPausedAnnotation] == "true" {
-		result := splcommon.SetPhaseAndConditions(instance.Status.Conditions, splcommon.PhaseConditionInput{
-			Phase: instance.Status.Phase, IsPaused: true, Message: "", Generation: instance.GetGeneration(),
-		})
-		instance.Status.Conditions = result.Conditions
-		if err := r.Status().Update(ctx, instance); err != nil {
-			logger.ErrorContext(ctx, "failed to update paused status", "error", err)
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{Requeue: true, RequeueAfter: pauseRetryDelay}, nil
-	} else if cond := meta.FindStatusCondition(instance.Status.Conditions, string(enterpriseApi.ConditionPaused)); cond != nil && cond.Status == metav1.ConditionTrue {
-		result := splcommon.SetPhaseAndConditions(instance.Status.Conditions, splcommon.PhaseConditionInput{
-			Phase: instance.Status.Phase, IsPaused: false, Message: "", Generation: instance.GetGeneration(),
-		})
-		instance.Status.Conditions = result.Conditions
-		if err := r.Status().Update(ctx, instance); err != nil {
-			logger.ErrorContext(ctx, "failed to update unpaused status", "error", err)
-			return ctrl.Result{}, err
-		}
-	}
-
-	logger.InfoContext(ctx, "start", "crVersion", instance.GetResourceVersion())
-
-	// Pass event recorder through context
-	ctx = context.WithValue(ctx, splcommon.EventRecorderKey, r.Recorder)
-
-	result, err := ApplyClusterManager(ctx, r.Client, instance, nil)
-	if result.Requeue && result.RequeueAfter != 0 {
-		logger.InfoContext(ctx, "requeued", "periodSeconds", int(result.RequeueAfter/time.Second))
-	}
-	fresh := &enterpriseApi.ClusterManager{}
-	if fetchErr := r.Get(ctx, req.NamespacedName, fresh); fetchErr != nil {
-		if k8serrors.IsNotFound(fetchErr) {
-			return result, nil
-		}
-		logger.WarnContext(ctx, "failed to refetch CR for stalled condition update", "error", fetchErr)
-		return result, fetchErr
-	}
-	oldConditions := append([]metav1.Condition(nil), fresh.Status.Conditions...)
-	if msg, ok := splcommon.TerminalMessage(err); ok {
-		reason, _ := splcommon.TerminalReason(err)
-		fresh.Status.Conditions = splcommon.UpsertStalledCondition(fresh.Status.Conditions, reason, msg, fresh.GetGeneration())
-	} else {
-		fresh.Status.Conditions = splcommon.ClearStalledCondition(fresh.Status.Conditions, fresh.GetGeneration())
-	}
-	ep, epErr := enterprise.NewK8EventPublisherWithRecorder(r.Recorder, fresh)
-	if epErr != nil {
-		logger.WarnContext(ctx, "failed to create event publisher", "error", epErr)
-		return result, epErr
-	}
-	enterprise.EmitStalledTransitionEvents(ctx, ep, fresh.GetName(), oldConditions, fresh.Status.Conditions)
-	if updateErr := r.Status().Update(ctx, fresh); updateErr != nil {
-		logger.WarnContext(ctx, "failed to upsert stalled condition", "error", updateErr)
-		return result, updateErr
-	}
-	if _, ok := splcommon.TerminalMessage(err); ok {
-		return reconcile.Result{}, err
-	}
-	return result, err
-}
-
-// ApplyClusterManager adding to handle unit test case
-var ApplyClusterManager = func(ctx context.Context, client client.Client, instance *enterpriseApi.ClusterManager, podExecClient splutil.PodExecClientImpl) (reconcile.Result, error) {
-	return enterprise.ApplyClusterManager(ctx, client, instance, podExecClient)
+	return clustermanager.Apply(ctx, r.Client, req.NamespacedName, r.Recorder)
 }
 
 func (r *ClusterManagerReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -183,7 +93,11 @@ func (r *ClusterManagerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			common.PodChangedPredicate(),
 			common.ConfigMapChangedPredicate(),
 			common.CrdChangedPredicate(),
+			common.NodeConditionChangedPredicate(),
 		)).
+		Watches(&corev1.Namespace{},
+			handler.EnqueueRequestsFromMapFunc(kvServiceNamespaceMapper(mgr.GetClient(), &enterpriseApi.ClusterManagerList{})),
+			builder.WithPredicates(common.KVServiceNamespaceChangedPredicate())).
 		Watches(&appsv1.StatefulSet{},
 			handler.EnqueueRequestForOwner(
 				mgr.GetScheme(),
@@ -245,6 +159,13 @@ func (r *ClusterManagerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				certs.CertSecretMapper(mgr.GetClient(), &enterpriseApi.ClusterManagerList{})))
 	}
 
+	if config.DefaultMutableFeatureGate.Enabled(config.ClusterManagerNodeRecovery) {
+		bldr = bldr.Watches(&corev1.Node{},
+			handler.EnqueueRequestsFromMapFunc(r.mapNodeToClusterManagers),
+			builder.WithPredicates(common.NodeConditionChangedPredicate()),
+		)
+	}
+
 	return bldr.
 		Named("cluster-manager-controller").
 		Complete(r)
@@ -256,5 +177,38 @@ func recordInstrumentionData(start time.Time, req ctrl.Request, module string, n
 	metricLabels[metrics.LabelModuleName] = module
 	metricLabels[metrics.LabelMethodName] = name
 	value := float64(time.Since(start) / time.Millisecond)
-	metrics.ApiTotalTimeMetricEvents.With(metricLabels).Set(value)
+	metrics.APITotalTimeMetricEvents.With(metricLabels).Set(value)
+}
+
+// mapNodeToClusterManagers maps a Node event to reconcile requests for any
+// ClusterManager whose pod is running on the affected node.
+func (r *ClusterManagerReconciler) mapNodeToClusterManagers(ctx context.Context, obj client.Object) []reconcile.Request {
+	node, ok := obj.(*corev1.Node)
+	if !ok {
+		return nil
+	}
+
+	var cmList enterpriseApi.ClusterManagerList
+	if err := r.Client.List(ctx, &cmList); err != nil {
+		return nil
+	}
+
+	var reqs []reconcile.Request
+	for _, cm := range cmList.Items {
+		podName := fmt.Sprintf("splunk-%s-cluster-manager-0", cm.GetName())
+		pod := &corev1.Pod{}
+		err := r.Client.Get(ctx, types.NamespacedName{Name: podName, Namespace: cm.GetNamespace()}, pod)
+		if err != nil {
+			continue
+		}
+		if pod.Spec.NodeName == node.Name {
+			reqs = append(reqs, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Name:      cm.GetName(),
+					Namespace: cm.GetNamespace(),
+				},
+			})
+		}
+	}
+	return reqs
 }

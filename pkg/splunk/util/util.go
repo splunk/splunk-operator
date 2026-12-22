@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,9 +18,14 @@ package util
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
@@ -41,6 +46,236 @@ import (
 
 	"github.com/splunk/splunk-operator/pkg/logging"
 )
+
+// ReadFile reads the contents of location.
+func ReadFile(_ context.Context, location string) (string, error) {
+	data, err := os.ReadFile(location)
+	return string(data), err
+}
+
+// ConfigDataHash returns a deterministic SHA-256 hex digest of ConfigMap data.
+func ConfigDataHash(data map[string]string) string {
+	keys := make([]string, 0, len(data))
+	for key := range data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, key := range keys {
+		_, _ = fmt.Fprintf(h, "%d:%s%d:%s", len(key), key, len(data[key]), data[key])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+const (
+	deploymentTemplateStr         = "splunk-%s-%s"
+	statefulSetTemplateStr        = "splunk-%s-%s"
+	statefulSetPodTemplateStr     = "splunk-%s-%s-%d"
+	defaultsTemplateStr           = "splunk-%s-%s-defaults"
+	smartstoreTemplateStr         = "splunk-%s-%s-smartstore"
+	probeConfigMapTemplateStr     = "splunk-%s-probe-configmap"
+	perCrConfigMapNameTemplateStr = "splunk-%s-%s-configmap"
+	defaultSplunkImage            = "splunk/splunk"
+	portNameTemplateStr           = "%s-%s"
+	readinessScriptName           = "readinessProbe.sh"
+	livenessScriptName            = "livenessProbe.sh"
+	startupScriptName             = "startupProbe.sh"
+	readinessScriptLocation       = "tools/k8_probes/" + readinessScriptName
+	livenessScriptLocation        = "tools/k8_probes/" + livenessScriptName
+	startupScriptLocation         = "tools/k8_probes/" + startupScriptName
+	livenessDriverLocation        = "/tmp/splunk_operator_k8s/probes/"
+	livenessDriverFile            = "k8_liveness_driver.sh"
+	probeMountDirectory           = "/mnt/probes"
+	probeVolumePermission         = int32(0555)
+)
+
+// GetSplunkDeploymentName returns the deployment name for a Splunk instance.
+func GetSplunkDeploymentName(instanceType splcommon.InstanceType, identifier string) string {
+	return fmt.Sprintf(deploymentTemplateStr, identifier, instanceType)
+}
+
+// GetSplunkStatefulsetName returns the StatefulSet name for a Splunk instance.
+func GetSplunkStatefulsetName(instanceType splcommon.InstanceType, identifier string) string {
+	return fmt.Sprintf(statefulSetTemplateStr, identifier, instanceType)
+}
+
+// GetSplunkStatefulsetPodName returns the name of a specific Splunk pod.
+func GetSplunkStatefulsetPodName(instanceType splcommon.InstanceType, identifier string, index int32) string {
+	return fmt.Sprintf(statefulSetPodTemplateStr, identifier, instanceType, index)
+}
+
+// GetSplunkDefaultsName returns the defaults ConfigMap name for a Splunk instance.
+func GetSplunkDefaultsName(identifier string, instanceType splcommon.InstanceType) string {
+	return fmt.Sprintf(defaultsTemplateStr, identifier, instanceType.ToKind())
+}
+
+// GetSplunkMonitoringconsoleConfigMapName returns the Monitoring Console ConfigMap name.
+func GetSplunkMonitoringconsoleConfigMapName(identifier string, instanceType splcommon.InstanceType) string {
+	return fmt.Sprintf(statefulSetTemplateStr, identifier, instanceType.ToKind())
+}
+
+// GetSplunkSmartstoreConfigMapName returns the SmartStore ConfigMap name.
+func GetSplunkSmartstoreConfigMapName(identifier, crKind string) string {
+	return fmt.Sprintf(smartstoreTemplateStr, identifier, strings.ToLower(crKind))
+}
+
+// GetSplunkManualAppUpdateConfigMapName returns the manual app update ConfigMap name.
+func GetSplunkManualAppUpdateConfigMapName(namespace string) string {
+	return fmt.Sprintf("splunk-%s-manual-app-update", namespace)
+}
+
+// GetSplunkPerCRConfigMapName returns the ConfigMap name for a Splunk CR.
+func GetSplunkPerCRConfigMapName(instanceType, identifier string) string {
+	return fmt.Sprintf(perCrConfigMapNameTemplateStr, instanceType, identifier)
+}
+
+// GetSplunkStatefulsetUrls returns the URLs for all pods in a Splunk StatefulSet.
+func GetSplunkStatefulsetUrls(namespace string, instanceType splcommon.InstanceType, identifier string, replicas int32, hostnameOnly bool) string {
+	urls := make([]string, replicas)
+	for i := int32(0); i < replicas; i++ {
+		urls[i] = GetSplunkStatefulsetURL(namespace, instanceType, identifier, i, hostnameOnly)
+	}
+	return strings.Join(urls, ",")
+}
+
+// GetSplunkStatefulsetURL returns the URL for a specific Splunk StatefulSet pod.
+func GetSplunkStatefulsetURL(namespace string, instanceType splcommon.InstanceType, identifier string, index int32, hostnameOnly bool) string {
+	podName := GetSplunkStatefulsetPodName(instanceType, identifier, index)
+	if hostnameOnly {
+		return podName
+	}
+	return splcommon.GetServiceFQDN(namespace, fmt.Sprintf("%s.%s", podName, splcommon.GetSplunkServiceName(instanceType, identifier, true)))
+}
+
+// GetSplunkImage returns the configured or default Splunk image.
+func GetSplunkImage(specImage string) string {
+	if specImage != "" {
+		return specImage
+	}
+	if image := os.Getenv("RELATED_IMAGE_SPLUNK_ENTERPRISE"); image != "" {
+		return image
+	}
+	return defaultSplunkImage
+}
+
+// GetPortName enriches a port name with protocol information.
+func GetPortName(port, protocol string) string {
+	return fmt.Sprintf(portNameTemplateStr, protocol, port)
+}
+
+// GetProbeConfigMapName returns the probe ConfigMap name.
+func GetProbeConfigMapName(identifier string) string {
+	return fmt.Sprintf(probeConfigMapTemplateStr, identifier)
+}
+
+var GetReadinessScriptLocation = func() string { return readinessScriptLocation }
+var GetLivenessScriptLocation = func() string { return livenessScriptLocation }
+var GetStartupScriptLocation = func() string { return startupScriptLocation }
+var GetReadinessScriptName = func() string { return readinessScriptName }
+var GetLivenessScriptName = func() string { return livenessScriptName }
+var GetStartupScriptName = func() string { return startupScriptName }
+var GetProbeMountDirectory = func() string { return probeMountDirectory }
+
+// GetProbeVolumePermission returns the permission for the probe volume mount.
+func GetProbeVolumePermission() int32 { return probeVolumePermission }
+
+// GetLivenessDriverFilePath returns the path to the liveness driver file.
+func GetLivenessDriverFilePath() string {
+	return filepath.Join(livenessDriverLocation, livenessDriverFile)
+}
+
+func GetLivenessDriverFileDir() string { return livenessDriverLocation }
+
+const (
+	livenessProbeLevelDefault = iota
+	livenessProbeLevelOne
+	livenessProbeLevelName = "K8_OPERATOR_LIVENESS_LEVEL"
+)
+
+// SetProbeLevelOnSplunkPod sets K8_OPERATOR_LIVENESS_LEVEL in the
+// k8_liveness_driver.sh script on a Splunk pod.
+func SetProbeLevelOnSplunkPod(ctx context.Context, podExecClient PodExecClientImpl, probeLevel int) error {
+	return setProbeLevelOnSplunkPod(ctx, podExecClient, probeLevel, "Command", true)
+}
+
+// SetIndexerProbeLevelOnSplunkPod preserves the IndexerCluster probe logging
+// used by the former IndexerCluster-specific helper.
+func SetIndexerProbeLevelOnSplunkPod(ctx context.Context, podExecClient PodExecClientImpl, probeLevel int) error {
+	return setProbeLevelOnSplunkPod(ctx, podExecClient, probeLevel, "command", false)
+}
+
+func setProbeLevelOnSplunkPod(ctx context.Context, podExecClient PodExecClientImpl, probeLevel int, commandLogKey string, logSuccess bool) error {
+	var err error
+	var stdOut string
+	var command string
+
+	scopedLog := logging.FromContext(ctx).With("func", "setProbeLevelOnSplunkPod", "podName", podExecClient.GetTargetPodName(), "probeLevel", probeLevel)
+	switch probeLevel {
+	case livenessProbeLevelDefault:
+		command = fmt.Sprintf("[[ -f %s ]] && > %s", GetLivenessDriverFilePath(), GetLivenessDriverFilePath())
+
+	case livenessProbeLevelOne:
+		command = fmt.Sprintf("mkdir -p %s; echo \"export %s=%d\" > %s", GetLivenessDriverFileDir(), livenessProbeLevelName, probeLevel, GetLivenessDriverFilePath())
+
+	default:
+		return fmt.Errorf("invalid probe Level %d", probeLevel)
+	}
+	streamOptions := NewStreamOptionsObject(command)
+	podExecClient.SetTargetPodName(ctx, podExecClient.GetTargetPodName())
+	ResetStringReader(streamOptions, command)
+	stdOut, _, err = podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
+	if err != nil {
+		err = fmt.Errorf("unable to run command %s. stdout: %s, err: %s", command, stdOut, err)
+		scopedLog.ErrorContext(ctx, "failed to set probe level", commandLogKey, command, "error", err)
+		return err
+	}
+
+	if logSuccess {
+		scopedLog.InfoContext(ctx, "successfully set probe level on pod", commandLogKey, command)
+	}
+	return err
+}
+
+// SetProbeLevelOnCRPods sets K8_OPERATOR_LIVENESS_LEVEL in the
+// k8_liveness_driver.sh script on all pods of a CR.
+func SetProbeLevelOnCRPods(ctx context.Context, cr splcommon.MetaObject, replicas int32, podExecClient PodExecClientImpl, probeLevel int) error {
+	var err error
+	for replicaIndex := 0; replicaIndex < int(replicas); replicaIndex++ {
+		podName := GetApplicablePodNameForK8Probes(cr, int32(replicaIndex))
+		podExecClient.SetTargetPodName(ctx, podName)
+		err = SetProbeLevelOnSplunkPod(ctx, podExecClient, probeLevel)
+		if err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// GetApplicablePodNameForK8Probes gets the pod name relevant for the CR under work.
+func GetApplicablePodNameForK8Probes(cr splcommon.MetaObject, ordinalIdx int32) string {
+	var podType string
+	switch cr.GetObjectKind().GroupVersionKind().Kind {
+	case "Standalone":
+		podType = "standalone"
+	case "LicenseMaster":
+		podType = "license-master"
+	case "SearchHeadCluster":
+		podType = "search-head"
+	case "IndexerCluster":
+		podType = "indexer"
+	case "ClusterMaster":
+		podType = "cluster-master"
+	case "ClusterManager":
+		podType = "cluster-manager"
+	case "MonitoringConsole":
+		podType = "monitoring-console"
+	case "IngestorCluster":
+		podType = "ingestor"
+	case "KVService":
+		podType = "kvservice"
+	}
+	return fmt.Sprintf("splunk-%s-%s-%d", cr.GetName(), podType, ordinalIdx)
+}
 
 // kubernetes logger used by splunk.reconcile package
 //var log = logf.Log.WithName("splunk.reconcile")

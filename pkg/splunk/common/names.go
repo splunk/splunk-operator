@@ -20,6 +20,15 @@ import "fmt"
 type contextKey string
 
 const (
+	// KVServiceCrName is the fixed name for the shared KVService CR.
+	KVServiceCrName = "splunk-kvservice"
+
+	// KVServiceEnabledEnvName carries the namespace-selected KVService policy to the image.
+	KVServiceEnabledEnvName = "SPLUNK_KVSERVICE_ENABLED"
+
+	// KVStoreDefaultTypeEnvName retains the local default for older 10.6 Ansible images.
+	KVStoreDefaultTypeEnvName = "SPLUNK_KVSTORE_DEFAULT_TYPE"
+
 	// namespace scoped secret name
 	namespaceScopedSecretNameTemplateStr = "splunk-%s-secret"
 
@@ -38,6 +47,9 @@ const (
 	// MinimumVersionedSecrets holds the minimum number of secrets to be held per version
 	MinimumVersionedSecrets = 3
 
+	// NumberOfLicenseManagerReplicas is the fixed number of LicenseManager replicas.
+	NumberOfLicenseManagerReplicas int32 = 1
+
 	// IdxcSecret represents indexer cluster pass4Symmkey secret token
 	IdxcSecret = "idxc_secret"
 
@@ -46,6 +58,9 @@ const (
 
 	// SplunkMountNamePrefix is a helper string representing Splunk Volume mount names
 	SplunkMountNamePrefix = "mnt-splunk-%s"
+
+	// PostgresDatabaseVolumeName is reserved for the projected connection bundle.
+	PostgresDatabaseVolumeName = "sok-postgresok"
 
 	// SplunkMountDirecPrefix is a helper string representing Splunk Volume mount directory
 	SplunkMountDirecPrefix = "/opt/splunk/%s"
@@ -148,3 +163,15 @@ func GetLabelTypes() map[string]string {
 		"instance":  "app.kubernetes.io/instance",
 	}
 }
+
+// KVServicePort is the KVService HTTP port.
+const KVServicePort = 8066
+
+// KVServiceTenantVerificationKeysName is the generated multi-tenant request keyring.
+const KVServiceTenantVerificationKeysName = "tenant-verification-keys"
+
+// KVServiceSystemDatabase is reserved for service startup and system state.
+const KVServiceSystemDatabase = "kvservicesystem"
+
+// KVServiceSystemDatabaseResource is stable across KVService replacement.
+const KVServiceSystemDatabaseResource = "kvservice-service-database"

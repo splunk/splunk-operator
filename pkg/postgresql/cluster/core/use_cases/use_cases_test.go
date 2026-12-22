@@ -21,9 +21,9 @@ import (
 	"errors"
 	"testing"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	majorversionupgradetypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
-	reconciliationTypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 )
 
 func TestReconcileSkipsUnscheduledUseCase(t *testing.T) {
@@ -44,7 +44,7 @@ func TestReconcileSkipsUnscheduledUseCase(t *testing.T) {
 func TestReconcileActsScheduledUseCase(t *testing.T) {
 	useCase := &fakeUseCase{
 		scheduled: true,
-		report: reconciliationTypes.Report{
+		report: reconciliationtypes.Report{
 			Name: "test",
 		},
 	}
@@ -64,7 +64,7 @@ func TestReconcileActsScheduledUseCase(t *testing.T) {
 func TestReconcileReturnsRetryReport(t *testing.T) {
 	useCase := &fakeUseCase{
 		scheduled: true,
-		report: reconciliationTypes.Report{
+		report: reconciliationtypes.Report{
 			Name:  "test",
 			Retry: true,
 		},
@@ -103,7 +103,7 @@ func TestCheckPrerequisitesPassesWhenAllMet(t *testing.T) {
 func TestReconcileOnlyActsFirstScheduledUseCase(t *testing.T) {
 	first := &fakeUseCase{
 		scheduled: true,
-		report:    reconciliationTypes.Report{Name: "first", Retry: false},
+		report:    reconciliationtypes.Report{Name: "first", Retry: false},
 	}
 	second := &fakeUseCase{scheduled: true}
 	reconciler := reconcilerFromUseCases([]string{"first", "second"}, map[string]UseCase{
@@ -188,9 +188,9 @@ func TestReconcilerConstructsRegisteredFactoryOnceAndActs(t *testing.T) {
 	useCase := &fakeUseCase{scheduled: true}
 	built := 0
 	reconciler := NewUseCaseReconciler(
-		&enterprisev4.PostgresClusterSpec{PostgresMajorUpgradeConfig: &enterprisev4.PostgresMajorUpgradeConfig{Allow: &allow}},
+		&platformv1alpha1.PostgresClusterSpec{PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{Allow: &allow}},
 		map[string]Factory{
-			majorversionupgradetypes.UseCaseName: func() UseCase { built++; return useCase },
+			majorversionupgradetypes.UseCaseName: func() (UseCase, error) { built++; return useCase, nil },
 		},
 	)
 
@@ -212,9 +212,9 @@ func TestReconcilerConstructsRegisteredFactoryOnceAndActs(t *testing.T) {
 func TestReconcilerSkipsFactoryReturningNil(t *testing.T) {
 	allow := true
 	reconciler := NewUseCaseReconciler(
-		&enterprisev4.PostgresClusterSpec{PostgresMajorUpgradeConfig: &enterprisev4.PostgresMajorUpgradeConfig{Allow: &allow}},
+		&platformv1alpha1.PostgresClusterSpec{PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{Allow: &allow}},
 		map[string]Factory{
-			majorversionupgradetypes.UseCaseName: func() UseCase { return nil },
+			majorversionupgradetypes.UseCaseName: func() (UseCase, error) { return nil, nil },
 		},
 	)
 
@@ -227,13 +227,39 @@ func TestReconcilerSkipsFactoryReturningNil(t *testing.T) {
 	}
 }
 
+func TestReconcilerPropagatesFactoryError(t *testing.T) {
+	constructionErr := errors.New("target image mapping is missing")
+	for _, operation := range []string{"schedule", "prerequisites", "reconcile"} {
+		t.Run(operation, func(t *testing.T) {
+			reconciler := &Reconciler{
+				order: []string{"upgrade"},
+				factory: map[string]Factory{
+					"upgrade": func() (UseCase, error) { return nil, constructionErr },
+				},
+			}
+			var err error
+			switch operation {
+			case "schedule":
+				err = reconciler.Schedule(t.Context())
+			case "prerequisites":
+				err = reconciler.CheckPrerequisites(t.Context())
+			case "reconcile":
+				_, err = reconciler.Reconcile(t.Context())
+			}
+			if !errors.Is(err, constructionErr) {
+				t.Fatalf("%s error = %v, want %v", operation, err, constructionErr)
+			}
+		})
+	}
+}
+
 func TestReconcilerTriggerPolicySkipsUntriggeredUseCase(t *testing.T) {
 	built := 0
 	// allow is absent (nil) — trigger policy should gate the use case out.
 	reconciler := NewUseCaseReconciler(
-		&enterprisev4.PostgresClusterSpec{},
+		&platformv1alpha1.PostgresClusterSpec{},
 		map[string]Factory{
-			majorversionupgradetypes.UseCaseName: func() UseCase { built++; return &fakeUseCase{scheduled: true} },
+			majorversionupgradetypes.UseCaseName: func() (UseCase, error) { built++; return &fakeUseCase{scheduled: true}, nil },
 		},
 	)
 
@@ -264,12 +290,23 @@ func TestScheduleDefersUseCaseWhenPrerequisitesFail(t *testing.T) {
 	if len(reconciler.BlocksComponents()) != 0 {
 		t.Fatalf("BlocksComponents() = %v, want empty: deferred use case must not block components", reconciler.BlocksComponents())
 	}
+	if !reconciler.HasDeferredPrerequisites() {
+		t.Fatal("expected prerequisite deferral must retain a retry obligation")
+	}
 	report, err := reconciler.Reconcile(t.Context())
 	if err != nil || report != nil {
 		t.Fatalf("Reconcile() = (%#v, %v), want (nil, nil): deferred use case must not act", report, err)
 	}
 	if deferred.acted {
 		t.Fatalf("Act() was called for a use case whose prerequisites were not met")
+	}
+	deferred.prerequisiteErr = nil
+	deferred.scheduled = true
+	if err := reconciler.Schedule(t.Context()); err != nil {
+		t.Fatalf("Schedule() error = %v after prerequisites converge", err)
+	}
+	if reconciler.HasDeferredPrerequisites() {
+		t.Fatal("successful scheduling must clear the prior deferral")
 	}
 }
 
@@ -281,6 +318,9 @@ func TestSchedulePropagatesUnexpectedPrerequisiteError(t *testing.T) {
 
 	if err := reconciler.Schedule(t.Context()); !errors.Is(err, prereqErr) {
 		t.Fatalf("Schedule() error = %v, want %v", err, prereqErr)
+	}
+	if reconciler.HasDeferredPrerequisites() {
+		t.Fatal("unexpected prerequisite errors must remain on the error channel")
 	}
 }
 
@@ -294,7 +334,7 @@ func reconcilerFromUseCases(order []string, available map[string]UseCase) *Recon
 	registry := make(map[string]Factory, len(available))
 	for name, useCase := range available {
 		uc := useCase
-		registry[name] = func() UseCase { return uc }
+		registry[name] = func() (UseCase, error) { return uc, nil }
 	}
 	return &Reconciler{order: append([]string(nil), order...), factory: registry}
 }
@@ -304,7 +344,7 @@ type fakeUseCase struct {
 	scheduleErr     error
 	prerequisiteErr error
 	components      []string
-	report          reconciliationTypes.Report
+	report          reconciliationtypes.Report
 	actErr          error
 	acted           bool
 }
@@ -321,7 +361,7 @@ func (f *fakeUseCase) BlocksComponents() []string {
 	return f.components
 }
 
-func (f *fakeUseCase) Act(context.Context) (reconciliationTypes.Report, error) {
+func (f *fakeUseCase) Act(context.Context) (reconciliationtypes.Report, error) {
 	f.acted = true
 	return f.report, f.actErr
 }

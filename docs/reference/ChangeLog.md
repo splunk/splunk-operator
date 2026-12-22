@@ -7,6 +7,42 @@ nav_order: 1
 
 # Splunk Operator for Kubernetes Change Log
 
+## 3.3.0 (2026-12-16)
+
+* This is the 3.3.0 release. The Splunk Operator for Kubernetes is a supported platform for deploying Splunk Enterprise with the prerequisites and constraints laid out [here](https://github.com/splunk/splunk-operator/blob/main/docs/GettingStarted.md#prerequisites-for-the-splunk-operator).
+
+#### Breaking Changes
+
+* **PostgreSQL API migration (Preview):** `PostgresClusterClass`, `PostgresCluster`, and `PostgresDatabase` move from `enterprise.splunk.com/v4` to `platform.splunk.com/v1alpha1`. Existing resources are not automatically converted to the new API.
+* **PostgreSQL image configuration (Preview):** `PostgresCluster.spec.images` is required and must specify digest-pinned PostgreSQL images, plus a digest-pinned PgBouncer image when connection pooling is enabled.
+
+#### New Features
+
+* **KVService:** add a managed service API with multi-tenant lifecycle, startup/readiness reporting, autoscaling, TLS and cert-manager integration, and Helm deployment support. KVService requires Splunk Enterprise 10.9, a compatible PostgreSQL cluster managed by the Splunk Operator for Kubernetes (dedicated or shared), a `docker.io/splunk/kvservice:0.12.790.1` or later image, and the `KVService` and `PostgresController` feature gates to be enabled.
+* **Shared PostgreSQL (Preview):** provision and place shared PostgreSQL clusters through Helm, with validated storage-class configuration and managed connection endpoints.
+* **Safer PostgreSQL upgrades (Preview):** add guarded blue/green upgrade workflows with endpoint publication, cancellation before the endpoint switch is committed, retries, and forward recovery after commit. Switching back to blue is not supported after the endpoint switch is committed.
+* Add `spec.users` for provisioning additional Splunk users through `IngestorCluster`, and support Kubernetes `runtimeClassName` in managed pod specifications.
+* Add cross-version field protection to Helm, Kustomize, and OLM installs so older API writes cannot silently remove fields stored by the current API version.
+
+#### Improvements and Bug Fixes
+
+* Improve Search Head Cluster and Indexer Cluster upgrade ordering, recovery, and safe pod replacement.
+* Improve KVService endpoint selection, startup policy compatibility with Splunk 10.6, admission validation, and secret handling.
+* Improve PostgreSQL connection-pooler defaults, restore credentials, workload lifecycle, and tenant readiness reporting.
+* Harden Azure cluster deletion retries and use a safer default for inputlookup cursors in KVService-enabled workloads while preserving customer overrides.
+
+### Supported Splunk Version
+
+>| Splunk Version |
+>|----------------|
+>| 10.6 - 10.9    |
+
+### Supported Kubernetes Version
+
+>| Kubernetes Version |
+>|--------------------|
+>| 1.35 - 1.37        |
+
 ## 3.2.0 (2026-09-08)
 
 * This is the 3.2.0 release. The Splunk Operator for Kubernetes is a supported platform for deploying Splunk Enterprise with the prerequisites and constraints laid out [here](https://github.com/splunk/splunk-operator/blob/main/docs/GettingStarted.md#prerequisites-for-the-splunk-operator)
@@ -49,7 +85,7 @@ nav_order: 1
 * Update OpenShift support to 4.22
 * Upgrade cert-manager to v1.21.1
 * Upgrade google.golang.org/grpc to v1.83.1
-* Build the operator binary with Go's native FIPS 140-3 mode (`GOFIPS140=v1.0.0`, CMVP Certificate #5247)
+* Build the operator binary with Go's native FIPS 140-3 mode (`GOFIPS140=v1.0.0`, CMVP Certificate #5247). The validated module is linked but FIPS enforcement is **off by default** (it restricts TLS and can break some Splunk upgrade paths); enable it with the Helm value `splunkOperator.fips.enabled: true` or by setting `GODEBUG=fips140=on` on the operator container. Secret generation now uses `crypto/rand`.
 
 #### Bug Fixes
 

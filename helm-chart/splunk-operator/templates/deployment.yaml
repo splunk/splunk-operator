@@ -47,9 +47,12 @@ spec:
           imagePullPolicy: {{ .Values.splunkOperator.image.pullPolicy }}
           args:
             - --leader-elect
-            - --pprof
-{{- if .Values.splunkOperator.featureGates }}
-            - --feature-gates={{ include "splunk-operator.featureGates" . }}
+            - --pprof={{ .Values.splunkOperator.pprof.enabled }}
+{{- if .Values.splunkOperator.pprof.enabled }}
+            - --pprof-bind-address={{ required "splunkOperator.pprof.bindAddress is required when pprof is enabled" .Values.splunkOperator.pprof.bindAddress }}
+{{- end }}
+{{- with include "splunk-operator.featureGates" . }}
+            - --feature-gates={{ . }}
 {{- end }}
           command:
             - /manager
@@ -64,7 +67,7 @@ spec:
           env:
             - name: WATCH_NAMESPACE
 {{- if .Values.splunkOperator.clusterWideAccess  }}
-              value: {{ .Values.splunkOperator.watchNamespaces }}
+              value: {{ include "splunk-operator.watchNamespaces" . | quote }}
 {{- else }}
               value: {{ .Release.Namespace }}
 {{- end }}
@@ -72,6 +75,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: OPERATOR_NAME
               value: {{ include "splunk-operator.operator.fullname" . }}
             - name: RELATED_IMAGE_SPLUNK_ENTERPRISE
@@ -80,6 +87,12 @@ spec:
               value: {{ .Values.splunkOperator.clusterDomain | default "cluster.local" }}
             - name: SPLUNK_GENERAL_TERMS
               value: {{ .Values.splunkOperator.splunkGeneralTerms | default "" }}
+{{- if .Values.splunkOperator.fips.enabled }}
+            # Enable FIPS 140-3 enforcement in the operator. The binary links the
+            # validated module at build time and defaults to off; this turns it on.
+            - name: GODEBUG
+              value: "fips140=on"
+{{- end }}
 {{- with .Values.extraEnvs }}
 {{- toYaml . | trim | nindent 12 }}
 {{- end }}
@@ -88,12 +101,19 @@ spec:
             - containerPort: {{ .port }}
               name: {{ .name }}
             {{- end }}
+            # The operator serves its webhooks on 9443; this is not configurable.
+            - containerPort: 9443
+              name: webhook-server
+              protocol: TCP
           resources:
 {{- toYaml .Values.splunkOperator.resources | nindent 12 }}
           securityContext:
 {{- toYaml .Values.splunkOperator.containerSecurityContext | nindent 12 }}
-{{- with .Values.splunkOperator.volumeMounts }}
           volumeMounts:
+            - name: webhook-cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+{{- with .Values.splunkOperator.volumeMounts }}
 {{- toYaml .| nindent 12 }}
 {{- end }}
 {{- with .Values.splunkOperator.nodeSelector }}
@@ -109,7 +129,11 @@ spec:
 {{- toYaml . | nindent 8 }}
 {{- end }}
       terminationGracePeriodSeconds: {{ .Values.splunkOperator.terminationGracePeriodSeconds }}
-{{- with .Values.splunkOperator.volumes }}
       volumes:
+        - name: webhook-cert
+          secret:
+            defaultMode: 420
+            secretName: {{ .Values.splunkOperator.webhook.certSecretName }}
+{{- with .Values.splunkOperator.volumes }}
 {{- toYaml .| nindent 8 }}
 {{- end }}

@@ -26,11 +26,17 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	core "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core"
+	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	cnpgadapter "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
 	pgcnpg "github.com/splunk/splunk-operator/pkg/postgresql/shared/cnpg"
+)
+
+const (
+	minimumBlueGreenSwitchoverTimeout = platformApi.MinimumBlueGreenSwitchoverTimeout
+	maximumBlueGreenSwitchoverTimeout = platformApi.MaximumBlueGreenSwitchoverTimeout
 )
 
 // recoveryBackend is the provisioner capability oracle the webhook validates
@@ -40,17 +46,17 @@ import (
 var recoveryBackend = cnpgadapter.NewRecoveryBackend()
 
 // ValidatePostgresClusterCreate validates a PostgresCluster on CREATE.
-func ValidatePostgresClusterCreate(ctx context.Context, obj *enterpriseApi.PostgresCluster, reader client.Reader) field.ErrorList {
+func ValidatePostgresClusterCreate(ctx context.Context, obj *platformApi.PostgresCluster, reader client.Reader) field.ErrorList {
 	return validatePostgresCluster(ctx, obj, nil, reader, false)
 }
 
 // ValidatePostgresClusterUpdate validates a PostgresCluster on UPDATE.
-func ValidatePostgresClusterUpdate(ctx context.Context, obj, oldObj *enterpriseApi.PostgresCluster, reader client.Reader) field.ErrorList {
+func ValidatePostgresClusterUpdate(ctx context.Context, obj, oldObj *platformApi.PostgresCluster, reader client.Reader) field.ErrorList {
 	specUnchanged := oldObj != nil && reflect.DeepEqual(obj.Spec, oldObj.Spec)
 	return validatePostgresCluster(ctx, obj, oldObj, reader, specUnchanged)
 }
 
-func validatePostgresCluster(ctx context.Context, obj, oldObj *enterpriseApi.PostgresCluster, reader client.Reader, specUnchanged bool) field.ErrorList {
+func validatePostgresCluster(ctx context.Context, obj, oldObj *platformApi.PostgresCluster, reader client.Reader, specUnchanged bool) field.ErrorList {
 	var allErrs field.ErrorList
 
 	if !config.DefaultMutableFeatureGate.Enabled(config.PostgresController) {
@@ -70,6 +76,7 @@ func validatePostgresCluster(ctx context.Context, obj, oldObj *enterpriseApi.Pos
 				re.Message))
 		}
 	}
+	allErrs = append(allErrs, validateMajorUpgradeConfig(obj, oldObj, specUnchanged)...)
 	liveReader := reader
 	if obj.GetDeletionTimestamp() != nil {
 		liveReader = nil
@@ -90,7 +97,115 @@ func validatePostgresCluster(ctx context.Context, obj, oldObj *enterpriseApi.Pos
 	return allErrs
 }
 
-func validateCustomMetrics(ctx context.Context, obj *enterpriseApi.PostgresCluster, reader client.Reader) field.ErrorList {
+func validateMajorUpgradeConfig(obj, oldObj *platformApi.PostgresCluster, specUnchanged bool) field.ErrorList {
+	if obj == nil || specUnchanged || obj.GetDeletionTimestamp() != nil {
+		return nil
+	}
+
+	configPath := field.NewPath("spec", "postgresMajorUpgradeConfig")
+	config := obj.Spec.PostgresMajorUpgradeConfig
+	var allErrs field.ErrorList
+
+	activeBlueGreenAttempt := hasActiveBlueGreenAttempt(oldObj)
+	if hasBlueGreenConfigurationFreeze(oldObj) {
+		allErrs = append(allErrs, validateActiveBlueGreenClusterSpec(obj.Spec, oldObj.Spec)...)
+	}
+	if activeBlueGreenAttempt && oldObj.Spec.PostgresMajorUpgradeConfig != nil {
+		if !reflect.DeepEqual(obj.Spec.PostgresVersion, oldObj.Spec.PostgresVersion) {
+			allErrs = append(allErrs, field.Forbidden(
+				field.NewPath("spec", "postgresVersion"),
+				"a new major upgrade cannot start until retained blueGreen resources are cleaned up",
+			))
+		}
+		if config == nil {
+			allErrs = append(allErrs, field.Forbidden(
+				configPath,
+				"major-upgrade configuration must remain until retained blueGreen resources are cleaned up",
+			))
+		} else if majorUpgradeStrategy(config) != majorUpgradeStrategy(oldObj.Spec.PostgresMajorUpgradeConfig) {
+			allErrs = append(allErrs, field.Forbidden(
+				configPath.Child("strategy"),
+				"strategy cannot change while blueGreen resources are retained",
+			))
+		}
+	}
+
+	if config == nil {
+		return allErrs
+	}
+
+	strategy := majorUpgradeStrategy(config)
+	if config.BlueGreen == nil {
+		return allErrs
+	}
+
+	if strategy != mvutypes.MajorUpgradeFlowBlueGreen {
+		allErrs = append(allErrs, field.Invalid(
+			configPath.Child("blueGreen"),
+			config.BlueGreen,
+			"may be configured only when strategy is blueGreen",
+		))
+		return allErrs
+	}
+
+	// Admission rejects an explicit post-commit cancellation. Canonical
+	// observation in the runtime remains authoritative for the admission race.
+	if config.BlueGreen.Cancel != nil && *config.BlueGreen.Cancel && oldObj != nil {
+		previous := oldObj.Spec.PostgresMajorUpgradeConfig
+		wasCancelled := previous != nil && previous.BlueGreen != nil && previous.BlueGreen.Cancel != nil && *previous.BlueGreen.Cancel
+		if !wasCancelled && len(oldObj.Status.PostgresMajorUpgradeStatus) > 0 {
+			bg := oldObj.Status.PostgresMajorUpgradeStatus[len(oldObj.Status.PostgresMajorUpgradeStatus)-1].BlueGreen
+			if bg != nil && bg.CommitReceipt != nil {
+				allErrs = append(allErrs, field.Forbidden(configPath.Child("blueGreen", "cancel"), "cancellation is unavailable after endpoint commit; recovery must fail forward"))
+			}
+		}
+	}
+	if config.BlueGreen.SwitchoverTimeout == nil {
+		return allErrs
+	}
+
+	timeout := config.BlueGreen.SwitchoverTimeout.Duration
+	if timeout < minimumBlueGreenSwitchoverTimeout || timeout > maximumBlueGreenSwitchoverTimeout {
+		allErrs = append(allErrs, field.Invalid(
+			configPath.Child("blueGreen", "switchoverTimeout"),
+			config.BlueGreen.SwitchoverTimeout.String(),
+			"must be between 30s and 3600s",
+		))
+	}
+
+	return allErrs
+}
+
+// validateActiveBlueGreenClusterSpec freezes every non-gate cluster setting
+// from source preparation through Completed or Cancelled. A changed version,
+// topology, backup policy, credential reference, or PostgreSQL configuration
+// would invalidate the attempt's captured baselines. The major-upgrade control
+// object is handled separately because its explicit gates remain user-controlled.
+func validateActiveBlueGreenClusterSpec(current, previous platformApi.PostgresClusterSpec) field.ErrorList {
+	current = mvutypes.FrozenBlueGreenClusterSpec(current)
+	previous = mvutypes.FrozenBlueGreenClusterSpec(previous)
+	if reflect.DeepEqual(current, previous) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(field.NewPath("spec"), "cluster configuration is frozen while a blueGreen attempt is active")}
+}
+
+func majorUpgradeStrategy(config *platformApi.PostgresMajorUpgradeConfig) string {
+	if config != nil && config.Strategy != nil && *config.Strategy != "" {
+		return *config.Strategy
+	}
+	return mvutypes.MajorUpgradeFlowPgUpgrade
+}
+
+func hasActiveBlueGreenAttempt(cluster *platformApi.PostgresCluster) bool {
+	return cluster != nil && mvutypes.HasActiveBlueGreenAttempt(cluster.Status.PostgresMajorUpgradeStatus)
+}
+
+func hasBlueGreenConfigurationFreeze(cluster *platformApi.PostgresCluster) bool {
+	return cluster != nil && mvutypes.HasBlueGreenConfigurationFreeze(cluster.Status.PostgresMajorUpgradeStatus)
+}
+
+func validateCustomMetrics(ctx context.Context, obj *platformApi.PostgresCluster, reader client.Reader) field.ErrorList {
 	if obj.Spec.Monitoring == nil {
 		return nil
 	}
@@ -122,7 +237,7 @@ func validateCustomMetrics(ctx context.Context, obj *enterpriseApi.PostgresClust
 	return allErrs
 }
 
-func clusterMonitoringSelectorsUnchanged(obj, oldObj *enterpriseApi.PostgresCluster) bool {
+func clusterMonitoringSelectorsUnchanged(obj, oldObj *platformApi.PostgresCluster) bool {
 	oldRefs := func() []corev1.ConfigMapKeySelector {
 		if oldObj == nil || oldObj.Spec.Monitoring == nil {
 			return nil
@@ -146,7 +261,7 @@ func clusterMonitoringSelectorsUnchanged(obj, oldObj *enterpriseApi.PostgresClus
 	return true
 }
 
-func validateExternalSuperuserSecret(ctx context.Context, obj *enterpriseApi.PostgresCluster, reader client.Reader) *field.Error {
+func validateExternalSuperuserSecret(ctx context.Context, obj *platformApi.PostgresCluster, reader client.Reader) *field.Error {
 	if obj.Spec.PasswordConfig == nil {
 		return nil
 	}
@@ -171,14 +286,15 @@ func validateExternalSuperuserSecret(ctx context.Context, obj *enterpriseApi.Pos
 	return nil
 }
 
-func validateAgainstClass(ctx context.Context, obj, oldObj *enterpriseApi.PostgresCluster, reader client.Reader, specUnchanged bool) field.ErrorList {
+func validateAgainstClass(ctx context.Context, obj, oldObj *platformApi.PostgresCluster, reader client.Reader, specUnchanged bool) field.ErrorList {
+	// Stored configuration must not block metadata or finalizer updates.
+	if specUnchanged {
+		return nil
+	}
 	var allErrs field.ErrorList
 
-	class := &enterpriseApi.PostgresClusterClass{}
+	class := &platformApi.PostgresClusterClass{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: obj.Spec.Class}, class); err != nil {
-		if apierrors.IsNotFound(err) && specUnchanged {
-			return nil
-		}
 		classPath := field.NewPath("spec").Child("class")
 		if apierrors.IsNotFound(err) {
 			allErrs = append(allErrs, field.Invalid(classPath, obj.Spec.Class,
@@ -198,7 +314,7 @@ func validateAgainstClass(ctx context.Context, obj, oldObj *enterpriseApi.Postgr
 	return allErrs
 }
 
-func validateStorageTransition(class *enterpriseApi.PostgresClusterClass, obj, oldObj *enterpriseApi.PostgresCluster) field.ErrorList {
+func validateStorageTransition(class *platformApi.PostgresClusterClass, obj, oldObj *platformApi.PostgresCluster) field.ErrorList {
 	if oldObj == nil {
 		return nil
 	}
@@ -220,7 +336,7 @@ func validateStorageTransition(class *enterpriseApi.PostgresClusterClass, obj, o
 // the RO pooler at instances<2 rather than failing, so this fail-fast lives here
 // (not in ValidateCrossResource) to reject explicit readOnly=true the cluster
 // can never satisfy.
-func validatePoolerEndpoints(class *enterpriseApi.PostgresClusterClass, obj *enterpriseApi.PostgresCluster) field.ErrorList {
+func validatePoolerEndpoints(class *platformApi.PostgresClusterClass, obj *platformApi.PostgresCluster) field.ErrorList {
 	merged := core.GetMergedConfig(class, obj)
 	if !core.PoolerReadOnlyRequested(merged) {
 		return nil
@@ -244,11 +360,11 @@ func toFieldErrors(errs []core.ConfigValidationError) field.ErrorList {
 }
 
 // GetPostgresClusterWarningsOnCreate returns warnings for PostgresCluster CREATE.
-func GetPostgresClusterWarningsOnCreate(obj *enterpriseApi.PostgresCluster) []string {
+func GetPostgresClusterWarningsOnCreate(obj *platformApi.PostgresCluster) []string {
 	return nil
 }
 
 // GetPostgresClusterWarningsOnUpdate returns warnings for PostgresCluster UPDATE.
-func GetPostgresClusterWarningsOnUpdate(obj, oldObj *enterpriseApi.PostgresCluster) []string {
+func GetPostgresClusterWarningsOnUpdate(obj, oldObj *platformApi.PostgresCluster) []string {
 	return nil
 }

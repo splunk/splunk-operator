@@ -17,14 +17,16 @@ limitations under the License.
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
 	pgcnpg "github.com/splunk/splunk-operator/pkg/postgresql/shared/cnpg"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -42,14 +44,14 @@ type poolerModel struct {
 	scheme         *runtime.Scheme
 	events         poolerEmitter
 	updateStatus   healthStatusUpdater
-	cluster        *enterprisev4.PostgresCluster
-	clusterClass   *enterprisev4.PostgresClusterClass
+	cluster        *platformv1alpha1.PostgresCluster
+	clusterClass   *platformv1alpha1.PostgresClusterClass
 	mergedConfig   *MergedConfig
 	contracts      *reconcileContracts
 	metricsEnabled bool
 }
 
-func newPoolerModel(c client.Client, scheme *runtime.Scheme, events poolerEmitter, updateStatus healthStatusUpdater, cluster *enterprisev4.PostgresCluster, clusterClass *enterprisev4.PostgresClusterClass, mergedConfig *MergedConfig, contracts *reconcileContracts) *poolerModel {
+func newPoolerModel(c client.Client, scheme *runtime.Scheme, events poolerEmitter, updateStatus healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, clusterClass *platformv1alpha1.PostgresClusterClass, mergedConfig *MergedConfig, contracts *reconcileContracts) *poolerModel {
 	model := &poolerModel{
 		client:       c,
 		scheme:       scheme,
@@ -66,7 +68,7 @@ func newPoolerModel(c client.Client, scheme *runtime.Scheme, events poolerEmitte
 
 func (p *poolerModel) poolerEnabled() bool {
 	return p.mergedConfig != nil && p.mergedConfig.Spec != nil &&
-		isPoolerEnabled(p.mergedConfig.Spec.ConnectionPooler)
+		PoolerEnabled(p.mergedConfig.Spec.ConnectionPooler)
 }
 
 func (p *poolerModel) poolerConfigPresent() bool {
@@ -100,16 +102,16 @@ func (p *poolerModel) rwPoolerWanted() bool {
 	return poolerReadWriteWanted(p.mergedConfig.Spec.ConnectionPooler)
 }
 
-// isPoolerEnabled reports whether the connection pooler is enabled by the
+// PoolerEnabled reports whether the connection pooler is enabled by the
 // supplied ConnectionPoolerEnableConfig (nil-safe).
-func isPoolerEnabled(c *enterprisev4.ConnectionPoolerEnableConfig) bool {
+func PoolerEnabled(c *platformv1alpha1.ConnectionPoolerEnableConfig) bool {
 	return c != nil && c.Enabled != nil && *c.Enabled
 }
 
 // poolerReadWriteWanted reports whether the RW pooler is opted-in. Default is
 // true when the parent struct exists; consumers should pair this with
-// isPoolerEnabled before acting on it.
-func poolerReadWriteWanted(c *enterprisev4.ConnectionPoolerEnableConfig) bool {
+// PoolerEnabled before acting on it.
+func poolerReadWriteWanted(c *platformv1alpha1.ConnectionPoolerEnableConfig) bool {
 	if c == nil {
 		return false
 	}
@@ -118,8 +120,8 @@ func poolerReadWriteWanted(c *enterprisev4.ConnectionPoolerEnableConfig) bool {
 
 // poolerReadOnlyWanted reports whether the RO pooler is opted-in. Default is
 // true when the parent struct exists; consumers should pair this with
-// isPoolerEnabled and the instances>=2 check before acting on it.
-func poolerReadOnlyWanted(c *enterprisev4.ConnectionPoolerEnableConfig) bool {
+// PoolerEnabled and the instances>=2 check before acting on it.
+func poolerReadOnlyWanted(c *platformv1alpha1.ConnectionPoolerEnableConfig) bool {
 	if c == nil {
 		return false
 	}
@@ -133,18 +135,18 @@ func PoolerReadOnlyRequested(merged *MergedConfig) bool {
 		return false
 	}
 	c := merged.Spec.ConnectionPooler
-	return isPoolerEnabled(c) && poolerReadOnlyWanted(c)
+	return PoolerEnabled(c) && poolerReadOnlyWanted(c)
 }
 
 // mergeConnectionPoolerEnable overlays cluster-level ConnectionPoolerEnableConfig
 // on top of the class-level defaults at the sub-field granularity, so cluster
 // overrides one field (e.g. ReadOnly) without dropping the class-supplied
 // values for the rest. Returns nil only when both inputs are nil.
-func mergeConnectionPoolerEnable(cluster, class *enterprisev4.ConnectionPoolerEnableConfig) *enterprisev4.ConnectionPoolerEnableConfig {
+func mergeConnectionPoolerEnable(cluster, class *platformv1alpha1.ConnectionPoolerEnableConfig) *platformv1alpha1.ConnectionPoolerEnableConfig {
 	if cluster == nil && class == nil {
 		return nil
 	}
-	out := &enterprisev4.ConnectionPoolerEnableConfig{}
+	out := &platformv1alpha1.ConnectionPoolerEnableConfig{}
 	if cluster != nil {
 		out.Enabled = cluster.Enabled
 		out.ReadWrite = cluster.ReadWrite
@@ -164,8 +166,10 @@ func mergeConnectionPoolerEnable(cluster, class *enterprisev4.ConnectionPoolerEn
 	return out
 }
 
-func (p *poolerModel) Name() string            { return pgcConstants.ComponentPooler }
-func (p *poolerModel) Requires() []contractKey { return []contractKey{contractCNPGCluster} }
+func (p *poolerModel) Name() string { return pgcconstants.ComponentPooler }
+func (p *poolerModel) Requires() []contractKey {
+	return []contractKey{contractCNPGCluster, contractTLSBackend, contractAuthority, contractEnvironmentNamer}
+}
 func (p *poolerModel) Provides() []contractKey { return nil }
 
 func (p *poolerModel) CheckContracts() error {
@@ -178,8 +182,11 @@ func (p *poolerModel) CheckContracts() error {
 func (p *poolerModel) Reconcile(ctx context.Context) error {
 	switch {
 	case !p.poolerEnabled():
-		if err := deleteConnectionPoolers(ctx, p.client, p.cluster); err != nil {
-			return newReconcileFailure(reasonPoolerReconciliationFailed, err)
+		for _, environmentName := range p.contracts.EnvironmentNamer.ManagedEnvironmentNames(p.contracts.Authority) {
+			environment := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: environmentName, Namespace: p.cluster.Namespace}}
+			if err := deleteConnectionPoolersForEnvironment(ctx, p.client, p.cluster, environment, p.contracts.EnvironmentNamer); err != nil {
+				return newReconcileFailure(reasonPoolerReconciliationFailed, err)
+			}
 		}
 		return nil
 	case !p.poolerConfigPresent():
@@ -211,9 +218,9 @@ func (p *poolerModel) Reconcile(ctx context.Context) error {
 func (p *poolerModel) reconcilePoolerEndpoint(ctx context.Context, poolerType string, wanted bool) error {
 	var err error
 	if wanted {
-		err = createAndUpdateConnectionPooler(ctx, p.client, p.scheme, p.cluster, p.mergedConfig, p.contracts.CNPGCluster, poolerType, p.metricsEnabled)
+		err = createAndUpdateConnectionPooler(ctx, p.client, p.scheme, p.cluster, p.mergedConfig, p.contracts.CNPGCluster, poolerType, p.metricsEnabled, p.contracts.EnvironmentNamer)
 	} else {
-		err = deleteConnectionPooler(ctx, p.client, p.cluster, poolerType)
+		err = deleteConnectionPoolerForEnvironment(ctx, p.client, p.cluster, p.contracts.CNPGCluster, poolerType, p.contracts.EnvironmentNamer)
 	}
 	if err == nil {
 		return nil
@@ -236,9 +243,6 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 	}
 
 	if !p.poolerEnabled() {
-		if !isSANPolicyConverged(p.contracts.CNPGCluster, p.poolerEnabled()) {
-			return newProvisioningHealth(poolerReady, reasonPoolerSANsPending, msgPoolerSANsPending), nil
-		}
 		p.cluster.Status.ConnectionPoolerStatus = nil
 		meta.RemoveStatusCondition(&p.cluster.Status.Conditions, string(poolerReady))
 		return newReadyHealth(poolerReady, reasonPoolerDisabled, msgPoolerDisabled), nil
@@ -246,21 +250,21 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 	if !p.poolerConfigPresent() {
 		return newFailedHealth(poolerReady, reasonPoolerConfigMissing, msgPoolerConfigMissing), fmt.Errorf("pooler config missing")
 	}
-	if p.contracts.CNPGCluster == nil {
-		return newPendingHealth(poolerReady, reasonCNPGProvisioning, msgCNPGPendingCreation), nil
-	}
 	if p.contracts.CNPGCluster.Status.Phase != cnpgv1.PhaseHealthy {
 		return newProvisioningHealth(poolerReady, reasonCNPGProvisioning, fmt.Sprintf(msgFmtCNPGClusterPhase, p.contracts.CNPGCluster.Status.Phase)), nil
 	}
 
-	if !isSANPolicyConverged(p.contracts.CNPGCluster, p.poolerEnabled()) {
-		return newProvisioningHealth(poolerReady, reasonPoolerSANsPending, msgPoolerSANsPending), nil
+	backend := p.contracts.TLSBackend
+	if !backend.observed {
+		backend = p.contracts.ServerTLS.ObserveCNPG(p.contracts.CNPGCluster.Status)
 	}
-
-	leafOK, leafErr := isServerTLSLeafAlignedWithSpec(ctx, p.client, p.cluster.Namespace, p.contracts.CNPGCluster)
+	if !backend.Converged {
+		return newProvisioningHealth(poolerReady, reasonPoolerTLSLeafPending, msgPoolerTLSLeafPending), nil
+	}
+	leafOK, leafErr := isServerTLSLeafAlignedWithPlan(ctx, p.client, p.cluster.Namespace, backend.ServerTLSSecret, p.contracts.ServerTLS)
 	if errors.Is(leafErr, errServerTLSLeafInvalid) {
 		logger := logging.FromContext(ctx)
-		secretName := serverTLSSecretNameFromCNPG(p.contracts.CNPGCluster)
+		secretName := backend.ServerTLSSecret
 		logger.Error("server TLS secret cannot be parsed; cluster requires investigation",
 			"error", leafErr.Error(), "namespace", p.cluster.Namespace,
 			"pgCluster", p.cluster.Name, "secret", secretName)
@@ -282,7 +286,7 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 	var rwExists, roExists bool
 	var err error
 	if rwWanted {
-		rwExists, err = poolerExists(ctx, p.client, p.cluster, readWriteEndpoint)
+		rwExists, err = poolerExistsForEnvironment(ctx, p.client, p.cluster, p.contracts.CNPGCluster, readWriteEndpoint, p.contracts.EnvironmentNamer)
 		if err != nil {
 			msg := fmt.Sprintf("failed to sync pooler status for PostgresCluster %s — check operator logs", p.cluster.Name)
 			p.events.emitWarning(p.cluster, EventPoolerReconcileFailed, msg)
@@ -290,7 +294,7 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 		}
 	}
 	if roWanted {
-		roExists, err = poolerExists(ctx, p.client, p.cluster, readOnlyEndpoint)
+		roExists, err = poolerExistsForEnvironment(ctx, p.client, p.cluster, p.contracts.CNPGCluster, readOnlyEndpoint, p.contracts.EnvironmentNamer)
 		if err != nil {
 			msg := fmt.Sprintf("failed to sync pooler status for PostgresCluster %s — check operator logs", p.cluster.Name)
 			p.events.emitWarning(p.cluster, EventPoolerReconcileFailed, msg)
@@ -306,7 +310,7 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 	if rwWanted {
 		rwPooler = &cnpgv1.Pooler{}
 		if err := p.client.Get(ctx, types.NamespacedName{
-			Name:      poolerResourceName(p.cluster.Name, readWriteEndpoint),
+			Name:      poolerResourceName(p.contracts.EnvironmentNamer.EnvironmentName(p.cluster.Name, p.contracts.CNPGCluster.Name), readWriteEndpoint),
 			Namespace: p.cluster.Namespace,
 		}, rwPooler); err != nil {
 			if !apierrors.IsNotFound(err) {
@@ -320,7 +324,7 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 	if roWanted {
 		roPooler = &cnpgv1.Pooler{}
 		if err := p.client.Get(ctx, types.NamespacedName{
-			Name:      poolerResourceName(p.cluster.Name, readOnlyEndpoint),
+			Name:      poolerResourceName(p.contracts.EnvironmentNamer.EnvironmentName(p.cluster.Name, p.contracts.CNPGCluster.Name), readOnlyEndpoint),
 			Namespace: p.cluster.Namespace,
 		}, roPooler); err != nil {
 			if !apierrors.IsNotFound(err) {
@@ -335,7 +339,7 @@ func (p *poolerModel) computeHealth(ctx context.Context, reconcileErr error) (co
 		return newPendingHealth(poolerReady, reasonPoolerCreating, msgPoolersNotReady), nil
 	}
 
-	p.cluster.Status.ConnectionPoolerStatus = &enterprisev4.ConnectionPoolerStatus{
+	p.cluster.Status.ConnectionPoolerStatus = &platformv1alpha1.ConnectionPoolerStatus{
 		Enabled:          true,
 		ReadWriteEnabled: rwWanted,
 		ReadOnlyEnabled:  roWanted,
@@ -349,10 +353,17 @@ func poolerResourceName(clusterName, poolerType string) string {
 	return fmt.Sprintf("%s%s%s", clusterName, defaultPoolerSuffix, poolerType)
 }
 
-func poolerExists(ctx context.Context, c client.Client, cluster *enterprisev4.PostgresCluster, poolerType string) (bool, error) {
+func observedEnvironmentName(environment *cnpgv1.Cluster) string {
+	if environment == nil {
+		return ""
+	}
+	return environment.Name
+}
+
+func poolerExistsForEnvironment(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster, environment *cnpgv1.Cluster, poolerType string, environmentNamer clusteridentity.EnvironmentNamer) (bool, error) {
 	pooler := &cnpgv1.Pooler{}
 	err := c.Get(ctx, types.NamespacedName{
-		Name:      poolerResourceName(cluster.Name, poolerType),
+		Name:      poolerResourceName(environmentNamer.EnvironmentName(cluster.Name, observedEnvironmentName(environment)), poolerType),
 		Namespace: cluster.Namespace,
 	}, pooler)
 	if apierrors.IsNotFound(err) {
@@ -386,26 +397,26 @@ func isPoolerReady(pooler *cnpgv1.Pooler) bool {
 }
 
 // createOrUpdateConnectionPoolers creates RW and RO poolers if they don't exist.
-func createOrUpdateConnectionPoolers(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *enterprisev4.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerMetricsEnabled bool) error {
-	if err := createAndUpdateConnectionPooler(ctx, c, scheme, cluster, cfg, cnpgCluster, readWriteEndpoint, poolerMetricsEnabled); err != nil {
+func createOrUpdateConnectionPoolers(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *platformv1alpha1.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerMetricsEnabled bool, environmentNamer clusteridentity.EnvironmentNamer) error {
+	if err := createAndUpdateConnectionPooler(ctx, c, scheme, cluster, cfg, cnpgCluster, readWriteEndpoint, poolerMetricsEnabled, environmentNamer); err != nil {
 		return fmt.Errorf("reconciling RW pooler: %w", err)
 	}
-	if err := createAndUpdateConnectionPooler(ctx, c, scheme, cluster, cfg, cnpgCluster, readOnlyEndpoint, poolerMetricsEnabled); err != nil {
+	if err := createAndUpdateConnectionPooler(ctx, c, scheme, cluster, cfg, cnpgCluster, readOnlyEndpoint, poolerMetricsEnabled, environmentNamer); err != nil {
 		return fmt.Errorf("reconciling RO pooler: %w", err)
 	}
 	return nil
 }
 
-func createAndUpdateConnectionPooler(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *enterprisev4.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerType string, poolerMetricsEnabled bool) error {
+func createAndUpdateConnectionPooler(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *platformv1alpha1.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerType string, poolerMetricsEnabled bool, environmentNamer clusteridentity.EnvironmentNamer) error {
 	logger := logging.FromContext(ctx).With("func", "createAndUpdateConnectionPooler")
-	poolerName := poolerResourceName(cluster.Name, poolerType)
+	poolerName := poolerResourceName(environmentNamer.EnvironmentName(cluster.Name, cnpgCluster.Name), poolerType)
 	existing := &cnpgv1.Pooler{}
 	err := c.Get(ctx, types.NamespacedName{Name: poolerName, Namespace: cluster.Namespace}, existing)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	if apierrors.IsNotFound(err) {
-		desired, err := buildCNPGPooler(scheme, cluster, cfg, cnpgCluster, poolerType, poolerMetricsEnabled)
+		desired, err := buildCNPGPooler(scheme, cluster, cfg, cnpgCluster, poolerType, poolerMetricsEnabled, environmentNamer)
 		if err != nil {
 			return err
 		}
@@ -413,7 +424,7 @@ func createAndUpdateConnectionPooler(ctx context.Context, c client.Client, schem
 		return c.Create(ctx, desired)
 	}
 
-	desired, err := buildCNPGPooler(scheme, cluster, cfg, cnpgCluster, poolerType, poolerMetricsEnabled)
+	desired, err := buildCNPGPooler(scheme, cluster, cfg, cnpgCluster, poolerType, poolerMetricsEnabled, environmentNamer)
 	if err != nil {
 		return err
 	}
@@ -433,10 +444,7 @@ func createAndUpdateConnectionPooler(ctx context.Context, c client.Client, schem
 func normalizeCNPGPoolerSpec(spec cnpgv1.PoolerSpec) normalizedCNPGPoolerSpec {
 	normalized := normalizedCNPGPoolerSpec{
 		ClusterName: spec.Cluster.Name,
-		Type:        string(spec.Type),
-	}
-	if normalized.Type == "" {
-		normalized.Type = string(cnpgv1.PoolerTypeRW)
+		Type:        string(cmp.Or(spec.Type, cnpgv1.PoolerTypeRW)),
 	}
 	if spec.Instances != nil {
 		normalized.Instances = *spec.Instances
@@ -444,34 +452,45 @@ func normalizeCNPGPoolerSpec(spec cnpgv1.PoolerSpec) normalizedCNPGPoolerSpec {
 		normalized.Instances = 1
 	}
 	if spec.PgBouncer != nil {
-		normalized.PoolMode = string(spec.PgBouncer.PoolMode)
-		if normalized.PoolMode == "" {
-			normalized.PoolMode = string(cnpgv1.PgBouncerPoolModeSession)
-		}
+		normalized.PoolMode = string(cmp.Or(spec.PgBouncer.PoolMode, cnpgv1.PgBouncerPoolModeSession))
 		if len(spec.PgBouncer.Parameters) > 0 {
 			normalized.Parameters = spec.PgBouncer.Parameters
 		}
 	}
-	if spec.Template != nil {
-		if len(spec.Template.ObjectMeta.Annotations) > 0 {
-			normalized.TemplateAnnotations = spec.Template.ObjectMeta.Annotations
-		}
-		for _, container := range spec.Template.Spec.Containers {
-			normalized.TemplateContainers = append(normalized.TemplateContainers, container.Name)
+	if spec.Template == nil {
+		return normalized
+	}
+	if len(spec.Template.ObjectMeta.Annotations) > 0 {
+		normalized.TemplateAnnotations = spec.Template.ObjectMeta.Annotations
+	}
+	normalized.ImagePullSecrets = spec.Template.Spec.ImagePullSecrets
+	if len(normalized.ImagePullSecrets) == 0 {
+		normalized.ImagePullSecrets = nil
+	}
+	for _, container := range spec.Template.Spec.Containers {
+		normalized.TemplateContainers = append(normalized.TemplateContainers, container.Name)
+		if container.Name == pgBouncerContainerName {
+			normalized.Image = container.Image
 		}
 	}
 	return normalized
 }
 
-func buildCNPGPooler(scheme *runtime.Scheme, cluster *enterprisev4.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerType string, poolerMetricsEnabled bool) (*cnpgv1.Pooler, error) {
+func buildCNPGPooler(scheme *runtime.Scheme, cluster *platformv1alpha1.PostgresCluster, cfg *MergedConfig, cnpgCluster *cnpgv1.Cluster, poolerType string, poolerMetricsEnabled bool, environmentNamer clusteridentity.EnvironmentNamer) (*cnpgv1.Pooler, error) {
 	if cfg == nil || cfg.CNPG == nil || cfg.CNPG.ConnectionPooler == nil {
 		return nil, fmt.Errorf("connection pooler config is required")
+	}
+	if cfg.Spec == nil || cfg.Spec.Images == nil {
+		return nil, fmt.Errorf("cluster image configuration is required")
+	}
+	if cfg.Spec.Images.PgBouncer == "" {
+		return nil, fmt.Errorf("spec.images.pgbouncer is required to build a Pooler")
 	}
 	pc := cfg.CNPG.ConnectionPooler
 	instances := *pc.Instances
 	mode := cnpgv1.PgBouncerPoolMode(*pc.Mode)
 	pooler := &cnpgv1.Pooler{
-		ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, poolerType), Namespace: cluster.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(environmentNamer.EnvironmentName(cluster.Name, cnpgCluster.Name), poolerType), Namespace: cluster.Namespace},
 		Spec: cnpgv1.PoolerSpec{
 			Cluster:   cnpgv1.LocalObjectReference{Name: cnpgCluster.Name},
 			Instances: &instances,
@@ -488,12 +507,13 @@ func buildCNPGPooler(scheme *runtime.Scheme, cluster *enterprisev4.PostgresClust
 	}
 	// Template is always set so that annotation removal is explicit in merge patches.
 	// CNPG's Pooler CRD requires template.spec.containers to be present — a minimal
-	// named container lets CNPG's podspec builder merge in the real PgBouncer
-	// image/command/ports while still carrying our annotations.
+	// named container supplies our pinned image while CNPG merges command/ports
+	// and other defaults alongside our annotations.
 	pooler.Spec.Template = &cnpgv1.PodTemplateSpec{
 		ObjectMeta: cnpgv1.Metadata{Annotations: poolerAnnotations},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "pgbouncer"}},
+			Containers:       []corev1.Container{{Name: pgBouncerContainerName, Image: string(cfg.Spec.Images.PgBouncer)}},
+			ImagePullSecrets: append([]corev1.LocalObjectReference(nil), cfg.Spec.Images.ImagePullSecrets...),
 		},
 	}
 	if err := ctrl.SetControllerReference(cluster, pooler, scheme); err != nil {
@@ -503,20 +523,24 @@ func buildCNPGPooler(scheme *runtime.Scheme, cluster *enterprisev4.PostgresClust
 }
 
 // deleteConnectionPoolers removes RW and RO poolers if they exist.
-func deleteConnectionPoolers(ctx context.Context, c client.Client, cluster *enterprisev4.PostgresCluster) error {
+func deleteConnectionPoolers(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster, environmentNamer clusteridentity.EnvironmentNamer) error {
+	conventional := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace}}
+	return deleteConnectionPoolersForEnvironment(ctx, c, cluster, conventional, environmentNamer)
+}
+
+func deleteConnectionPoolersForEnvironment(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster, environment *cnpgv1.Cluster, environmentNamer clusteridentity.EnvironmentNamer) error {
 	for _, poolerType := range []string{readWriteEndpoint, readOnlyEndpoint} {
-		if err := deleteConnectionPooler(ctx, c, cluster, poolerType); err != nil {
+		if err := deleteConnectionPoolerForEnvironment(ctx, c, cluster, environment, poolerType, environmentNamer); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// deleteConnectionPooler removes a single pooler (by type) if it exists.
-func deleteConnectionPooler(ctx context.Context, c client.Client, cluster *enterprisev4.PostgresCluster, poolerType string) error {
+func deleteConnectionPoolerForEnvironment(ctx context.Context, c client.Client, cluster *platformv1alpha1.PostgresCluster, environment *cnpgv1.Cluster, poolerType string, environmentNamer clusteridentity.EnvironmentNamer) error {
 	logger := logging.FromContext(ctx).With("func", "deleteConnectionPooler")
-	poolerName := poolerResourceName(cluster.Name, poolerType)
-	exist, err := poolerExists(ctx, c, cluster, poolerType)
+	poolerName := poolerResourceName(environmentNamer.EnvironmentName(cluster.Name, observedEnvironmentName(environment)), poolerType)
+	exist, err := poolerExistsForEnvironment(ctx, c, cluster, environment, poolerType, environmentNamer)
 	if err != nil {
 		return fmt.Errorf("checking pooler existence: %w", err)
 	}
@@ -529,6 +553,9 @@ func deleteConnectionPooler(ctx context.Context, c client.Client, cluster *enter
 			return nil
 		}
 		return fmt.Errorf("getting pooler %s: %w", poolerName, err)
+	}
+	if !metav1.IsControlledBy(pooler, cluster) {
+		return nil
 	}
 	logger.InfoContext(ctx, "CNPG Pooler deletion started", "name", poolerName)
 	if err := c.Delete(ctx, pooler); err != nil && !apierrors.IsNotFound(err) {

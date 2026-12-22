@@ -4,6 +4,12 @@ parent: PostgreSQL
 nav_order: 0.5
 ---
 
+Image references below are template variables. Set them to approved complete
+`tag@sha256` references and render standalone YAML with `envsubst` before applying.
+See [image configuration](quickstart.md#3-create-a-postgresql-cluster) for the
+required numeric-leading PostgreSQL tags and same-namespace pull Secrets.
+
+
 # Integration & Onboarding Guide
 
 This guide is for anyone integrating a workload with the Splunk Operator's PostgreSQL support —
@@ -35,8 +41,8 @@ PostgresDatabase        (namespaced, application databases + roles on that clust
 - **`PostgresDatabase`** declares one or more application databases (and their login roles) on an
   existing `PostgresCluster` in the *same namespace*.
 
-The rest of this guide walks through each layer in order, then covers two cross-cutting use cases:
-connection pooling, and shared vs. dedicated clusters.
+This guide explains how to configure each resource.
+It also covers connection pooling, shared versus dedicated clusters, and Splunk-managed sidecars.
 
 For deep dives on specific operational topics not covered here, see:
 [Connecting with TLS](connecting-to-postgres-with-TLS.md),
@@ -102,7 +108,7 @@ overridable by any `PostgresCluster` that uses the class):
 | `spec.cnpg` | required with CNPG | Holds CloudNativePG-specific platform policy for the class. |
 | `spec.config.instances` | overridable | Instance count (1 = no HA; 3+ recommended for production). |
 | `spec.config.storage` | overridable | Per-instance PVC size. Can only be *increased* later, never decreased. |
-| `spec.config.postgresVersion` | overridable | Major/minor version. Major version can only go up once set. |
+| `spec.config.postgresVersion` | overridable | Major/minor version, default `17`. Major version can only go up once set. |
 | `spec.config.resources` | overridable | CPU/memory requests and limits, shared by all instances. |
 | `spec.config.postgresqlConfig` | overridable | `postgresql.conf` parameters, cluster-wide. |
 | `spec.config.pgHBA` | overridable | `pg_hba.conf` rules, cluster-wide. |
@@ -118,13 +124,13 @@ Since a class can't be edited after creation, platform teams instead maintain a 
 different tiers, and consumers pick the one that fits. The repo ships representative examples you
 can adapt:
 
-- [`config/samples/enterprise_v4_postgresclusterclass_dev.yaml`](../../config/samples/enterprise_v4_postgresclusterclass_dev.yaml) —
+- [`config/samples/platform_v1alpha1_postgresclusterclass_dev.yaml`](../../config/samples/platform_v1alpha1_postgresclusterclass_dev.yaml) —
   single instance, minimal resources (500m/1Gi requests), `primaryUpdateMethod: restart`. Suitable
   for development/test workloads that can tolerate restarts.
-- [`config/samples/enterprise_v4_postgresclusterclass_prod.yaml`](../../config/samples/enterprise_v4_postgresclusterclass_prod.yaml) —
+- [`config/samples/platform_v1alpha1_postgresclusterclass_prod.yaml`](../../config/samples/platform_v1alpha1_postgresclusterclass_prod.yaml) —
   3 instances (HA), tuned `postgresqlConfig` for OLTP, SSL-only `pgHBA`, `primaryUpdateMethod:
   switchover`, and a 3-instance transaction-mode pooler. Suitable for production workloads.
-- [`config/samples/enterprise_v4_postgresclusterclass_backup.yaml`](../../config/samples/enterprise_v4_postgresclusterclass_backup.yaml) —
+- [`config/samples/platform_v1alpha1_postgresclusterclass_backup.yaml`](../../config/samples/platform_v1alpha1_postgresclusterclass_backup.yaml) —
   adds a daily volume-snapshot backup schedule on top of a mid-tier resource profile.
 
 If none of these fit — for example, a workload needs more memory than the `prod` class's 8Gi
@@ -137,7 +143,7 @@ does not need a read-only pooler:
 
 ```yaml
 # PostgresClusterClass is cluster-scoped; do not set metadata.namespace.
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-memory-heavy
@@ -150,7 +156,7 @@ spec:
     # Storage is a per-instance PVC size. Storage tier/class is not exposed by
     # this API today; use a larger size here, not a storageClassName field.
     storage: 250Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     # CPU/memory apply to every PostgreSQL instance in clusters using this class.
     resources:
       requests:
@@ -213,23 +219,31 @@ Most `spec.config` fields from the class can be overridden per-cluster, with gua
 - `storage` — can only be increased, never decreased, relative to the class default or a prior
   value.
 - `postgresVersion` — major version can only go up, never down, once set.
+- `images` — required per-cluster image mapping, with `postgresql` entries keyed by
+  supported major (`"17"` or `"18"`). Each image requires `tag@sha256`; a PostgreSQL
+  tag must start with its mapped major. The effective `postgresVersion` must have an
+  entry. `images.pgbouncer` is required when pooling is enabled, including through
+  class defaults. These images are never inherited or generated by the operator.
+- `images.imagePullSecrets` — optional same-namespace registry credentials passed
+  to both PostgreSQL and PgBouncer pods. Changing/removing references or changing
+  a mapped image is reconciled, including repair of out-of-band edits.
 - `instances`, `resources`, `postgresqlConfig`, `pgHBA`, `backup` (generic fields), `monitoring`,
   `connectionPooler` — freely overridable within the class's platform-policy constraints.
 - `clusterDeletionPolicy` (`Delete` or `Retain`, default `Retain`) — what happens to the underlying
   CNPG `Cluster` when this `PostgresCluster` is deleted.
 - `passwordConfig` and `bootstrapFrom` — settable at creation but **immutable** afterward.
 
-Reference samples (do not need to be modified to use as a starting point):
+Reference sample templates (render image variables using `envsubst` before applying):
 
-- [`config/samples/enterprise_v4_postgrescluster_dev.yaml`](../../config/samples/enterprise_v4_postgrescluster_dev.yaml) —
-  built on `postgresql-dev`, overrides `storage`, `postgresVersion`, and `resources` above the
-  class defaults.
-- [`config/samples/enterprise_v4_postgrescluster_prod.yaml`](../../config/samples/enterprise_v4_postgrescluster_prod.yaml) —
+- [`config/samples/platform_v1alpha1_postgrescluster_dev.yaml`](../../config/samples/platform_v1alpha1_postgrescluster_dev.yaml) —
+  built on `postgresql-dev`, overrides `storage` and `resources`, explicitly selects PostgreSQL 17,
+  with required `${TEST_PG17_IMAGE}` and `${TEST_PGBOUNCER_IMAGE}` inputs.
+- [`config/samples/platform_v1alpha1_postgrescluster_prod.yaml`](../../config/samples/platform_v1alpha1_postgrescluster_prod.yaml) —
   built on `postgresql-prod`. Note that this sample currently overrides `instances: 1`, while the
   `postgresql-prod` class uses `primaryUpdateMethod: switchover` and enables a read-only pooler by
   default. That combination is not a production-ready shape and may be rejected by admission; omit
   the override or set `instances >= 2` when using the production class.
-- [`config/samples/enterprise_v4_postgrescluster_backup.yaml`](../../config/samples/enterprise_v4_postgrescluster_backup.yaml) —
+- [`config/samples/platform_v1alpha1_postgrescluster_backup.yaml`](../../config/samples/platform_v1alpha1_postgrescluster_backup.yaml) —
   built on `postgresql-backup`, overrides only the backup schedule.
 
 For TLS enforcement today, see [Connecting to PostgreSQL with TLS](connecting-to-postgres-with-TLS.md)
@@ -259,7 +273,7 @@ platform-policy pooler settings.
 Complete example — transaction-mode PgBouncer with RW and RO pooler endpoints:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-pooler-transaction
@@ -269,7 +283,7 @@ spec:
     # RO pooler endpoints require an effective instance count of at least 2.
     instances: 3
     storage: 100Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "2"
@@ -300,16 +314,23 @@ spec:
         max_client_conn: "300"
         default_pool_size: "30"
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: orders-postgres
   namespace: orders
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: postgresql-pooler-transaction
   clusterDeletionPolicy: Retain
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: orders-db
@@ -362,13 +383,14 @@ Required fields and impact:
 A `PostgresDatabase` declares one or more application databases on an existing `PostgresCluster`
 via `spec.clusterRef.name` — a same-namespace reference (see
 [No cross-namespace access](#no-cross-namespace-access)) that is **immutable** after creation. Each
-entry in `spec.databases[]` (1–10 per resource) produces a `<name>_admin` and `<name>_rw`
+entry in `spec.databases[]` (1–10 per resource) produces `<name>_admin` and `<name>_rw` roles by
+default. `adminRoleName` and `rwRoleName` can override those names. Provisioning also creates the
 PostgreSQL role, generated credential Secrets, and a connection ConfigMap. See
 [PostgresDatabase Managed Roles](postgresdatabase-managed-roles.md) for the full role-reconciliation
 and deletion-policy behavior.
 
 Reference sample:
-[`config/samples/enterprise_v4_postgresdatabase.yaml`](../../config/samples/enterprise_v4_postgresdatabase.yaml) —
+[`config/samples/platform_v1alpha1_postgresdatabase.yaml`](../../config/samples/platform_v1alpha1_postgresdatabase.yaml) —
 one `PostgresDatabase` declaring two databases (`kvstore`, `analytics`) against a single cluster.
 
 ### Shared cluster vs. dedicated cluster
@@ -381,7 +403,7 @@ entries in one `PostgresDatabase`'s `databases[]` list, or as separate `Postgres
 in the same namespace all referencing the same `clusterRef`:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-shared-standard
@@ -392,7 +414,7 @@ spec:
     # same failure and maintenance domain.
     instances: 3
     storage: 100Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "2"
@@ -418,16 +440,23 @@ spec:
         max_client_conn: "300"
         default_pool_size: "30"
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: shared-postgres
   namespace: shared-ns
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: postgresql-shared-standard
   clusterDeletionPolicy: Retain
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: team-a-db
@@ -439,7 +468,7 @@ spec:
     - name: teamaapp
       deletionPolicy: Delete
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: team-b-db
@@ -470,7 +499,7 @@ Required fields and impact:
 - `PostgresCluster.spec.class` selects the shared sizing, PostgreSQL version, backup, TLS, and pooler
   policy for every database on the cluster.
 - Each `PostgresDatabase.spec.clusterRef.name` must match a `PostgresCluster` in the same namespace.
-- Each `databases[].name` gets its own PostgreSQL database plus `<name>_admin` and `<name>_rw` roles.
+- Each `databases[].name` gets its own PostgreSQL database plus configured admin and read-write roles (defaulting to `<name>_admin` and `<name>_rw`).
 - `deletionPolicy` is per database entry, so one team's retention choice does not change another
   team's entry when deleting a `PostgresDatabase`; cluster-level deletion is controlled by
   `PostgresCluster.spec.clusterDeletionPolicy`.
@@ -478,7 +507,7 @@ Required fields and impact:
 **Dedicated cluster** — one `PostgresCluster` (and its own `PostgresDatabase`) per workload:
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: postgresql-dedicated-prod
@@ -487,7 +516,7 @@ spec:
   config:
     instances: 3
     storage: 200Gi
-    postgresVersion: "18"
+    postgresVersion: "17"
     resources:
       requests:
         cpu: "4"
@@ -515,12 +544,19 @@ spec:
         max_client_conn: "200"
         default_pool_size: "25"
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: team-c-postgres
   namespace: team-c
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: postgresql-dedicated-prod
   # Dedicated clusters can still override class defaults when this workload needs
   # a larger shape than the baseline class.
@@ -534,7 +570,7 @@ spec:
       memory: "40Gi"
   clusterDeletionPolicy: Retain
 ---
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresDatabase
 metadata:
   name: team-c-db
@@ -649,11 +685,27 @@ database-level authorization, and it does not replace PostgreSQL roles or Kubern
 
 Required fields and impact:
 
-- Database names must begin with a lowercase letter and contain only lowercase letters and digits;
-  underscores and hyphens are rejected at admission. Generated Secret names are therefore
+- Database names must be 1–30 characters, begin with a lowercase letter, and end with a lowercase
+  letter or digit. Internal hyphens, including repeated hyphens (`tenant--abc`), are supported;
+  uppercase letters, underscores, spaces, and leading/trailing hyphens are rejected at admission.
+  The form `-bg-<10 lowercase hexadecimal digits>-` is reserved for operator-created blue/green
+  resources. For example, `primary-bg-0123456789-c` is rejected so it cannot alias the generated
+  resource for database `c` after cutover. Names such as `tenant--abc` and `tenant-bg-dev` remain valid.
+  Database names are preserved in PostgreSQL, default roles (`<database>_admin` and `<database>_rw`),
+  connection metadata, and workload mount selectors. Generated Secret names are therefore
   predictable as `<PostgresDatabase>-<database>-admin` and `<PostgresDatabase>-<database>-rw`. The
   exact names are also published in `PostgresDatabase.status.databases[].adminUserSecretRef` and
   `rwUserSecretRef`.
+  Generated-name collisions are rejected during reconciliation. For example, resource/database
+  pairs `a-b`/`c` and `a`/`b-c` both derive `a-b-c-*`; choose different resource names. The
+  conflicting request cannot modify, delete, or retain another request's resources.
+  Generated credentials record their originating PostgresDatabase in
+  `platform.splunk.com/credential-owner`. Older unowned credentials can be recovered through
+  their owner's published status references or retention marker; ambiguous unowned Secrets
+  require restoring the original owner reference instead of being adopted by name alone.
+- KVService's `spec.postgres.databaseName` selects the database hosting tenant data and uses
+  its existing lowercase-letter/digit naming rule, starting with a letter. Its default is
+  `kvstore`. KVService tenant IDs follow a separate naming contract from this selector.
 - `subjects[].name` must be the ServiceAccount used by the consuming workload Pods.
 - `podSelector.matchLabels` on the `NetworkPolicy` selects the database-side Pods to protect.
 - `ingress[].from[].podSelector` selects the application Pods allowed to connect.
@@ -668,6 +720,16 @@ Required fields and impact:
   leaving one workload able to read another's database credentials.
 - Relying on `NetworkPolicy` alone for tenant isolation — it controls network reachability, not who
   can read database passwords or what a database role can do after connecting.
+
+## Splunk-managed sidecars
+
+A Splunk-managed sidecar runs alongside `splunkd` inside the `splunk` container.
+For Enterprise `v4` `Standalone` and `SearchHeadCluster` workloads, add `spec.postgresDatabaseMounts` to mount an existing database's connection files.
+The operator mounts connection metadata, a read-write password, and a CA certificate from resources in the same namespace.
+Add `includeAdmin: true` only when the sidecar needs database-owner credentials.
+
+See [Database connections for Splunk sidecars](splunk-sidecar-database-connections.md) for resource examples and TLS configuration.
+The mount does not start the sidecar or configure its database client.
 
 ## No cross-namespace access
 

@@ -20,20 +20,15 @@ import (
 	"fmt"
 	"regexp"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/validation/field"
-
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	"github.com/splunk/splunk-operator/pkg/config"
+	"github.com/splunk/splunk-operator/pkg/splunk/common"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // storageCapacityRegex validates storage capacity format (e.g., "10Gi", "100Gi")
 var storageCapacityRegex = regexp.MustCompile(`^[0-9]+Gi$`)
-
-const (
-	splunkKVStoreDefaultTypeEnv = "SPLUNK_KVSTORE_DEFAULT_TYPE"
-	splunkKVStoreTypeLocal      = "local"
-)
 
 // validateCommonSplunkSpec validates fields common to all Splunk CRDs
 func validateCommonSplunkSpec(spec *enterpriseApi.CommonSplunkSpec, fldPath *field.Path) field.ErrorList {
@@ -44,12 +39,7 @@ func validateCommonSplunkSpec(spec *enterpriseApi.CommonSplunkSpec, fldPath *fie
 	// - LivenessInitialDelaySeconds: +kubebuilder:validation:Minimum=0
 	// - ReadinessInitialDelaySeconds: +kubebuilder:validation:Minimum=0
 
-	// Reject spec.certs[] when the CertManagement feature is disabled, since the
-	// reconciler silently no-ops it in that state (see certs.ReconcileCerts).
-	if len(spec.Certs) > 0 && !config.DefaultMutableFeatureGate.Enabled(config.CertManagement) {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("certs"),
-			"the CertManagement feature is not enabled; set --feature-gates=CertManagement=true to activate"))
-	}
+	allErrs = append(allErrs, validateCommonWorkloadSpec(&spec.CommonWorkloadSpec, fldPath)...)
 
 	// Validate EtcVolumeStorageConfig
 	allErrs = append(allErrs, validateStorageConfig(&spec.EtcVolumeStorageConfig, fldPath.Child("etcVolumeStorageConfig"))...)
@@ -57,9 +47,38 @@ func validateCommonSplunkSpec(spec *enterpriseApi.CommonSplunkSpec, fldPath *fie
 	// Validate VarVolumeStorageConfig
 	allErrs = append(allErrs, validateStorageConfig(&spec.VarVolumeStorageConfig, fldPath.Child("varVolumeStorageConfig"))...)
 
+	// Validate probe configurations
+	if spec.LivenessProbe != nil {
+		allErrs = append(allErrs, validateProbe(spec.LivenessProbe, fldPath.Child("livenessProbe"))...)
+	}
+	if spec.ReadinessProbe != nil {
+		allErrs = append(allErrs, validateProbe(spec.ReadinessProbe, fldPath.Child("readinessProbe"))...)
+	}
+	if spec.StartupProbe != nil {
+		allErrs = append(allErrs, validateProbe(spec.StartupProbe, fldPath.Child("startupProbe"))...)
+	}
+
+	return allErrs
+}
+
+// validateCommonWorkloadSpec validates workload settings shared by Enterprise and KVService.
+func validateCommonWorkloadSpec(spec *enterpriseApi.CommonWorkloadSpec, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+
+	// Reject spec.certs[] when the CertManagement feature is disabled, since the
+	// reconciler silently no-ops it in that state (see certs.ReconcileCerts).
+	if len(spec.Certs) > 0 && !config.DefaultMutableFeatureGate.Enabled(config.CertManagement) {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("certs"),
+			"the CertManagement feature is not enabled; set --feature-gates=CertManagement=true to activate"))
+	}
+
 	// Validate extraEnv uniqueness by Name
 	seenEnvNames := make(map[string]int) // map name -> first index seen
 	for i, env := range spec.ExtraEnv {
+		if env.Name == common.KVServiceEnabledEnvName {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("extraEnv").Index(i).Child("name"),
+				"SPLUNK_KVSERVICE_ENABLED is managed by the operator from namespace KVService configuration"))
+		}
 		if firstIdx, exists := seenEnvNames[env.Name]; exists {
 			allErrs = append(allErrs, field.Duplicate(
 				fldPath.Child("extraEnv").Index(i).Child("name"),
@@ -68,13 +87,6 @@ func validateCommonSplunkSpec(spec *enterpriseApi.CommonSplunkSpec, fldPath *fie
 			seenEnvNames[env.Name] = i
 		}
 
-		if env.Name == splunkKVStoreDefaultTypeEnv &&
-			env.Value != splunkKVStoreTypeLocal {
-			allErrs = append(allErrs, field.NotSupported(
-				fldPath.Child("extraEnv").Index(i).Child("value"),
-				env.Value,
-				[]string{splunkKVStoreTypeLocal}))
-		}
 	}
 
 	// Validate imagePullSecrets uniqueness by Name
@@ -87,17 +99,6 @@ func validateCommonSplunkSpec(spec *enterpriseApi.CommonSplunkSpec, fldPath *fie
 		} else {
 			seenSecretNames[secret.Name] = i
 		}
-	}
-
-	// Validate probe configurations
-	if spec.LivenessProbe != nil {
-		allErrs = append(allErrs, validateProbe(spec.LivenessProbe, fldPath.Child("livenessProbe"))...)
-	}
-	if spec.ReadinessProbe != nil {
-		allErrs = append(allErrs, validateProbe(spec.ReadinessProbe, fldPath.Child("readinessProbe"))...)
-	}
-	if spec.StartupProbe != nil {
-		allErrs = append(allErrs, validateProbe(spec.StartupProbe, fldPath.Child("startupProbe"))...)
 	}
 
 	// Validate resource requests <= limits

@@ -23,20 +23,27 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	"github.com/splunk/splunk-operator/pkg/config"
 )
 
 func TestNewWebhookServer(t *testing.T) {
 	options := WebhookServerOptions{
-		Port:    9443,
-		CertDir: "/tmp/certs",
+		Validators: DefaultValidators,
 	}
 
 	server := NewWebhookServer(options)
@@ -44,15 +51,59 @@ func TestNewWebhookServer(t *testing.T) {
 	if server == nil {
 		t.Fatal("expected non-nil server")
 	}
-	if server.options.Port != 9443 {
-		t.Errorf("expected port 9443, got %d", server.options.Port)
-	}
-	if server.options.CertDir != "/tmp/certs" {
-		t.Errorf("expected certDir /tmp/certs, got %s", server.options.CertDir)
+	if len(server.options.Validators) != len(DefaultValidators) {
+		t.Errorf("expected %d validators, got %d", len(DefaultValidators), len(server.options.Validators))
 	}
 }
 
+func TestHandleValidateFreezesPostgresDatabaseWithStaleManagerCache(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, featuregatetesting.FeatureOverrides{
+		config.ValidationWebhook: true, config.PostgresController: true, config.CrossVersionFieldProtection: false,
+	})
+	scheme := runtime.NewScheme()
+	require.NoError(t, platformApi.AddToScheme(scheme))
+	cluster := &platformApi.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "default"}}
+	cluster.Status.PostgresMajorUpgradeStatus = []platformApi.PostgresMajorUpgradeStatus{{BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{
+		AttemptID: "attempt-1", Blue: &platformApi.BlueGreenEnvironmentStatus{},
+	}}}
+	cached := cluster.DeepCopy()
+	cached.Status.PostgresMajorUpgradeStatus = nil
+	server := NewWebhookServer(WebhookServerOptions{Validators: DefaultValidators, Client: NewDirectReadClient(
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(cached).Build(),
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build(),
+	)})
+	oldDatabase := &platformApi.PostgresDatabase{TypeMeta: metav1.TypeMeta{APIVersion: platformApi.GroupVersion.String(), Kind: "PostgresDatabase"}, ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "default"}, Spec: platformApi.PostgresDatabaseSpec{
+		ClusterRef: corev1.LocalObjectReference{Name: cluster.Name}, Databases: []platformApi.DatabaseDefinition{{Name: "orders"}},
+	}}
+	newDatabase := oldDatabase.DeepCopy()
+	newDatabase.Spec.Databases = append(newDatabase.Spec.Databases, platformApi.DatabaseDefinition{Name: "extra"})
+	oldRaw, err := json.Marshal(oldDatabase)
+	require.NoError(t, err)
+	newRaw, err := json.Marshal(newDatabase)
+	require.NoError(t, err)
+	request := &admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"}, Request: &admissionv1.AdmissionRequest{
+		UID: "freeze-test", Kind: metav1.GroupVersionKind{Group: PostgresDatabaseGVR.Group, Version: PostgresDatabaseGVR.Version, Kind: "PostgresDatabase"},
+		Resource:  metav1.GroupVersionResource{Group: PostgresDatabaseGVR.Group, Version: PostgresDatabaseGVR.Version, Resource: PostgresDatabaseGVR.Resource},
+		Operation: admissionv1.Update, Name: oldDatabase.Name, Namespace: oldDatabase.Namespace,
+		Object: runtime.RawExtension{Raw: newRaw}, OldObject: runtime.RawExtension{Raw: oldRaw},
+	}}
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	response := httptest.NewRecorder()
+	server.HandleValidate(response, httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body)))
+	require.Equal(t, http.StatusOK, response.Code)
+	var review admissionv1.AdmissionReview
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &review))
+	require.NotNil(t, review.Response)
+	assert.False(t, review.Response.Allowed)
+	assert.Contains(t, review.Response.Result.Message, "frozen")
+}
+
 func TestHandleValidate(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, featuregatetesting.FeatureOverrides{
+		config.ValidationWebhook:           true,
+		config.CrossVersionFieldProtection: false,
+	})
 	// Create test validators
 	validators := map[schema.GroupVersionResource]Validator{
 		StandaloneGVR: &GenericValidator[*enterpriseApi.Standalone]{
@@ -74,7 +125,6 @@ func TestHandleValidate(t *testing.T) {
 	}
 
 	server := NewWebhookServer(WebhookServerOptions{
-		Port:       9443,
 		Validators: validators,
 	})
 
@@ -277,50 +327,11 @@ func TestHandleValidate(t *testing.T) {
 	}
 }
 
-func TestHandleReadyz(t *testing.T) {
-	server := NewWebhookServer(WebhookServerOptions{
-		Port: 9443,
-	})
-
-	tests := []struct {
-		name           string
-		method         string
-		wantStatusCode int
-		wantBody       string
-	}{
-		{
-			name:           "GET request",
-			method:         http.MethodGet,
-			wantStatusCode: http.StatusOK,
-			wantBody:       "ok",
-		},
-		{
-			name:           "POST request",
-			method:         http.MethodPost,
-			wantStatusCode: http.StatusOK,
-			wantBody:       "ok",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(tt.method, "/readyz", nil)
-			rr := httptest.NewRecorder()
-
-			server.handleReadyz(rr, req)
-
-			if rr.Code != tt.wantStatusCode {
-				t.Errorf("expected status code %d, got %d", tt.wantStatusCode, rr.Code)
-			}
-
-			if rr.Body.String() != tt.wantBody {
-				t.Errorf("expected body %q, got %q", tt.wantBody, rr.Body.String())
-			}
-		})
-	}
-}
-
 func TestHandleValidateWithWarnings(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, featuregatetesting.FeatureOverrides{
+		config.ValidationWebhook:           true,
+		config.CrossVersionFieldProtection: false,
+	})
 	validators := map[schema.GroupVersionResource]Validator{
 		StandaloneGVR: &GenericValidator[*enterpriseApi.Standalone]{
 			ValidateCreateFunc: func(obj *enterpriseApi.Standalone) field.ErrorList {
@@ -334,7 +345,6 @@ func TestHandleValidateWithWarnings(t *testing.T) {
 	}
 
 	server := NewWebhookServer(WebhookServerOptions{
-		Port:       9443,
 		Validators: validators,
 	})
 
@@ -402,55 +412,6 @@ func TestHandleValidateWithWarnings(t *testing.T) {
 	}
 }
 
-func TestWebhookServerOptions(t *testing.T) {
-	tests := []struct {
-		name     string
-		options  WebhookServerOptions
-		wantPort int
-	}{
-		{
-			name: "default options",
-			options: WebhookServerOptions{
-				Port: 9443,
-			},
-			wantPort: 9443,
-		},
-		{
-			name: "custom port",
-			options: WebhookServerOptions{
-				Port: 8443,
-			},
-			wantPort: 8443,
-		},
-		{
-			name: "with cert paths",
-			options: WebhookServerOptions{
-				Port:        9443,
-				TLSCertFile: "/path/to/cert.pem",
-				TLSKeyFile:  "/path/to/key.pem",
-			},
-			wantPort: 9443,
-		},
-		{
-			name: "with cert dir",
-			options: WebhookServerOptions{
-				Port:    9443,
-				CertDir: "/tmp/k8s-webhook-server/serving-certs",
-			},
-			wantPort: 9443,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := NewWebhookServer(tt.options)
-			if server.options.Port != tt.wantPort {
-				t.Errorf("expected port %d, got %d", tt.wantPort, server.options.Port)
-			}
-		})
-	}
-}
-
 // Helper functions
 
 func mustMarshal(t *testing.T, obj interface{}) []byte {
@@ -460,4 +421,109 @@ func mustMarshal(t *testing.T, obj interface{}) []byte {
 		t.Fatalf("failed to marshal object: %v", err)
 	}
 	return data
+}
+
+func TestHandleValidateCrossVersion(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, config.DefaultMutableFeatureGate, config.ValidationWebhook, true)
+	const (
+		oldObject       = `{"metadata":{"namespace":"splunk","name":"idx","resourceVersion":"5"}}`
+		oldObjectStale  = `{"metadata":{"namespace":"splunk","name":"idx","resourceVersion":"4"}}`
+		strippedV4IDX   = `{"apiVersion":"enterprise.splunk.com/v4","kind":"IndexerCluster","metadata":{"namespace":"splunk","name":"idx","resourceVersion":"5"}}`
+		idxUnsupported  = "IndexerCluster splunk/idx cannot be represented in apiVersion enterprise.splunk.com/v3: spec.noahClusterRef set but unsupported in v3. Use enterprise.splunk.com/v4 to read or modify this resource"
+		idxConflict     = `Operation cannot be fulfilled on indexerclusters.enterprise.splunk.com "idx": the object has been modified; please apply your changes to the latest version and try again`
+		strippedInvalid = `IndexerCluster.enterprise.splunk.com "idx" is invalid: [spec.replicas: Invalid value: 0: IndexerCluster requires at least 3 replicas, spec.clusterManagerRef.name: Required value: IndexerCluster must reference a ClusterManager via clusterManagerRef]`
+	)
+	v3IDX := metav1.GroupVersionResource{Group: "enterprise.splunk.com", Version: "v3", Resource: "indexerclusters"}
+	v3SHC := metav1.GroupVersionResource{Group: "enterprise.splunk.com", Version: "v3", Resource: "searchheadclusters"}
+	v4IDX := metav1.GroupVersionResource{Group: "enterprise.splunk.com", Version: "v4", Resource: "indexerclusters"}
+	noahIDX := &enterpriseApi.IndexerCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "splunk", Name: "idx", ResourceVersion: "5"},
+		Spec:       enterpriseApi.IndexerClusterSpec{NoahClusterRef: &corev1.LocalObjectReference{Name: "noah"}},
+	}
+	classicIDX := &enterpriseApi.IndexerCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "splunk", Name: "idx", ResourceVersion: "5"},
+		Spec: enterpriseApi.IndexerClusterSpec{
+			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{ClusterManagerRef: corev1.ObjectReference{Name: "cm"}},
+		},
+	}
+	v3Update := admissionv1.AdmissionRequest{
+		Operation: admissionv1.Update, Resource: v3IDX, RequestResource: &v3IDX,
+		Namespace: "splunk", Name: "idx", OldObject: runtime.RawExtension{Raw: []byte(oldObject)},
+	}
+	relabelledUpdate := admissionv1.AdmissionRequest{
+		Operation: admissionv1.Update, Resource: v4IDX, RequestResource: &v3IDX, Namespace: "splunk", Name: "idx",
+		Object: runtime.RawExtension{Raw: []byte(strippedV4IDX)}, OldObject: runtime.RawExtension{Raw: []byte(strippedV4IDX)},
+	}
+	staleUpdate := v3Update
+	staleUpdate.OldObject = runtime.RawExtension{Raw: []byte(oldObjectStale)}
+	shcUpdate := v3Update
+	shcUpdate.Resource, shcUpdate.RequestResource = v3SHC, &v3SHC
+	v4Update := relabelledUpdate
+	v4Update.RequestResource = &v4IDX
+	guardOff := featuregatetesting.FeatureOverrides{config.CrossVersionFieldProtection: false}
+
+	tests := []struct {
+		name        string
+		gates       featuregatetesting.FeatureOverrides
+		noGuard     bool
+		stored      client.Object
+		req         admissionv1.AdmissionRequest
+		wantPanic   bool
+		wantAllowed bool
+		wantCode    int32
+		wantMessage string
+	}{
+		{name: "gate off allows a v3 indexercluster update", gates: guardOff, noGuard: true, req: v3Update, wantAllowed: true, wantCode: http.StatusOK},
+		{name: "gate off allows a v3 searchheadcluster update", gates: guardOff, noGuard: true, req: shcUpdate, wantAllowed: true, wantCode: http.StatusOK},
+		{name: "guard denies a v3 update", stored: noahIDX, req: v3Update, wantCode: http.StatusUnprocessableEntity, wantMessage: idxUnsupported},
+		{name: "guard allows a v3 update without running typed validation", stored: classicIDX, req: v3Update, wantAllowed: true, wantCode: http.StatusOK},
+		{name: "guard message wins over the v4 validator on a relabelled update", stored: noahIDX, req: relabelledUpdate, wantCode: http.StatusUnprocessableEntity, wantMessage: idxUnsupported},
+		{name: "gate off sends a relabelled update to the v4 validator", gates: guardOff, noGuard: true, req: relabelledUpdate, wantCode: http.StatusUnprocessableEntity, wantMessage: strippedInvalid},
+		{name: "guard conflict is returned as 409", stored: noahIDX, req: staleUpdate, wantCode: http.StatusConflict, wantMessage: idxConflict},
+		{
+			name: "ValidationWebhook off skips typed validation", gates: featuregatetesting.FeatureOverrides{config.ValidationWebhook: false},
+			req: v4Update, wantAllowed: true, wantCode: http.StatusOK,
+		},
+		{name: "gate on without a guard panics", noGuard: true, req: v3Update, wantPanic: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, config.DefaultMutableFeatureGate, tt.gates)
+			options := WebhookServerOptions{Validators: DefaultValidators}
+			if !tt.noGuard {
+				builder := fake.NewClientBuilder().WithScheme(scheme)
+				if tt.stored != nil {
+					builder = builder.WithObjects(tt.stored.DeepCopyObject().(client.Object))
+				}
+				options.CrossVersionGuard = NewCrossVersionFieldGuard(builder.Build())
+			}
+			server := NewWebhookServer(options)
+
+			req := tt.req
+			body, err := json.Marshal(&admissionv1.AdmissionReview{
+				TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+				Request:  &req,
+			})
+			require.NoError(t, err)
+			rr := httptest.NewRecorder()
+			serve := func() {
+				server.HandleValidate(rr, httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body)))
+			}
+
+			if tt.wantPanic {
+				assert.Panics(t, serve)
+				return
+			}
+			serve()
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			var review admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &review))
+			require.NotNil(t, review.Response)
+			assert.Equal(t, tt.wantAllowed, review.Response.Allowed)
+			assert.Equal(t, tt.wantCode, review.Response.Result.Code)
+			assert.Equal(t, tt.wantMessage, review.Response.Result.Message)
+		})
+	}
 }

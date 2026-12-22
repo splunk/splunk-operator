@@ -17,8 +17,9 @@ package testenv
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
-	"math/rand"
+	"math/big"
 	"os"
 	"os/exec"
 	"path"
@@ -46,13 +47,34 @@ const (
 )
 
 func init() {
-	rand.Seed(time.Now().UnixNano())
 	opts := zap.Options{
 		Development: true,
 		TimeEncoder: zapcore.RFC3339NanoTimeEncoder,
 	}
 	logf.SetLogger(zap.New(zap.WriteTo(ginkgo.GinkgoWriter), zap.UseFlagOptions(&opts)).WithName("util"))
 
+}
+
+// randIntn returns a cryptographically secure random int in [0, n) for test data
+// generation. It fails the current spec via ginkgo.Fail on a crypto/rand failure,
+// which does not happen in practice.
+func randIntn(n int) int {
+	idx, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		ginkgo.Fail(fmt.Sprintf("crypto/rand failure: %v", err))
+	}
+	return int(idx.Int64())
+}
+
+// randInt63 returns a cryptographically secure non-negative random int64 in
+// [0, 2^63) for test data generation. It fails the current spec via ginkgo.Fail
+// on a crypto/rand failure.
+func randInt63() int64 {
+	idx, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 63))
+	if err != nil {
+		ginkgo.Fail(fmt.Sprintf("crypto/rand failure: %v", err))
+	}
+	return idx.Int64()
 }
 
 // GetEnvWithDefault returns the value of the environment variable named by key,
@@ -70,9 +92,9 @@ func RandomDNSName(n int) string {
 	for i := range b {
 		// Must start with letter
 		if i == 0 {
-			b[i] = letterBytes[rand.Intn(25)]
+			b[i] = letterBytes[randIntn(25)]
 		} else {
-			b[i] = letterBytes[rand.Intn(len(letterBytes))]
+			b[i] = letterBytes[randIntn(len(letterBytes))]
 		}
 	}
 	return string(b)
@@ -82,7 +104,7 @@ func RandomDNSName(n int) string {
 func RandomHex(n int) string {
 	b := make([]byte, n)
 	for i := range b {
-		b[i] = splcommon.HexBytes[rand.Intn(len(splcommon.HexBytes))]
+		b[i] = splcommon.HexBytes[randIntn(len(splcommon.HexBytes))]
 	}
 	return string(b)
 }
@@ -102,11 +124,13 @@ func newStandalone(name, ns, splunkImage string) *enterpriseApi.Standalone {
 
 		Spec: enterpriseApi.StandaloneSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 	}
@@ -145,24 +169,26 @@ func newLicenseManager(name, ns, licenseConfigMapName, splunkImage string) *ente
 
 		Spec: enterpriseApi.LicenseManagerSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "licenses",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{
-									Name: licenseConfigMapName,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{
+						{
+							Name: "licenses",
+							VolumeSource: corev1.VolumeSource{
+								ConfigMap: &corev1.ConfigMapVolumeSource{
+									LocalObjectReference: corev1.LocalObjectReference{
+										Name: licenseConfigMapName,
+									},
 								},
 							},
 						},
 					},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				// TODO: Ensure the license file is actually called "enterprise.lic" when creating the config map
 				LicenseURL: "/mnt/licenses/enterprise.lic",
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
-				},
 			},
 		},
 	}
@@ -183,24 +209,26 @@ func newLicenseMaster(name, ns, licenseConfigMapName, splunkImage string) *enter
 
 		Spec: enterpriseApiV3.LicenseMasterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "licenses",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{
-									Name: licenseConfigMapName,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{
+						{
+							Name: "licenses",
+							VolumeSource: corev1.VolumeSource{
+								ConfigMap: &corev1.ConfigMapVolumeSource{
+									LocalObjectReference: corev1.LocalObjectReference{
+										Name: licenseConfigMapName,
+									},
 								},
 							},
 						},
 					},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				// TODO: Ensure the license file is actually called "enterprise.lic" when creating the config map
 				LicenseURL: "/mnt/licenses/enterprise.lic",
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
-				},
 			},
 		},
 	}
@@ -243,10 +271,13 @@ func newClusterManager(name, ns, licenseManagerName, ansibleConfig, splunkImage 
 
 		Spec: enterpriseApi.ClusterManagerSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -254,7 +285,6 @@ func newClusterManager(name, ns, licenseManagerName, ansibleConfig, splunkImage 
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 		},
 	}
@@ -279,10 +309,13 @@ func newClusterMaster(name, ns, licenseManagerName, ansibleConfig, splunkImage s
 
 		Spec: enterpriseApiV3.ClusterMasterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -290,7 +323,6 @@ func newClusterMaster(name, ns, licenseManagerName, ansibleConfig, splunkImage s
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 		},
 	}
@@ -316,10 +348,13 @@ func newClusterManagerWithGivenIndexes(name, ns, licenseManagerName, ansibleConf
 		Spec: enterpriseApi.ClusterManagerSpec{
 			SmartStore: smartstorespec,
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -327,7 +362,6 @@ func newClusterManagerWithGivenIndexes(name, ns, licenseManagerName, ansibleConf
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 		},
 	}
@@ -353,10 +387,13 @@ func newClusterMasterWithGivenIndexes(name, ns, licenseManagerName, ansibleConfi
 		Spec: enterpriseApiV3.ClusterMasterSpec{
 			SmartStore: smartstorespec,
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -364,7 +401,6 @@ func newClusterMasterWithGivenIndexes(name, ns, licenseManagerName, ansibleConfi
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 		},
 	}
@@ -390,11 +426,14 @@ func newIndexerCluster(name, ns, licenseManagerName string, replicas int, cluste
 
 		Spec: enterpriseApi.IndexerClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ServiceAccount: serviceAccountName,
-				Volumes:        []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					ServiceAccount: serviceAccountName,
+					Volumes:        []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				ClusterManagerRef: corev1.ObjectReference{
 					Name: clusterManagerRef,
@@ -408,7 +447,6 @@ func newIndexerCluster(name, ns, licenseManagerName string, replicas int, cluste
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 			Replicas:         int32(replicas),
 			QueueRef:         &queue,
@@ -433,11 +471,13 @@ func newIngestorCluster(name, ns string, replicas int, splunkImage string, queue
 
 		Spec: enterpriseApi.IngestorClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ServiceAccount: serviceAccountName,
-				Volumes:        []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					ServiceAccount: serviceAccountName,
+					Volumes:        []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 			},
 			Replicas:         int32(replicas),
@@ -492,10 +532,13 @@ func newSearchHeadCluster(name, ns, clusterManagerRef, licenseManagerName, ansib
 
 		Spec: enterpriseApi.SearchHeadClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{},
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				Defaults: ansibleConfig,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Volumes: []corev1.Volume{},
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
 				},
 				ClusterManagerRef: corev1.ObjectReference{
 					Name: clusterManagerRef,
@@ -509,7 +552,6 @@ func newSearchHeadCluster(name, ns, clusterManagerRef, licenseManagerName, ansib
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Defaults: ansibleConfig,
 			},
 		},
 	}
@@ -660,6 +702,13 @@ func newOperator(name, ns, account, operatorImageAndTag, splunkEnterpriseImageAn
 										},
 									},
 								}, {
+									Name: "POD_NAMESPACE",
+									ValueFrom: &corev1.EnvVarSource{
+										FieldRef: &corev1.ObjectFieldSelector{
+											FieldPath: "metadata.namespace",
+										},
+									},
+								}, {
 									Name: "POD_NAME",
 									ValueFrom: &corev1.EnvVarSource{
 										FieldRef: &corev1.ObjectFieldSelector{
@@ -704,9 +753,12 @@ func newStandaloneWithLM(name, ns, licenseManagerName, splunkImage string) *ente
 
 		Spec: enterpriseApi.StandaloneSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
+					Volumes: []corev1.Volume{},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -714,7 +766,6 @@ func newStandaloneWithLM(name, ns, licenseManagerName, splunkImage string) *ente
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 	}
@@ -774,9 +825,12 @@ func newMonitoringConsoleSpec(name, ns, LicenseManagerRef, splunkImage string) *
 
 		Spec: enterpriseApi.MonitoringConsoleSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           splunkImage,
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           splunkImage,
+					},
+					Volumes: []corev1.Volume{},
 				},
 				LicenseManagerRef: corev1.ObjectReference{
 					Name: licenseManagerRef,
@@ -784,7 +838,6 @@ func newMonitoringConsoleSpec(name, ns, LicenseManagerRef, splunkImage string) *
 				LicenseMasterRef: corev1.ObjectReference{
 					Name: licenseMasterRef,
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 	}

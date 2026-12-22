@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -72,10 +72,6 @@ const (
 	// livenessDriverFile
 	livenessDriverFile = "k8_liveness_driver.sh"
 
-	// livenessProbeLevelName
-	// NOTE: Changing this value must also reflect in ../tools/k9_probes/ directory script files
-	livenessProbeLevelName = "K8_OPERATOR_LIVENESS_LEVEL"
-
 	// livenessProbeDriverPath
 	// NOTE: Changing this value must also reflect in ../tools/k9_probes/ directory script files
 	livenessProbeDriverPathEnv = "SPLUNK_OPERATOR_K8_LIVENESS_DRIVER_FILE_PATH"
@@ -94,9 +90,6 @@ const (
 
 	// identifier used for S3 secret key
 	s3SecretKey = "s3_secret_key"
-
-	//identifier for monitoring console configMap revision
-	monitoringConsoleConfigRev = "monitoringConsoleConfigRev"
 
 	// identifier to track the smartstore config rev. on Pod
 	smartStoreConfigRev = "SmartStoreConfigRev"
@@ -141,9 +134,6 @@ const (
 	// command for init container on a CM
 	commandForCMSmartstore = "mkdir -p " + splcommon.OperatorClusterManagerAppsLocal + " && ln -sfn " + splcommon.OperatorMountLocalIndexesConf + " " + splcommon.OperatorClusterManagerAppsLocalIndexesConf + " && ln -sfn " + splcommon.OperatorMountLocalServerConf + " " + splcommon.OperatorClusterManagerAppsLocalServerConf
 
-	// setSymbolicLinkCmanager
-	setSymbolicLinkCmanager = "ln -sfn /mnt/splunk-operator/local/indexes.conf /opt/splunk/etc/manager-apps/splunk-operator/local/indexes.conf && ln -sfn  /mnt/splunk-operator/local/server.conf /opt/splunk/etc/manager-apps/splunk-operator/local/server.conf"
-
 	// configToken used to track if the config is reflecting on Pod or not
 	configToken = "conftoken"
 
@@ -158,9 +148,6 @@ const (
 	protoHTTP  = "http"
 	protoHTTPS = "https"
 	protoTCP   = "tcp"
-
-	// Volume name for splunk containers to store apps temporarily
-	appVolumeMntName = "operator-staging"
 
 	// Mount location on splunk pod for the app package volume
 	appBktMnt = "/operator-staging/appframework/"
@@ -183,41 +170,8 @@ const (
 	startupProbePeriodSec        = 30
 	startupProbeFailureThreshold = 12
 
-	// Number of ClusterMasterReplicas
-	numberOfClusterMasterReplicas = 1
-
 	// Number of Deployer replicas
 	numberOfDeployerReplicas = 1
-
-	// Number of Licensemaster replicas
-	numberOfLicenseMasterReplicas = 1
-
-	// Telemetry app.conf string
-	telAppConfString = `[install]
-is_configured = 1
-
-[ui]
-is_visible = 0
-label = Splunk Operator for K8s
-
-[launcher]
-author = Splunk
-description = When telemetry is enabled, this app is used to help Splunk understand how many customers are deploying Splunk using Splunk Operator for K8s
-version = 1.0.0
-`
-
-	telAppDefMetaConfString = `[]
-access = read : [ * ], write : [ admin ]
-`
-
-	// Command to create telemetry app on non SHC scenarios
-	createTelAppNonShcString = "mkdir -p /opt/splunk/etc/apps/app_tel_for_sok/default/; mkdir -p /opt/splunk/etc/apps/app_tel_for_sok/metadata/; printf '%%s' \"%s\" > /opt/splunk/etc/apps/app_tel_for_sok/default/app.conf; printf '%%s' \"%s\" > /opt/splunk/etc/apps/app_tel_for_sok/metadata/default.meta"
-
-	// Command to create telemetry app on SHC scenarios
-	createTelAppShcString = "mkdir -p %s/app_tel_for_sok/default/; mkdir -p %s/app_tel_for_sok/metadata/; printf '%%s' \"%s\" > %s/app_tel_for_sok/default/app.conf; printf '%%s' \"%s\" > %s/app_tel_for_sok/metadata/default.meta"
-
-	// Command to reload app configuration
-	telAppReloadString = "curl -k -u admin:%s https://localhost:8089/services/apps/local/_reload"
 
 	managerConfigMapTemplateStr = "%smanager-config"
 )
@@ -233,9 +187,14 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// redactSplunkAuth replaces adminPwd in cmd with **** for safe logging.
+// redactSplunkAuth replaces raw and shell-quoted adminPwd in cmd with **** for safe logging.
 func redactSplunkAuth(cmd, adminPwd string) string {
-	return strings.ReplaceAll(cmd, adminPwd, "****")
+	if adminPwd == "" {
+		return cmd
+	}
+
+	redacted := strings.ReplaceAll(cmd, shellQuote(adminPwd), "****")
+	return strings.ReplaceAll(redacted, adminPwd, "****")
 }
 
 // GetSplunkDeploymentName uses a template to name a Kubernetes Deployment for Splunk instances.
@@ -256,11 +215,6 @@ func GetSplunkStatefulsetPodName(instanceType InstanceType, identifier string, i
 // GetSplunkDefaultsName uses a template to name a Kubernetes ConfigMap for a SplunkEnterprise resource.
 func GetSplunkDefaultsName(identifier string, instanceType InstanceType) string {
 	return fmt.Sprintf(defaultsTemplateStr, identifier, instanceType.ToKind())
-}
-
-// GetSplunkMonitoringconsoleConfigMapName uses a template to name a Kubernetes ConfigMap for a SplunkEnterprise resource.
-func GetSplunkMonitoringconsoleConfigMapName(identifier string, instanceType InstanceType) string {
-	return fmt.Sprintf(statefulSetTemplateStr, identifier, instanceType.ToKind())
 }
 
 // GetSplunkSmartstoreConfigMapName uses a template to name a Kubernetes ConfigMap for a SplunkEnterprise resource.

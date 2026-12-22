@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -387,6 +389,36 @@ func (c *SplunkClient) RemoveSearchHeadClusterMember() error {
 	return fmt.Errorf("received unrecognized 503 response from %s", request.URL)
 }
 
+// TransferSearchHeadCaptain transfers captaincy to targetMgmtURI. This client's
+// node must be the current captain. The consensus endpoint matches the inspected
+// 10.6 CLI; that build rejects the older captain/control path.
+func (c *SplunkClient) TransferSearchHeadCaptain(targetMgmtURI string) error {
+	endpoint := fmt.Sprintf("%s/services/shcluster/member/consensus/default/transfer_captaincy", c.ManagementURI)
+	body := url.Values{"mgmt_uri": {targetMgmtURI}}.Encode()
+	request, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	expectedStatus := []int{200}
+	return c.Do(request, expectedStatus, nil)
+}
+
+// SetPreferredCaptain updates [shclustering] preferred_captain in server.conf
+// on this client's node. A successful write does not confirm that running
+// captain-election logic has reloaded the setting.
+func (c *SplunkClient) SetPreferredCaptain(preferred bool) error {
+	endpoint := fmt.Sprintf("%s/services/configs/conf-server/shclustering", c.ManagementURI)
+	body := url.Values{"preferred_captain": {strconv.FormatBool(preferred)}}.Encode()
+	request, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	expectedStatus := []int{200}
+	return c.Do(request, expectedStatus, nil)
+}
+
 // ClusterBundleInfo represents the status of a configuration bundle.
 type ClusterBundleInfo struct {
 	// BundlePath is filesystem path to the file represending the bundle
@@ -712,23 +744,19 @@ func (c *SplunkClient) AutomateMCApplyChanges() error {
 			str := []string{configuredPeers, e.Name}
 			configuredPeers = strings.Join(str, ",")
 		}
-		for _, s := range e.Content.ServerRoles {
-			if s == "indexer" {
-				indexerMemberList = indexerMemberList + "&member=" + e.Name
-			}
-			if s == "license_master" || s == "license_manager" {
-				licenseManagerMemberList = licenseManagerMemberList + "&member=" + e.Name
-			}
+		if isMCIndexer(e.Name, e.Content.ServerRoles) {
+			indexerMemberList = indexerMemberList + "&member=" + e.Name
+		}
+		if hasMCLicenseManagerRole(e.Content.ServerRoles) {
+			licenseManagerMemberList = licenseManagerMemberList + "&member=" + e.Name
 		}
 	}
 
-	for _, e := range apiResponseServerRoles.ServerRoles {
-		if e == "indexer" {
-			indexerMemberList = "&member=localhost:localhost" + indexerMemberList
-		}
-		if e == "license_master" || e == "license_manager" {
-			licenseManagerMemberList = licenseManagerMemberList + "&member=localhost:localhost"
-		}
+	if isMCIndexer("localhost:localhost", apiResponseServerRoles.ServerRoles) {
+		indexerMemberList = "&member=localhost:localhost" + indexerMemberList
+	}
+	if hasMCLicenseManagerRole(apiResponseServerRoles.ServerRoles) {
+		licenseManagerMemberList = licenseManagerMemberList + "&member=localhost:localhost"
 	}
 	reqBodyIndexer := indexerMemberList + "&default=true"
 	reqBodyLicenseManager := licenseManagerMemberList + "&default=false"
@@ -789,6 +817,29 @@ func (c *SplunkClient) AutomateMCApplyChanges() error {
 	}
 	err = c.UpdateMonitoringConsoleApp()
 	return err
+}
+
+// hasMCLicenseManagerRole reports whether the server roles include a license manager role
+func hasMCLicenseManagerRole(serverRoles []string) bool {
+	for _, s := range serverRoles {
+		if s == "license_master" || s == "license_manager" {
+			return true
+		}
+	}
+	return false
+}
+
+// mcLicenseManagerPeerRegexp matches the service, headless service or pod name of an
+// operator-managed LicenseManager. The CR name stays within the first DNS label.
+var mcLicenseManagerPeerRegexp = regexp.MustCompile(`^splunk-[^.:]+-license-(manager|master)-(service|headless|[0-9]+)([.:]|$)`)
+
+// isMCIndexer reports whether a peer belongs in dmc_group_indexer. A LicenseManager is
+// excluded by name, as a self-licensed Standalone reports the same roles.
+func isMCIndexer(peerName string, serverRoles []string) bool {
+	if !slices.Contains(serverRoles, "indexer") {
+		return false
+	}
+	return !hasMCLicenseManagerRole(serverRoles) || !mcLicenseManagerPeerRegexp.MatchString(peerName)
 }
 
 // GetMonitoringconsoleServerRoles to retrieve server roles of the local host or SplunkMonitoringConsole

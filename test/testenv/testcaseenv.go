@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	appsv1 "k8s.io/api/apps/v1"
@@ -39,6 +40,7 @@ import (
 // TestCaseEnv represents a namespaced-isolated k8s cluster environment (aka virtual k8s cluster) to run test cases against
 type TestCaseEnv struct {
 	kubeClient                 client.Client
+	kubeAPIReader              client.Reader
 	name                       string
 	namespace                  string
 	serviceAccountName         string
@@ -52,7 +54,6 @@ type TestCaseEnv struct {
 	licenseFilePath            string
 	licenseCMName              string
 	s3IndexSecret              string
-	indexIngestSepSecret       string
 	Log                        logr.Logger
 	cleanupFuncs               []cleanupFunc
 	debug                      string
@@ -89,6 +90,77 @@ func (testenv *TestCaseEnv) GetKubeClient() client.Client {
 	return testenv.kubeClient
 }
 
+// GetAPIReader returns a direct (uncached) reader against the kube-apiserver, see
+// TestEnv.GetAPIReader's doc comment for why a read-only, attach-to-existing-env suite needs
+// this instead of the cache-backed GetKubeClient() for some object types (e.g. Leases).
+func (testenv *TestCaseEnv) GetAPIReader() client.Reader {
+	return testenv.kubeAPIReader
+}
+
+// injectAWSCredentials adds the short-lived pipeline credentials to Splunk
+// workload pods. The credentials remain in a test-namespace Secret and are
+// referenced through the pod environment instead of being copied into S3/SQS
+// configuration.
+func (testenv *TestCaseEnv) injectAWSCredentials(cr client.Object) {
+	if ClusterProvider != "eks" || os.Getenv("AWS_ACCESS_KEY_ID") == "" || os.Getenv("AWS_SECRET_ACCESS_KEY") == "" {
+		return
+	}
+
+	extraEnv := []corev1.EnvVar{
+		{
+			Name: "AWS_ACCESS_KEY_ID",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testenv.s3IndexSecret},
+				Key:                  "s3_access_key",
+			}},
+		},
+		{
+			Name: "AWS_SECRET_ACCESS_KEY",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testenv.s3IndexSecret},
+				Key:                  "s3_secret_key",
+			}},
+		},
+	}
+	if os.Getenv("AWS_SESSION_TOKEN") != "" {
+		extraEnv = append(extraEnv, corev1.EnvVar{
+			Name: "AWS_SESSION_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: testenv.s3IndexSecret},
+				Key:                  "s3_session_token",
+			}},
+		})
+	}
+
+	appendEnv := func(env *[]corev1.EnvVar) {
+		*env = append(*env, extraEnv...)
+	}
+	switch workload := cr.(type) {
+	case *enterpriseApi.Standalone:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApi.SearchHeadCluster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApi.ClusterManager:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApi.IndexerCluster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApi.IngestorCluster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApi.LicenseManager:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApiV3.Standalone:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApiV3.SearchHeadCluster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApiV3.ClusterMaster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApiV3.IndexerCluster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	case *enterpriseApiV3.LicenseMaster:
+		appendEnv(&workload.Spec.ExtraEnv)
+	}
+}
+
 // OperatorDeployment returns the (namespace, name) of the active operator
 // Deployment. Cluster-wide installs live at splunk-operator/splunk-operator-controller-manager;
 // per-testcase installs (-cluster-wide=false) live at splunk-op-<testcase> in
@@ -101,16 +173,16 @@ func (testenv *TestCaseEnv) OperatorDeployment() (namespace, name string) {
 }
 
 // NewDefaultTestCaseEnv creates a default test environment
-func NewDefaultTestCaseEnv(kubeClient client.Client, name string) (*TestCaseEnv, error) {
+func NewDefaultTestCaseEnv(kubeClient client.Client, kubeAPIReader client.Reader, name string) (*TestCaseEnv, error) {
 	if os.Getenv("GRAVITON_TESTING") == "true" {
-		return NewTestCaseEnv(kubeClient, name, specifiedOperatorImage, os.Getenv("SPLUNK_ENTERPRISE_IMAGE"), specifiedLicenseFilePath)
+		return NewTestCaseEnv(kubeClient, kubeAPIReader, name, specifiedOperatorImage, os.Getenv("SPLUNK_ENTERPRISE_IMAGE"), specifiedLicenseFilePath)
 	} else {
-		return NewTestCaseEnv(kubeClient, name, specifiedOperatorImage, specifiedSplunkImage, specifiedLicenseFilePath)
+		return NewTestCaseEnv(kubeClient, kubeAPIReader, name, specifiedOperatorImage, specifiedSplunkImage, specifiedLicenseFilePath)
 	}
 }
 
 // NewTestCaseEnv creates a new test environment to run tests againsts
-func NewTestCaseEnv(kubeClient client.Client, name string, operatorImage string, splunkImage string, licenseFilePath string) (*TestCaseEnv, error) {
+func NewTestCaseEnv(kubeClient client.Client, kubeAPIReader client.Reader, name string, operatorImage string, splunkImage string, licenseFilePath string) (*TestCaseEnv, error) {
 	// The name are used in various resource label and there is a 63 char limit. Do our part to make sure we do not exceed that limit
 	if len(name) > maxTestCaseEnvNameLength {
 		return nil, fmt.Errorf("name %s has exceeded 24 chars", name)
@@ -126,6 +198,7 @@ func NewTestCaseEnv(kubeClient client.Client, name string, operatorImage string,
 
 	testenv := &TestCaseEnv{
 		kubeClient:                 kubeClient,
+		kubeAPIReader:              kubeAPIReader,
 		name:                       name,
 		namespace:                  name,
 		serviceAccountName:         name,
@@ -138,7 +211,6 @@ func NewTestCaseEnv(kubeClient client.Client, name string, operatorImage string,
 		licenseCMName:              name,
 		licenseFilePath:            licenseFilePath,
 		s3IndexSecret:              "splunk-s3-index-" + name,
-		indexIngestSepSecret:       "splunk--index-ingest-sep-" + name,
 		debug:                      os.Getenv("DEBUG"),
 		clusterWideOperator:        installOperatorClusterWide,
 		splunkProvisionAnnotations: splunkProvisionAnnotations,
@@ -151,6 +223,31 @@ func NewTestCaseEnv(kubeClient client.Client, name string, operatorImage string,
 		return nil, err
 	}
 
+	return testenv, nil
+}
+
+// AttachToExistingEnv builds a TestCaseEnv that points at an already-running SOK
+// installation instead of provisioning a new one. Unlike NewTestCaseEnv, it performs no
+// setup (no namespace/SA/role/operator creation) and registers no cleanup funcs, since the
+// referenced namespace and operator are owned and torn down by something else (e.g. a
+// persistent per-environment SCS deployment that tests must not disrupt). Use NewDeployment
+// on the returned TestCaseEnv to get a Deployment for pod exec / CR reads.
+// namespace is the operator's own namespace (the SCS deploy pipeline installs cluster-wide, so
+// this is conventionally "splunk-operator"); tenant CRs/pods that live in a different,
+// dynamically-discovered namespace are addressed separately by callers via
+// PodExecCommandInNamespace and direct GetKubeClient() reads with an explicit namespace.
+func AttachToExistingEnv(kubeClient client.Client, kubeAPIReader client.Reader, namespace string, operatorName string) (*TestCaseEnv, error) {
+	testenv := &TestCaseEnv{
+		kubeClient:          kubeClient,
+		kubeAPIReader:       kubeAPIReader,
+		name:                namespace,
+		namespace:           namespace,
+		operatorName:        operatorName,
+		SkipTeardown:        true,
+		initialized:         true,
+		clusterWideOperator: "true",
+	}
+	testenv.Log = logf.Log.WithValues("testcaseenv", testenv.name)
 	return testenv, nil
 }
 
@@ -199,9 +296,6 @@ func (testenv *TestCaseEnv) setup() error {
 	switch ClusterProvider {
 	case "eks":
 		if err = testenv.createIndexSecret(); err != nil {
-			return err
-		}
-		if err = testenv.createIndexIngestSepSecret(); err != nil {
 			return err
 		}
 	case "azure":
@@ -638,23 +732,23 @@ func (testenv *TestCaseEnv) createIndexSecret() error {
 	secretName := testenv.s3IndexSecret
 	ns := testenv.namespace
 
-	accessKey := os.Getenv("TEST_S3_ACCESS_KEY_ID")
+	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
 	if accessKey == "" {
-		accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
+		return fmt.Errorf("required environment variable AWS_ACCESS_KEY_ID is not set")
 	}
-	if accessKey == "" {
-		return fmt.Errorf("required environment variable not set; expected one of [TEST_S3_ACCESS_KEY_ID AWS_ACCESS_KEY_ID]")
-	}
-	secretKey := os.Getenv("TEST_S3_SECRET_ACCESS_KEY")
+	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
 	if secretKey == "" {
-		secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-	}
-	if secretKey == "" {
-		return fmt.Errorf("required environment variable not set; expected one of [TEST_S3_SECRET_ACCESS_KEY AWS_SECRET_ACCESS_KEY]")
+		return fmt.Errorf("required environment variable AWS_SECRET_ACCESS_KEY is not set")
 	}
 
-	data := map[string][]byte{"s3_access_key": []byte(accessKey),
-		"s3_secret_key": []byte(secretKey)}
+	sessionToken := os.Getenv("AWS_SESSION_TOKEN")
+	data := map[string][]byte{
+		"s3_access_key": []byte(accessKey),
+		"s3_secret_key": []byte(secretKey),
+	}
+	if sessionToken != "" {
+		data["s3_session_token"] = []byte(sessionToken)
+	}
 	secret := newSecretSpec(ns, secretName, data)
 	if err := testenv.GetKubeClient().Create(ctx, secret); err != nil {
 		testenv.Log.Error(err, "Unable to create s3 index secret object")
@@ -738,49 +832,9 @@ func (testenv *TestCaseEnv) createIndexSecretAzure() error {
 	return nil
 }
 
-// CreateIndexIngestSepSecret creates secret object
-func (testenv *TestCaseEnv) createIndexIngestSepSecret() error {
-	ctx := context.Background()
-	secretName := testenv.indexIngestSepSecret
-	ns := testenv.namespace
-
-	accessKey := os.Getenv("AWS_INDEX_INGEST_SEP_ACCESS_KEY_ID")
-	if accessKey == "" {
-		return fmt.Errorf("required environment variable AWS_INDEX_INGEST_SEP_ACCESS_KEY_ID is not set")
-	}
-	secretKey := os.Getenv("AWS_INDEX_INGEST_SEP_SECRET_ACCESS_KEY")
-	if secretKey == "" {
-		return fmt.Errorf("required environment variable AWS_INDEX_INGEST_SEP_SECRET_ACCESS_KEY is not set")
-	}
-
-	data := map[string][]byte{"s3_access_key": []byte(accessKey),
-		"s3_secret_key": []byte(secretKey)}
-	secret := newSecretSpec(ns, secretName, data)
-
-	if err := testenv.GetKubeClient().Create(ctx, secret); err != nil {
-		testenv.Log.Error(err, "Unable to create index and ingestion sep secret object")
-		return err
-	}
-
-	testenv.pushCleanupFunc(func() error {
-		err := testenv.GetKubeClient().Delete(testenv.cleanupParentCtx(), secret)
-		if err != nil {
-			testenv.Log.Error(err, "Unable to delete index and ingestion sep secret object")
-			return err
-		}
-		return nil
-	})
-	return nil
-}
-
 // GetIndexSecretName return index secret object name
 func (testenv *TestCaseEnv) GetIndexSecretName() string {
 	return testenv.s3IndexSecret
-}
-
-// GetIndexSecretName return index and ingestion separation secret object name
-func (testenv *TestCaseEnv) GetIndexIngestSepSecretName() string {
-	return testenv.indexIngestSepSecret
 }
 
 // GetLMConfigMap Return name of license config map

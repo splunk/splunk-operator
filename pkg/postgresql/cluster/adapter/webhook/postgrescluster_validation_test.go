@@ -17,18 +17,20 @@ limitations under the License.
 package webhook_test
 
 import (
-	"context"
 	"testing"
+	"time"
 
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/postgresql/cluster/adapter/webhook"
+	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,14 +38,14 @@ import (
 func TestValidatePostgresClusterCreate(t *testing.T) {
 	tests := []struct {
 		name         string
-		obj          *enterpriseApi.PostgresCluster
+		obj          *platformApi.PostgresCluster
 		wantErrCount int
 		wantErrField string
 	}{
 		{
 			name: "valid - no pgHBA rules",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 				},
 			},
@@ -51,8 +53,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "valid - empty pgHBA",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{},
 				},
@@ -61,8 +63,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "valid - correct pgHBA rules",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{
 						"hostnossl all all 0.0.0.0/0 reject",
@@ -74,8 +76,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - bad connection type",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{
 						"hostx all all 0.0.0.0/0 md5",
@@ -87,8 +89,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - bad CIDR",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{
 						"host all all 192.168.0.0/33 md5",
@@ -100,8 +102,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - bad auth method",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{
 						"host all all 0.0.0.0/0 bogus-auth",
@@ -113,8 +115,8 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - missing fields",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{
 						"host all all",
@@ -128,7 +130,7 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			errs := webhook.ValidatePostgresClusterCreate(context.Background(), tt.obj, nil)
+			errs := webhook.ValidatePostgresClusterCreate(t.Context(), tt.obj, nil)
 			assert.Len(t, errs, tt.wantErrCount, "unexpected error count")
 			if tt.wantErrField != "" && len(errs) > 0 {
 				assert.Equal(t, tt.wantErrField, errs[0].Field, "unexpected error field")
@@ -140,20 +142,20 @@ func TestValidatePostgresClusterCreate(t *testing.T) {
 func TestValidatePostgresClusterUpdate(t *testing.T) {
 	tests := []struct {
 		name         string
-		obj          *enterpriseApi.PostgresCluster
-		oldObj       *enterpriseApi.PostgresCluster
+		obj          *platformApi.PostgresCluster
+		oldObj       *platformApi.PostgresCluster
 		wantErrCount int
 	}{
 		{
 			name: "valid update - add pgHBA rules",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{"host all all 0.0.0.0/0 scram-sha-256"},
 				},
 			},
-			oldObj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			oldObj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 				},
 			},
@@ -161,14 +163,14 @@ func TestValidatePostgresClusterUpdate(t *testing.T) {
 		},
 		{
 			name: "invalid update - bad pgHBA",
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 					PgHBA: []string{"hostx all all 0.0.0.0/0 md5"},
 				},
 			},
-			oldObj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			oldObj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "dev",
 				},
 			},
@@ -178,10 +180,314 @@ func TestValidatePostgresClusterUpdate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			errs := webhook.ValidatePostgresClusterUpdate(context.Background(), tt.obj, tt.oldObj, nil)
+			errs := webhook.ValidatePostgresClusterUpdate(t.Context(), tt.obj, tt.oldObj, nil)
 			assert.Len(t, errs, tt.wantErrCount, "unexpected error count")
 		})
 	}
+}
+
+func TestValidatePostgresClusterMajorUpgradeConfig(t *testing.T) {
+	blueGreenConfig := func(timeout time.Duration) *platformApi.PostgresBlueGreenUpgradeConfig {
+		return &platformApi.PostgresBlueGreenUpgradeConfig{
+			SwitchoverTimeout: &metav1.Duration{Duration: timeout},
+		}
+	}
+	clusterWith := func(strategy string, blueGreen *platformApi.PostgresBlueGreenUpgradeConfig) *platformApi.PostgresCluster {
+		return &platformApi.PostgresCluster{Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Class: "dev",
+			PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{
+				Strategy:  new(strategy),
+				BlueGreen: blueGreen,
+			},
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		obj       *platformApi.PostgresCluster
+		wantField string
+	}{
+		{
+			name: "existing pgUpgrade form remains valid",
+			obj:  clusterWith("pgUpgrade", nil),
+		},
+		{
+			name: "blueGreen allows omitted control block",
+			obj:  clusterWith("blueGreen", nil),
+		},
+		{
+			name: "blueGreen allows explicit runtime preparation",
+			obj: &platformApi.PostgresCluster{Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Class: "dev",
+				PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{
+					Allow:    new(true),
+					Strategy: new("blueGreen"),
+				},
+			}},
+		},
+		{
+			name: "blueGreen allows lower timeout boundary",
+			obj:  clusterWith("blueGreen", blueGreenConfig(30*time.Second)),
+		},
+		{
+			name: "blueGreen allows upper timeout boundary",
+			obj:  clusterWith("blueGreen", blueGreenConfig(time.Hour)),
+		},
+		{
+			name:      "blueGreen rejects timeout below lower boundary",
+			obj:       clusterWith("blueGreen", blueGreenConfig(29*time.Second)),
+			wantField: "spec.postgresMajorUpgradeConfig.blueGreen.switchoverTimeout",
+		},
+		{
+			name:      "blueGreen rejects timeout above upper boundary",
+			obj:       clusterWith("blueGreen", blueGreenConfig(time.Hour+time.Second)),
+			wantField: "spec.postgresMajorUpgradeConfig.blueGreen.switchoverTimeout",
+		},
+		{
+			name:      "pgUpgrade rejects blueGreen configuration",
+			obj:       clusterWith("pgUpgrade", blueGreenConfig(time.Minute)),
+			wantField: "spec.postgresMajorUpgradeConfig.blueGreen",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := webhook.ValidatePostgresClusterCreate(t.Context(), tt.obj, nil)
+			if tt.wantField == "" {
+				assert.Empty(t, errs)
+				return
+			}
+			require.Len(t, errs, 1)
+			assert.Equal(t, tt.wantField, errs[0].Field)
+		})
+	}
+}
+
+func TestValidatePostgresClusterUpdateFreezesActiveBlueGreenAttempt(t *testing.T) {
+	strategy := mvutypes.MajorUpgradeFlowBlueGreen
+	allow := true
+	oldObj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Class: "dev",
+			PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{
+				Allow:    &allow,
+				Strategy: &strategy,
+				BlueGreen: &platformApi.PostgresBlueGreenUpgradeConfig{
+					SwitchoverTimeout: &metav1.Duration{Duration: time.Minute},
+				},
+			},
+		},
+		Status: platformApi.PostgresClusterStatus{
+			PostgresMajorUpgradeStatus: []platformApi.PostgresMajorUpgradeStatus{{
+				Strategy: &strategy,
+				BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{
+					AttemptID: "attempt-1",
+					Blue:      &platformApi.BlueGreenEnvironmentStatus{},
+					Cleanup:   &platformApi.BlueGreenCleanupStatus{State: platformApi.BlueGreenCleanupStateRetained},
+				},
+			}},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		mutate    func(*platformApi.PostgresCluster)
+		wantField string
+	}{
+		{
+			name: "rejects strategy change",
+			mutate: func(obj *platformApi.PostgresCluster) {
+				obj.Spec.PostgresMajorUpgradeConfig.Strategy = new(mvutypes.MajorUpgradeFlowPgUpgrade)
+			},
+			wantField: "spec",
+		},
+		{
+			name: "allows clearing allow",
+			mutate: func(obj *platformApi.PostgresCluster) {
+				obj.Spec.PostgresMajorUpgradeConfig.Allow = new(false)
+			},
+		},
+		{
+			name: "rejects timeout change",
+			mutate: func(obj *platformApi.PostgresCluster) {
+				obj.Spec.PostgresMajorUpgradeConfig.BlueGreen.SwitchoverTimeout = &metav1.Duration{Duration: 2 * time.Minute}
+			},
+			wantField: "spec",
+		},
+		{
+			name: "allows omitted blueGreen control block at the default timeout",
+			mutate: func(obj *platformApi.PostgresCluster) {
+				obj.Spec.PostgresMajorUpgradeConfig.BlueGreen = nil
+			},
+		},
+		{
+			name: "allows explicit switchover gate",
+			mutate: func(obj *platformApi.PostgresCluster) {
+				obj.Spec.PostgresMajorUpgradeConfig.BlueGreen.Switchover = new(true)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := oldObj.DeepCopy()
+			tt.mutate(obj)
+			errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil)
+			if tt.wantField == "" {
+				assert.Empty(t, errs)
+				return
+			}
+			require.NotEmpty(t, errs)
+			assert.Contains(t, errs.ToAggregate().Error(), tt.wantField)
+		})
+	}
+}
+
+func TestValidatePostgresClusterUpdateRejectsCancelAfterCommit(t *testing.T) {
+	strategy := mvutypes.MajorUpgradeFlowBlueGreen
+	oldObj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev",
+			PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{Allow: new(true), Strategy: &strategy,
+				BlueGreen: &platformApi.PostgresBlueGreenUpgradeConfig{}}},
+		Status: platformApi.PostgresClusterStatus{PostgresMajorUpgradeStatus: []platformApi.PostgresMajorUpgradeStatus{{
+			Strategy: &strategy, Phase: new(string(mvutypes.Upgrading)),
+			BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt-1", Blue: &platformApi.BlueGreenEnvironmentStatus{}},
+		}}},
+	}
+	cancel := func(obj *platformApi.PostgresCluster) *platformApi.PostgresCluster {
+		obj = obj.DeepCopy()
+		obj.Spec.PostgresMajorUpgradeConfig.BlueGreen.Cancel = new(true)
+		return obj
+	}
+
+	assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), cancel(oldObj), oldObj, nil), "cancellation is available before commit")
+
+	committed := oldObj.DeepCopy()
+	committed.Status.PostgresMajorUpgradeStatus[0].BlueGreen.CommitReceipt = &platformApi.BlueGreenCommitReceiptStatus{Sequence: 1}
+	errs := webhook.ValidatePostgresClusterUpdate(t.Context(), cancel(committed), committed, nil)
+	require.NotEmpty(t, errs)
+	assert.Contains(t, errs.ToAggregate().Error(), "spec.postgresMajorUpgradeConfig.blueGreen.cancel")
+
+	alreadyRequested := cancel(committed)
+	alreadyRequested.Spec.Class = "dev"
+	assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), alreadyRequested, cancel(committed), nil),
+		"a cancel set before the commit does not block later updates")
+	cleared := committed.DeepCopy()
+	cleared.Spec.PostgresMajorUpgradeConfig.BlueGreen.Cancel = new(false)
+	assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), cleared, cancel(committed), nil))
+}
+
+func TestValidatePostgresClusterUpdateSkipsActiveBlueGreenFreezeForMetadataAndDeletion(t *testing.T) {
+	strategy := mvutypes.MajorUpgradeFlowBlueGreen
+	oldObj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
+		Status: platformApi.PostgresClusterStatus{
+			PostgresMajorUpgradeStatus: []platformApi.PostgresMajorUpgradeStatus{{
+				Strategy:  &strategy,
+				BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt-1", Blue: &platformApi.BlueGreenEnvironmentStatus{}},
+			}},
+		},
+	}
+
+	t.Run("metadata-only update", func(t *testing.T) {
+		obj := oldObj.DeepCopy()
+		obj.Labels = map[string]string{"example.com/annotation": "changed"}
+		assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil))
+	})
+
+	t.Run("deletion", func(t *testing.T) {
+		obj := oldObj.DeepCopy()
+		now := metav1.Now()
+		obj.DeletionTimestamp = &now
+		assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil))
+	})
+
+	t.Run("cluster configuration", func(t *testing.T) {
+		obj := oldObj.DeepCopy()
+		obj.Spec.PostgresVersion = new("18")
+		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil)
+		require.NotEmpty(t, errs)
+		assert.Contains(t, errs.ToAggregate().Error(), "spec")
+	})
+}
+
+func TestStoredImagePolicyDoesNotBlockMetadataOrFinalizerUpdates(t *testing.T) {
+	class := &platformApi.PostgresClusterClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev"},
+		Spec:       platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	}
+	for _, imageCase := range []struct {
+		name   string
+		mutate func(*platformApi.PostgresCluster)
+	}{
+		{"missing images", func(obj *platformApi.PostgresCluster) { obj.Spec.Images = nil }},
+		{"invalid secret name", func(obj *platformApi.PostgresCluster) {
+			obj.Spec.Images.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "Registry_Reader"}}
+		}},
+		{"malformed image", func(obj *platformApi.PostgresCluster) {
+			obj.Spec.Images.PostgreSQL[platformApi.DefaultPostgresVersion] = "invalid image"
+		}},
+	} {
+		t.Run(imageCase.name, func(t *testing.T) {
+			for _, readerCase := range []struct {
+				name   string
+				reader client.Reader
+			}{{"without reader", nil}, {"with class reader", newFakeReader(class).Build()}} {
+				t.Run(readerCase.name, func(t *testing.T) {
+					oldObj := &platformApi.PostgresCluster{
+						ObjectMeta: metav1.ObjectMeta{Name: "pg", Finalizers: []string{"example.com/finalizer"}},
+						Spec: platformApi.PostgresClusterSpec{
+							Images: pgtestfixture.Images(), Class: class.Name,
+							PostgresVersion: new(platformApi.DefaultPostgresVersion),
+						},
+					}
+					imageCase.mutate(oldObj)
+					obj := oldObj.DeepCopy()
+					obj.Labels = map[string]string{"example.com/metadata": "updated"}
+					assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, readerCase.reader))
+
+					now := metav1.Now()
+					oldObj.DeletionTimestamp = &now
+					obj = oldObj.DeepCopy()
+					obj.Finalizers = nil
+					assert.Empty(t, webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, readerCase.reader))
+				})
+			}
+		})
+	}
+}
+
+func TestValidatePostgresClusterUpdateAllowsRecoveryFromUnavailableBlueGreenRuntime(t *testing.T) {
+	strategy := mvutypes.MajorUpgradeFlowBlueGreen
+	allow := true
+	failed := string(mvutypes.Failed)
+	oldObj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Class: "dev",
+			PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{
+				Allow:    &allow,
+				Strategy: &strategy,
+			},
+		},
+		Status: platformApi.PostgresClusterStatus{
+			PostgresMajorUpgradeStatus: []platformApi.PostgresMajorUpgradeStatus{{
+				Phase:     &failed,
+				Strategy:  &strategy,
+				BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt-1"},
+				Conditions: []metav1.Condition{{
+					Type:   mvutypes.ConditionMajorUpgradeTerminalFailure,
+					Status: metav1.ConditionTrue,
+					Reason: mvutypes.ReasonBlueGreenStrategyUnavailable,
+				}},
+			}},
+		},
+	}
+	obj := oldObj.DeepCopy()
+	obj.Spec.PostgresMajorUpgradeConfig.Allow = new(false)
+	obj.Spec.PostgresMajorUpgradeConfig.Strategy = new(mvutypes.MajorUpgradeFlowPgUpgrade)
+
+	errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil)
+	assert.Empty(t, errs)
 }
 
 func TestValidatePostgresClusterCreateFeatureGateDisabled(t *testing.T) {
@@ -190,11 +496,11 @@ func TestValidatePostgresClusterCreateFeatureGateDisabled(t *testing.T) {
 		config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
 	})
 
-	obj := &enterpriseApi.PostgresCluster{
-		Spec: enterpriseApi.PostgresClusterSpec{Class: "dev"},
+	obj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 	}
 
-	errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, nil)
+	errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, nil)
 	assert.Len(t, errs, 1)
 	assert.Equal(t, "spec", errs[0].Field)
 	assert.Equal(t, "the PostgresController feature is not enabled; set --feature-gates=PostgresController=true to activate", errs[0].Detail)
@@ -206,12 +512,12 @@ func TestValidatePostgresClusterUpdateFeatureGateDisabled(t *testing.T) {
 		config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
 	})
 
-	obj := &enterpriseApi.PostgresCluster{
-		Spec: enterpriseApi.PostgresClusterSpec{Class: "dev"},
+	obj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 	}
 	oldObj := obj.DeepCopy()
 
-	errs := webhook.ValidatePostgresClusterUpdate(context.Background(), obj, oldObj, nil)
+	errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, nil)
 	assert.Len(t, errs, 1)
 	assert.Equal(t, "spec", errs[0].Field)
 	assert.Equal(t, "the PostgresController feature is not enabled; set --feature-gates=PostgresController=true to activate", errs[0].Detail)
@@ -221,47 +527,47 @@ func TestValidatePostgresClusterUpdateDeletedClass(t *testing.T) {
 	reader := newFakeReader().Build()
 
 	t.Run("allowed - spec unchanged (metadata-only update)", func(t *testing.T) {
-		oldObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		oldObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class:           "deleted-class",
-				PostgresVersion: ptr.To("16"),
+				PostgresVersion: new("16"),
 			},
 		}
 		newObj := oldObj.DeepCopy()
 
-		errs := webhook.ValidatePostgresClusterUpdate(context.Background(), newObj, oldObj, reader)
+		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		assert.Empty(t, errs)
 	})
 
 	t.Run("rejected - spec.class changed to nonexistent", func(t *testing.T) {
-		oldObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{Class: "old-class"},
+		oldObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "old-class"},
 		}
-		newObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{Class: "new-class"},
+		newObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "new-class"},
 		}
 
-		errs := webhook.ValidatePostgresClusterUpdate(context.Background(), newObj, oldObj, reader)
+		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		require.NotEmpty(t, errs)
 		assert.Equal(t, "spec.class", errs[0].Field)
 		assert.Contains(t, errs[0].Detail, "referenced PostgresClusterClass not found")
 	})
 
 	t.Run("rejected - spec fields changed with deleted class", func(t *testing.T) {
-		oldObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		oldObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class:           "deleted-class",
-				PostgresVersion: ptr.To("17"),
+				PostgresVersion: new("17"),
 			},
 		}
-		newObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		newObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class:           "deleted-class",
-				PostgresVersion: ptr.To("15"),
+				PostgresVersion: new("15"),
 			},
 		}
 
-		errs := webhook.ValidatePostgresClusterUpdate(context.Background(), newObj, oldObj, reader)
+		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		require.NotEmpty(t, errs)
 		assert.Equal(t, "spec.class", errs[0].Field)
 		assert.Contains(t, errs[0].Detail, "referenced PostgresClusterClass not found")
@@ -276,25 +582,25 @@ func TestValidatePostgresClusterExternalSecret(t *testing.T) {
 		refField  = "spec.passwordConfig.superuserExternalSecretRef.name"
 	)
 
-	validClass := &enterpriseApi.PostgresClusterClass{
+	validClass := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "dev"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:        ptr.To(int32(3)),
-				Storage:          ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion:  ptr.To("17"),
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{Enabled: ptr.To(false)},
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:        new(int32(3)),
+				Storage:          new(resource.MustParse("50Gi")),
+				PostgresVersion:  new("17"),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{Enabled: new(false)},
 			},
 		},
 	}
 
-	clusterWithRef := func() *enterpriseApi.PostgresCluster {
-		return &enterpriseApi.PostgresCluster{
+	clusterWithRef := func() *platformApi.PostgresCluster {
+		return &platformApi.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: ns},
-			Spec: enterpriseApi.PostgresClusterSpec{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "dev",
-				PasswordConfig: &enterpriseApi.SuperuserPasswordConfig{
+				PasswordConfig: &platformApi.SuperuserPasswordConfig{
 					SuperuserExternalSecretRef: corev1.LocalObjectReference{Name: secretRef},
 				},
 			},
@@ -362,7 +668,7 @@ func TestValidatePostgresClusterExternalSecret(t *testing.T) {
 			}
 			reader := newFakeReader(objs...).Build()
 
-			errs := webhook.ValidatePostgresClusterCreate(context.Background(), clusterWithRef(), reader)
+			errs := webhook.ValidatePostgresClusterCreate(t.Context(), clusterWithRef(), reader)
 
 			if !tt.wantErr {
 				assert.Empty(t, errs)
@@ -378,25 +684,25 @@ func TestValidatePostgresClusterExternalSecret(t *testing.T) {
 func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 	const ns = "default"
 
-	validClass := &enterpriseApi.PostgresClusterClass{
+	validClass := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "dev"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:        ptr.To(int32(3)),
-				Storage:          ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion:  ptr.To("17"),
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{Enabled: ptr.To(false)},
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:        new(int32(3)),
+				Storage:          new(resource.MustParse("50Gi")),
+				PostgresVersion:  new("17"),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{Enabled: new(false)},
 			},
 		},
 	}
 
-	clusterWith := func(refs ...corev1.ConfigMapKeySelector) *enterpriseApi.PostgresCluster {
-		return &enterpriseApi.PostgresCluster{
+	clusterWith := func(refs ...corev1.ConfigMapKeySelector) *platformApi.PostgresCluster {
+		return &platformApi.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: ns},
-			Spec: enterpriseApi.PostgresClusterSpec{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class:      "dev",
-				Monitoring: &enterpriseApi.PostgresClusterMonitoring{CustomQueriesConfigMap: refs},
+				Monitoring: &platformApi.PostgresClusterMonitoring{CustomQueriesConfigMap: refs},
 			},
 		}
 	}
@@ -408,25 +714,25 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 
 	t.Run("nil monitoring - skipped", func(t *testing.T) {
 		reader := newFakeReader(validClass).Build()
-		obj := &enterpriseApi.PostgresCluster{
+		obj := &platformApi.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: ns},
-			Spec:       enterpriseApi.PostgresClusterSpec{Class: "dev"},
+			Spec:       platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 		}
-		errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, reader)
+		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, reader)
 		assert.Empty(t, errs)
 	})
 
 	t.Run("existing source ConfigMap - admitted", func(t *testing.T) {
 		reader := newFakeReader(validClass, sourceCM).Build()
 		obj := clusterWith(corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml"})
-		errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, reader)
+		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, reader)
 		assert.Empty(t, errs)
 	})
 
 	t.Run("missing source ConfigMap - rejected", func(t *testing.T) {
 		reader := newFakeReader(validClass).Build()
 		obj := clusterWith(corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "absent"}, Key: "queries.yaml"})
-		errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, reader)
+		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, reader)
 		require.Len(t, errs, 1)
 		assert.Equal(t, "spec.monitoring.customQueriesConfigMap[0].name", errs[0].Field)
 		assert.Contains(t, errs[0].Detail, "does not exist")
@@ -439,7 +745,7 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 		now := metav1.Now()
 		obj.DeletionTimestamp = &now
 
-		errs := webhook.ValidatePostgresClusterUpdate(context.Background(), obj, oldObj, reader)
+		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, oldObj, reader)
 
 		assert.Empty(t, errs)
 	})
@@ -447,11 +753,11 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 	t.Run("every explicit optional field is rejected", func(t *testing.T) {
 		reader := newFakeReader(validClass, sourceCM).Build()
 		obj := clusterWith(
-			corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml", Optional: ptr.To(true)},
+			corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml", Optional: new(true)},
 			corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml"},
-			corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml", Optional: ptr.To(false)},
+			corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"}, Key: "queries.yaml", Optional: new(false)},
 		)
-		errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, reader)
+		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, reader)
 
 		require.Len(t, errs, 2)
 		assert.Equal(t, "spec.monitoring.customQueriesConfigMap[0].optional", errs[0].Field)
@@ -465,10 +771,10 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 		obj := clusterWith(corev1.ConfigMapKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: "metrics-src"},
 			Key:                  "queries.yaml",
-			Optional:             ptr.To(true),
+			Optional:             new(true),
 		})
 
-		errs := webhook.ValidatePostgresClusterCreate(context.Background(), obj, nil)
+		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, nil)
 
 		require.Len(t, errs, 1)
 		assert.Equal(t, "spec.monitoring.customQueriesConfigMap[0].optional", errs[0].Field)
@@ -507,7 +813,7 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 		ref := corev1.ConfigMapKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: "removed"},
 			Key:                  "queries.yaml",
-			Optional:             ptr.To(false),
+			Optional:             new(false),
 		}
 		oldObj := clusterWith(ref)
 		obj := oldObj.DeepCopy()
@@ -520,14 +826,14 @@ func TestValidatePostgresClusterCustomMetrics(t *testing.T) {
 }
 
 func TestValidatePostgresClusterStorageUpdate(t *testing.T) {
-	class := &enterpriseApi.PostgresClusterClass{
+	class := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
 			},
 		},
 	}
@@ -542,22 +848,22 @@ func TestValidatePostgresClusterStorageUpdate(t *testing.T) {
 	}{
 		{
 			name:         "reject inherited class storage decrease",
-			newStorage:   ptr.To(resource.MustParse("10Gi")),
+			newStorage:   new(resource.MustParse("10Gi")),
 			wantErrCount: 1,
 			wantErrMsg:   "storage size cannot be decreased (from: 50Gi, to: 10Gi)",
 		},
 		{
 			name:       "allow inherited class storage increase",
-			newStorage: ptr.To(resource.MustParse("100Gi")),
+			newStorage: new(resource.MustParse("100Gi")),
 		},
 		{
 			name:       "allow equal storage with different quantity spelling",
-			oldStorage: ptr.To(resource.MustParse("50Gi")),
-			newStorage: ptr.To(resource.MustParse("51200Mi")),
+			oldStorage: new(resource.MustParse("50Gi")),
+			newStorage: new(resource.MustParse("51200Mi")),
 		},
 		{
 			name:         "reject explicit storage removal when class default is smaller",
-			oldStorage:   ptr.To(resource.MustParse("100Gi")),
+			oldStorage:   new(resource.MustParse("100Gi")),
 			wantErrCount: 1,
 			wantErrMsg:   "storage size cannot be decreased (from: 100Gi, to: 50Gi)",
 		},
@@ -565,14 +871,14 @@ func TestValidatePostgresClusterStorageUpdate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			oldObj := &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			oldObj := &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:   "prod",
 					Storage: tt.oldStorage,
 				},
 			}
-			newObj := &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			newObj := &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:   "prod",
 					Storage: tt.newStorage,
 				},
@@ -589,31 +895,31 @@ func TestValidatePostgresClusterStorageUpdate(t *testing.T) {
 }
 
 func TestValidatePostgresClusterScaling(t *testing.T) {
-	switchoverClass := &enterpriseApi.PostgresClusterClass{
+	switchoverClass := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "switchover-class"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				PrimaryUpdateMethod: ptr.To("switchover"),
+			CNPG: &platformApi.CNPGConfig{
+				PrimaryUpdateMethod: new("switchover"),
 			},
 		},
 	}
-	restartClass := &enterpriseApi.PostgresClusterClass{
+	restartClass := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "restart-class"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(1)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(1)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				PrimaryUpdateMethod: ptr.To("restart"),
+			CNPG: &platformApi.CNPGConfig{
+				PrimaryUpdateMethod: new("restart"),
 			},
 		},
 	}
@@ -621,11 +927,11 @@ func TestValidatePostgresClusterScaling(t *testing.T) {
 	readyPhase := "Ready"
 	failedPhase := "Failed"
 
-	makeCluster := func(className string, instances int32, phase *string) *enterpriseApi.PostgresCluster {
-		c := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+	makeCluster := func(className string, instances int32, phase *string) *platformApi.PostgresCluster {
+		c := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class:     className,
-				Instances: ptr.To(instances),
+				Instances: new(instances),
 			},
 		}
 		if phase != nil {
@@ -655,30 +961,30 @@ func TestValidatePostgresClusterScaling(t *testing.T) {
 	})
 
 	t.Run("create: switchover, instances unset (inherits class default 3) allowed", func(t *testing.T) {
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{Class: "switchover-class"},
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "switchover-class"},
 		}
 		errs := webhook.ValidatePostgresClusterCreate(t.Context(), obj, reader)
 		assert.Empty(t, errs)
 	})
 
 	t.Run("update: cluster-level override removed, falls back to class scalar default below switchover floor", func(t *testing.T) {
-		oneClass := &enterpriseApi.PostgresClusterClass{
+		oneClass := &platformApi.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "switchover-one"},
-			Spec: enterpriseApi.PostgresClusterClassSpec{
+			Spec: platformApi.PostgresClusterClassSpec{
 				Provisioner: "postgresql.cnpg.io",
-				Config: &enterpriseApi.PostgresClusterClassConfig{
-					Instances:       ptr.To(int32(1)),
-					Storage:         ptr.To(resource.MustParse("50Gi")),
-					PostgresVersion: ptr.To("17"),
+				Config: &platformApi.PostgresClusterClassConfig{
+					Instances:       new(int32(1)),
+					Storage:         new(resource.MustParse("50Gi")),
+					PostgresVersion: new("17"),
 				},
-				CNPG: &enterpriseApi.CNPGConfig{PrimaryUpdateMethod: ptr.To("switchover")},
+				CNPG: &platformApi.CNPGConfig{PrimaryUpdateMethod: new("switchover")},
 			},
 		}
 		r := newFakeReader(oneClass).Build()
 		oldObj := makeCluster("switchover-one", 2, &readyPhase)
-		newObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{Class: "switchover-one"},
+		newObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "switchover-one"},
 		}
 		newObj.Status.Phase = &readyPhase
 		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, r)
@@ -715,8 +1021,8 @@ func TestValidatePostgresClusterScaling(t *testing.T) {
 	t.Run("update: mid-flight retarget 3->4 while Provisioning allowed (level-based reconciliation)", func(t *testing.T) {
 		provisioningPhase := "Provisioning"
 		oldObj := makeCluster("restart-class", 3, &provisioningPhase)
-		oldObj.Status.Instances = ptr.To(int32(2))
-		oldObj.Status.ReadyInstances = ptr.To(int32(2))
+		oldObj.Status.Instances = new(int32(2))
+		oldObj.Status.ReadyInstances = new(int32(2))
 		newObj := makeCluster("restart-class", 4, &provisioningPhase)
 		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		assert.Empty(t, errs)
@@ -728,45 +1034,45 @@ func TestValidatePostgresClusterScaling(t *testing.T) {
 // is below the RO threshold (2). The check applies to both CREATE and UPDATE
 // since validateAgainstClass runs on both paths.
 func TestValidatePoolerEndpoints(t *testing.T) {
-	classOneInstance := &enterpriseApi.PostgresClusterClass{
+	classOneInstance := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "single"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(1)),
-				Storage:         ptr.To(resource.MustParse("10Gi")),
-				PostgresVersion: ptr.To("17"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(1)),
+				Storage:         new(resource.MustParse("10Gi")),
+				PostgresVersion: new("17"),
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				PrimaryUpdateMethod: ptr.To("restart"),
-				ConnectionPooler:    &enterpriseApi.ConnectionPoolerConfig{},
+			CNPG: &platformApi.CNPGConfig{
+				PrimaryUpdateMethod: new("restart"),
+				ConnectionPooler:    &platformApi.ConnectionPoolerConfig{},
 			},
 		},
 	}
-	classTwoInstances := &enterpriseApi.PostgresClusterClass{
+	classTwoInstances := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "ha"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(2)),
-				Storage:         ptr.To(resource.MustParse("10Gi")),
-				PostgresVersion: ptr.To("17"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(2)),
+				Storage:         new(resource.MustParse("10Gi")),
+				PostgresVersion: new("17"),
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				PrimaryUpdateMethod: ptr.To("switchover"),
-				ConnectionPooler:    &enterpriseApi.ConnectionPoolerConfig{},
+			CNPG: &platformApi.CNPGConfig{
+				PrimaryUpdateMethod: new("switchover"),
+				ConnectionPooler:    &platformApi.ConnectionPoolerConfig{},
 			},
 		},
 	}
 	reader := newFakeReader(classOneInstance, classTwoInstances).Build()
 
 	t.Run("create: readOnly=true with effective instances=1 rejected", func(t *testing.T) {
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "single",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled:  ptr.To(true),
-					ReadOnly: ptr.To(true),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled:  new(true),
+					ReadOnly: new(true),
 				},
 			},
 		}
@@ -783,12 +1089,12 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 	})
 
 	t.Run("create: readOnly=false with effective instances=1 accepted", func(t *testing.T) {
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "single",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled:  ptr.To(true),
-					ReadOnly: ptr.To(false),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled:  new(true),
+					ReadOnly: new(false),
 				},
 			},
 		}
@@ -799,12 +1105,12 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 	})
 
 	t.Run("create: readOnly=true with effective instances=2 accepted", func(t *testing.T) {
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "ha",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled:  ptr.To(true),
-					ReadOnly: ptr.To(true),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled:  new(true),
+					ReadOnly: new(true),
 				},
 			},
 		}
@@ -815,11 +1121,11 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 	})
 
 	t.Run("create: pooler disabled, no readOnly check fires", func(t *testing.T) {
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "single",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled: ptr.To(false),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled: new(false),
 				},
 			},
 		}
@@ -831,18 +1137,18 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 
 	t.Run("update: readOnly=true with effective instances=1 rejected", func(t *testing.T) {
 		readyPhase := "Ready"
-		oldObj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		oldObj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "single",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled:  ptr.To(true),
-					ReadOnly: ptr.To(false),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled:  new(true),
+					ReadOnly: new(false),
 				},
 			},
 		}
 		oldObj.Status.Phase = &readyPhase
 		newObj := oldObj.DeepCopy()
-		newObj.Spec.ConnectionPooler.ReadOnly = ptr.To(true)
+		newObj.Spec.ConnectionPooler.ReadOnly = new(true)
 		errs := webhook.ValidatePostgresClusterUpdate(t.Context(), newObj, oldObj, reader)
 		require.NotEmpty(t, errs)
 		var found bool
@@ -858,11 +1164,11 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 		// readOnly carries no CRD default (it would break per-field class inheritance),
 		// so an enabled pooler with readOnly unset arrives nil. The webhook treats nil
 		// as opted-in, matching the reconciler's poolerReadOnlyWanted.
-		obj := &enterpriseApi.PostgresCluster{
-			Spec: enterpriseApi.PostgresClusterSpec{
+		obj := &platformApi.PostgresCluster{
+			Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Class: "single",
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled: ptr.To(true),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled: new(true),
 				},
 			},
 		}
@@ -879,93 +1185,98 @@ func TestValidatePoolerEndpoints(t *testing.T) {
 }
 
 func TestGetPostgresClusterWarningsOnCreate(t *testing.T) {
-	obj := &enterpriseApi.PostgresCluster{
-		Spec: enterpriseApi.PostgresClusterSpec{Class: "dev"},
+	obj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 	}
 	assert.Empty(t, webhook.GetPostgresClusterWarningsOnCreate(obj))
 }
 
 func TestGetPostgresClusterWarningsOnUpdate(t *testing.T) {
-	obj := &enterpriseApi.PostgresCluster{
-		Spec: enterpriseApi.PostgresClusterSpec{Class: "dev"},
+	obj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 	}
-	oldObj := &enterpriseApi.PostgresCluster{
-		Spec: enterpriseApi.PostgresClusterSpec{Class: "dev"},
+	oldObj := &platformApi.PostgresCluster{
+		Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev"},
 	}
 	assert.Empty(t, webhook.GetPostgresClusterWarningsOnUpdate(obj, oldObj))
 }
 
 func TestValidateAgainstClass(t *testing.T) {
-	classWithDefaults := &enterpriseApi.PostgresClusterClass{
+	classWithDefaults := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled: ptr.To(false),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled: new(false),
 				},
 			},
 		},
 	}
 
-	classWithMinorVersion := &enterpriseApi.PostgresClusterClass{
+	classWithMinorVersion := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod-pinned"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17.2"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17.2"),
 			},
 		},
 	}
 
-	classWithPoolerEnabled := &enterpriseApi.PostgresClusterClass{
+	classWithPoolerEnabled := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pooler-class"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-					Enabled: ptr.To(true),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
+				ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+					Enabled: new(true),
 				},
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				ConnectionPooler: &enterpriseApi.ConnectionPoolerConfig{},
+			CNPG: &platformApi.CNPGConfig{
+				ConnectionPooler: &platformApi.ConnectionPoolerConfig{},
 			},
 		},
 	}
 
-	classWithBackupEnabled := &enterpriseApi.PostgresClusterClass{
+	classWithBackupEnabled := &platformApi.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup-class"},
-		Spec: enterpriseApi.PostgresClusterClassSpec{
+		Spec: platformApi.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterpriseApi.PostgresClusterClassConfig{
-				Instances:       ptr.To(int32(3)),
-				Storage:         ptr.To(resource.MustParse("50Gi")),
-				PostgresVersion: ptr.To("17"),
-				Backup: &enterpriseApi.BackupConfig{
-					Enabled:  ptr.To(true),
-					Schedule: ptr.To("0 2 * * *"),
+			Config: &platformApi.PostgresClusterClassConfig{
+				Instances:       new(int32(3)),
+				Storage:         new(resource.MustParse("50Gi")),
+				PostgresVersion: new("17"),
+				Backup: &platformApi.BackupConfig{
+					Enabled:  new(true),
+					Schedule: new("0 2 * * *"),
 				},
 			},
-			CNPG: &enterpriseApi.CNPGConfig{
-				Backup: &enterpriseApi.CNPGBackupConfig{
-					VolumeSnapshot: &enterpriseApi.CNPGVolumeSnapshotConfig{},
+			CNPG: &platformApi.CNPGConfig{
+				Backup: &platformApi.CNPGBackupConfig{
+					VolumeSnapshot: &platformApi.CNPGVolumeSnapshotConfig{},
 				},
 			},
 		},
 	}
+
+	classWithPG18 := classWithDefaults.DeepCopy()
+	classWithPG18.Spec.Config.PostgresVersion = new(platformApi.PostgresMajorVersion18)
+	classWithPG18Minor := classWithMinorVersion.DeepCopy()
+	classWithPG18Minor.Spec.Config.PostgresVersion = new(platformApi.PostgresMajorVersion18 + ".2")
 
 	tests := []struct {
 		name          string
-		class         *enterpriseApi.PostgresClusterClass
-		obj           *enterpriseApi.PostgresCluster
+		class         *platformApi.PostgresClusterClass
+		obj           *platformApi.PostgresCluster
 		wantErrCount  int
 		wantErrFields []string
 		wantErrMsgs   []string
@@ -974,8 +1285,8 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "class not found",
 			class: nil,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "nonexistent"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "nonexistent"},
 			},
 			wantErrCount:  1,
 			wantErrFields: []string{"spec.class"},
@@ -984,18 +1295,18 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - no overrides",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "prod"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "prod"},
 			},
 			wantErrCount: 0,
 		},
 		{
 			name:  "valid - same postgres version",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod",
-					PostgresVersion: ptr.To("17"),
+					PostgresVersion: new("17"),
 				},
 			},
 			wantErrCount: 0,
@@ -1003,35 +1314,35 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - higher postgres version",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod",
-					PostgresVersion: ptr.To("18"),
+					PostgresVersion: new("18"),
 				},
 			},
 			wantErrCount: 0,
 		},
 		{
 			name:  "invalid - lower postgres version",
-			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			class: classWithPG18,
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod",
-					PostgresVersion: ptr.To("16"),
+					PostgresVersion: new("17"),
 				},
 			},
 			wantErrCount:  1,
 			wantErrFields: []string{"spec.postgresVersion"},
-			wantErrMsgs:   []string{"postgresVersion cannot be lower than class default (17)"},
-			wantErrValues: []any{"16"},
+			wantErrMsgs:   []string{"postgresVersion cannot be lower than class default (18)"},
+			wantErrValues: []any{"17"},
 		},
 		{
 			name:  "valid - minor version ignored when class has major only",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod",
-					PostgresVersion: ptr.To("17.2"),
+					PostgresVersion: new("17.2"),
 				},
 			},
 			wantErrCount: 0,
@@ -1039,10 +1350,10 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - lower minor ignored when class has major only",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod",
-					PostgresVersion: ptr.To("17.0"),
+					PostgresVersion: new("17.0"),
 				},
 			},
 			wantErrCount: 0,
@@ -1050,10 +1361,10 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - cluster minor equal to class minor",
 			class: classWithMinorVersion,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod-pinned",
-					PostgresVersion: ptr.To("17.2"),
+					PostgresVersion: new("17.2"),
 				},
 			},
 			wantErrCount: 0,
@@ -1061,10 +1372,10 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - cluster minor higher than class minor",
 			class: classWithMinorVersion,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod-pinned",
-					PostgresVersion: ptr.To("17.5"),
+					PostgresVersion: new("17.5"),
 				},
 			},
 			wantErrCount: 0,
@@ -1072,10 +1383,10 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "invalid - cluster minor lower than class minor",
 			class: classWithMinorVersion,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod-pinned",
-					PostgresVersion: ptr.To("17.1"),
+					PostgresVersion: new("17.1"),
 				},
 			},
 			wantErrCount:  1,
@@ -1085,25 +1396,25 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name:  "invalid - cluster major lower even with higher minor",
-			class: classWithMinorVersion,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			class: classWithPG18Minor,
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod-pinned",
-					PostgresVersion: ptr.To("16.9"),
+					PostgresVersion: new("17.9"),
 				},
 			},
 			wantErrCount:  1,
 			wantErrFields: []string{"spec.postgresVersion"},
-			wantErrMsgs:   []string{"postgresVersion cannot be lower than class default (17.2)"},
-			wantErrValues: []any{"16.9"},
+			wantErrMsgs:   []string{"postgresVersion cannot be lower than class default (18.2)"},
+			wantErrValues: []any{"17.9"},
 		},
 		{
 			name:  "valid - cluster major higher than class with minor",
 			class: classWithMinorVersion,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "prod-pinned",
-					PostgresVersion: ptr.To("18"),
+					PostgresVersion: new("18"),
 				},
 			},
 			wantErrCount: 0,
@@ -1111,11 +1422,11 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "invalid - pooler enabled but class has no cnpg.connectionPooler",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "prod",
-					ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-						Enabled: ptr.To(true),
+					ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+						Enabled: new(true),
 					},
 				},
 			},
@@ -1127,11 +1438,11 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - pooler disabled, class has no cnpg config",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "prod",
-					ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-						Enabled: ptr.To(false),
+					ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+						Enabled: new(false),
 					},
 				},
 			},
@@ -1140,11 +1451,11 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - pooler enabled and class has cnpg.connectionPooler",
 			class: classWithPoolerEnabled,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "pooler-class",
-					ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-						Enabled: ptr.To(true),
+					ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+						Enabled: new(true),
 					},
 				},
 			},
@@ -1153,29 +1464,29 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - pooler unset (inherits class)",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "prod"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "prod"},
 			},
 			wantErrCount: 0,
 		},
 		{
 			name: "invalid - class enables pooler but missing cnpg config",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "pooler-no-cnpg"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
-						Instances:       ptr.To(int32(3)),
-						Storage:         ptr.To(resource.MustParse("50Gi")),
-						PostgresVersion: ptr.To("17"),
-						ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-							Enabled: ptr.To(true),
+					Config: &platformApi.PostgresClusterClassConfig{
+						Instances:       new(int32(3)),
+						Storage:         new(resource.MustParse("50Gi")),
+						PostgresVersion: new("17"),
+						ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+							Enabled: new(true),
 						},
 					},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "pooler-no-cnpg"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "pooler-no-cnpg"},
 			},
 			wantErrCount:  1,
 			wantErrFields: []string{"spec.connectionPooler.enabled"},
@@ -1183,21 +1494,21 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "invalid - pooler enabled against class with no config",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "bare-pooler"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "bare-pooler",
-					Instances:       ptr.To(int32(1)),
-					PostgresVersion: ptr.To("17"),
-					Storage:         ptr.To(resource.MustParse("10Gi")),
-					ConnectionPooler: &enterpriseApi.ConnectionPoolerEnableConfig{
-						Enabled:  ptr.To(true),
-						ReadOnly: ptr.To(false),
+					Instances:       new(int32(1)),
+					PostgresVersion: new("17"),
+					Storage:         new(resource.MustParse("10Gi")),
+					ConnectionPooler: &platformApi.ConnectionPoolerEnableConfig{
+						Enabled:  new(true),
+						ReadOnly: new(false),
 					},
 				},
 			},
@@ -1208,12 +1519,12 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "invalid - cluster enables backup but class has no cnpg.backup.volumeSnapshot",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "prod",
-					Backup: &enterpriseApi.BackupConfig{
-						Enabled:  ptr.To(true),
-						Schedule: ptr.To("0 2 * * *"),
+					Backup: &platformApi.BackupConfig{
+						Enabled:  new(true),
+						Schedule: new("0 2 * * *"),
 					},
 				},
 			},
@@ -1225,11 +1536,11 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - backup disabled, class has no cnpg.backup config",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "prod",
-					Backup: &enterpriseApi.BackupConfig{
-						Enabled: ptr.To(false),
+					Backup: &platformApi.BackupConfig{
+						Enabled: new(false),
 					},
 				},
 			},
@@ -1238,8 +1549,8 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "valid - backup enabled and class has cnpg.backup.volumeSnapshot",
 			class: classWithBackupEnabled,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "backup-class",
 				},
 			},
@@ -1248,11 +1559,11 @@ func TestValidateAgainstClass(t *testing.T) {
 		{
 			name:  "invalid - backup enabled but no volumeSnapshot and no schedule",
 			class: classWithDefaults,
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "prod",
-					Backup: &enterpriseApi.BackupConfig{
-						Enabled: ptr.To(true),
+					Backup: &platformApi.BackupConfig{
+						Enabled: new(true),
 					},
 				},
 			},
@@ -1262,27 +1573,27 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "invalid - backup enabled, volumeSnapshot present, but no schedule anywhere",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "backup-no-schedule"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
-						Instances:       ptr.To(int32(3)),
-						Storage:         ptr.To(resource.MustParse("50Gi")),
-						PostgresVersion: ptr.To("17"),
+					Config: &platformApi.PostgresClusterClassConfig{
+						Instances:       new(int32(3)),
+						Storage:         new(resource.MustParse("50Gi")),
+						PostgresVersion: new("17"),
 					},
-					CNPG: &enterpriseApi.CNPGConfig{
-						Backup: &enterpriseApi.CNPGBackupConfig{
-							VolumeSnapshot: &enterpriseApi.CNPGVolumeSnapshotConfig{},
+					CNPG: &platformApi.CNPGConfig{
+						Backup: &platformApi.CNPGBackupConfig{
+							VolumeSnapshot: &platformApi.CNPGVolumeSnapshotConfig{},
 						},
 					},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "backup-no-schedule",
-					Backup: &enterpriseApi.BackupConfig{
-						Enabled: ptr.To(true),
+					Backup: &platformApi.BackupConfig{
+						Enabled: new(true),
 					},
 				},
 			},
@@ -1292,30 +1603,30 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "valid - class enables backup without schedule, cluster provides schedule",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "backup-no-schedule-class"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
-						Instances:       ptr.To(int32(3)),
-						Storage:         ptr.To(resource.MustParse("50Gi")),
-						PostgresVersion: ptr.To("17"),
-						Backup: &enterpriseApi.BackupConfig{
-							Enabled: ptr.To(true),
+					Config: &platformApi.PostgresClusterClassConfig{
+						Instances:       new(int32(3)),
+						Storage:         new(resource.MustParse("50Gi")),
+						PostgresVersion: new("17"),
+						Backup: &platformApi.BackupConfig{
+							Enabled: new(true),
 						},
 					},
-					CNPG: &enterpriseApi.CNPGConfig{
-						Backup: &enterpriseApi.CNPGBackupConfig{
-							VolumeSnapshot: &enterpriseApi.CNPGVolumeSnapshotConfig{},
+					CNPG: &platformApi.CNPGConfig{
+						Backup: &platformApi.CNPGBackupConfig{
+							VolumeSnapshot: &platformApi.CNPGVolumeSnapshotConfig{},
 						},
 					},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "backup-no-schedule-class",
-					Backup: &enterpriseApi.BackupConfig{
-						Schedule: ptr.To("0 3 * * *"),
+					Backup: &platformApi.BackupConfig{
+						Schedule: new("0 3 * * *"),
 					},
 				},
 			},
@@ -1323,25 +1634,25 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "invalid - class enables backup but missing cnpg.backup.volumeSnapshot",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "backup-no-cnpg"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
-						Instances:       ptr.To(int32(3)),
-						Storage:         ptr.To(resource.MustParse("50Gi")),
-						PostgresVersion: ptr.To("17"),
-						Backup: &enterpriseApi.BackupConfig{
-							Enabled: ptr.To(true),
+					Config: &platformApi.PostgresClusterClassConfig{
+						Instances:       new(int32(3)),
+						Storage:         new(resource.MustParse("50Gi")),
+						PostgresVersion: new("17"),
+						Backup: &platformApi.BackupConfig{
+							Enabled: new(true),
 						},
 					},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class: "backup-no-cnpg",
-					Backup: &enterpriseApi.BackupConfig{
-						Schedule: ptr.To("0 2 * * *"),
+					Backup: &platformApi.BackupConfig{
+						Schedule: new("0 2 * * *"),
 					},
 				},
 			},
@@ -1351,14 +1662,14 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "invalid - class has no config, cluster missing required fields",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "bare"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "bare"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "bare"},
 			},
 			wantErrCount:  3,
 			wantErrFields: []string{"spec.instances"},
@@ -1366,18 +1677,18 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "invalid - class config missing storage, cluster doesn't provide it",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "no-storage"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
-						Instances:       ptr.To(int32(3)),
-						PostgresVersion: ptr.To("17"),
+					Config: &platformApi.PostgresClusterClassConfig{
+						Instances:       new(int32(3)),
+						PostgresVersion: new("17"),
 					},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{Class: "no-storage"},
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "no-storage"},
 			},
 			wantErrCount:  1,
 			wantErrFields: []string{"spec.storage"},
@@ -1385,19 +1696,19 @@ func TestValidateAgainstClass(t *testing.T) {
 		},
 		{
 			name: "valid - cluster fills in what class is missing",
-			class: &enterpriseApi.PostgresClusterClass{
+			class: &platformApi.PostgresClusterClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "minimal"},
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config:      &enterpriseApi.PostgresClusterClassConfig{},
+					Config:      &platformApi.PostgresClusterClassConfig{},
 				},
 			},
-			obj: &enterpriseApi.PostgresCluster{
-				Spec: enterpriseApi.PostgresClusterSpec{
+			obj: &platformApi.PostgresCluster{
+				Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(),
 					Class:           "minimal",
-					Instances:       ptr.To(int32(1)),
-					PostgresVersion: ptr.To("17"),
-					Storage:         ptr.To(resource.MustParse("10Gi")),
+					Instances:       new(int32(1)),
+					PostgresVersion: new("17"),
+					Storage:         new(resource.MustParse("10Gi")),
 				},
 			},
 			wantErrCount: 0,
@@ -1412,7 +1723,7 @@ func TestValidateAgainstClass(t *testing.T) {
 			}
 			reader := builder.Build()
 
-			errs := webhook.ValidatePostgresClusterCreate(context.Background(), tt.obj, reader)
+			errs := webhook.ValidatePostgresClusterCreate(t.Context(), tt.obj, reader)
 			require.Len(t, errs, tt.wantErrCount, "unexpected error count: %v", errs)
 			for i, field := range tt.wantErrFields {
 				assert.Equal(t, field, errs[i].Field, "unexpected error field at index %d", i)
@@ -1422,6 +1733,40 @@ func TestValidateAgainstClass(t *testing.T) {
 			}
 			for i, val := range tt.wantErrValues {
 				assert.Equal(t, val, errs[i].BadValue, "unexpected bad value at index %d", i)
+			}
+		})
+	}
+}
+
+func TestCancellationAdmissionUsesDurableCommitBoundary(t *testing.T) {
+	for _, test := range []struct {
+		name                                                    string
+		committed, alreadyCancelled, metadataOnly, wantRejected bool
+	}{
+		{name: "precommit cancellation"},
+		{name: "new cancellation after commit", committed: true, wantRejected: true},
+		{name: "already requested cancellation after commit", committed: true, alreadyCancelled: true},
+		{name: "metadata update after commit", committed: true, metadataOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := &platformApi.PostgresCluster{Spec: platformApi.PostgresClusterSpec{Images: pgtestfixture.Images(), Class: "dev", PostgresMajorUpgradeConfig: &platformApi.PostgresMajorUpgradeConfig{Strategy: new(mvutypes.MajorUpgradeFlowBlueGreen), BlueGreen: &platformApi.PostgresBlueGreenUpgradeConfig{Cancel: new(test.alreadyCancelled)}}}}
+			old.Status.PostgresMajorUpgradeStatus = []platformApi.PostgresMajorUpgradeStatus{{Strategy: new(mvutypes.MajorUpgradeFlowBlueGreen), BlueGreen: &platformApi.PostgresBlueGreenUpgradeStatus{AttemptID: "attempt", Blue: &platformApi.BlueGreenEnvironmentStatus{}}}}
+			if test.committed {
+				old.Status.PostgresMajorUpgradeStatus[0].BlueGreen.CommitReceipt = &platformApi.BlueGreenCommitReceiptStatus{Sequence: 1, CommittedAt: new(metav1.Now())}
+			}
+			obj := old.DeepCopy()
+			if test.metadataOnly {
+				obj.Labels = map[string]string{"test": "changed"}
+			} else {
+				obj.Spec.PostgresMajorUpgradeConfig.BlueGreen.Cancel = new(true)
+				obj.Spec.PostgresMajorUpgradeConfig.Allow = new(false)
+			}
+			errs := webhook.ValidatePostgresClusterUpdate(t.Context(), obj, old, nil)
+			if test.wantRejected {
+				require.Len(t, errs, 1)
+				assert.Equal(t, "spec.postgresMajorUpgradeConfig.blueGreen.cancel", errs[0].Field)
+			} else {
+				assert.Empty(t, errs)
 			}
 		})
 	}

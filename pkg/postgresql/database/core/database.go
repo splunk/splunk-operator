@@ -23,10 +23,13 @@ import (
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/sethvargo/go-password/password"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
-	dbmetrics "github.com/splunk/splunk-operator/pkg/postgresql/database/core/custom_metrics"
+	dbclusterreadiness "github.com/splunk/splunk-operator/pkg/postgresql/database/core/components/clusterreadiness"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/database/core/types/reconciliation"
+	dbclusterinfo "github.com/splunk/splunk-operator/pkg/postgresql/database/ports/clusterinfo"
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -37,12 +40,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
-
-// NewDBRepoFunc constructs a DBRepo adapter for the given host and database.
-// Injected by the controller so the core never imports the pgx adapter directly.
-type NewDBRepoFunc func(ctx context.Context, host, dbName, password string) (DBRepo, error)
 
 // secretReconcileError is the single typed, terminal failure raised while
 // reconciling externally managed or provisioned role secrets — covering both
@@ -58,7 +56,8 @@ func (e secretReconcileError) Error() string {
 	return e.message
 }
 
-// Unwraps and searches for reasonExternalSecretMissing in the err chain
+// chooseSecretError unwraps joined role-secret errors and returns the most
+// actionable typed error for condition/event handling.
 func chooseSecretError(err error) *secretReconcileError {
 	leaves := []error{err}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -66,17 +65,24 @@ func chooseSecretError(err error) *secretReconcileError {
 	}
 
 	var first *secretReconcileError
+	var managedMissing *secretReconcileError
 	for _, leaf := range leaves {
-		var se secretReconcileError
-		if !stderrors.As(leaf, &se) {
+		se, ok := stderrors.AsType[secretReconcileError](leaf)
+		if !ok {
 			continue
 		}
 		if se.reason == reasonExternalSecretMissing {
 			return &se
 		}
+		if se.reason == reasonManagedSecretMissing && managedMissing == nil {
+			managedMissing = &se
+		}
 		if first == nil {
 			first = &se
 		}
+	}
+	if managedMissing != nil {
+		return managedMissing
 	}
 	return first
 }
@@ -107,490 +113,36 @@ func requeueOnConflict(ctx context.Context, err error, category reconcileConflic
 func PostgresDatabaseService(
 	ctx context.Context,
 	rc *ReconcileContext,
-	postgresDB *enterprisev4.PostgresDatabase,
-	newDBRepo NewDBRepoFunc,
+	postgresDB *platformv1alpha1.PostgresDatabase,
+	newDBRepo ports.NewDBRepoFunc,
 ) (ctrl.Result, error) {
-	c := rc.Client
 	logger := logging.FromContext(ctx).With("func", "PostgresDatabaseService", "postgresDatabase", postgresDB.Name)
 	ctx = logging.WithLogger(ctx, logger)
 	logger.DebugContext(ctx, "reconciling PostgresDatabase")
-	wasReady := postgresDB.Status.Phase != nil && *postgresDB.Status.Phase == string(readyDBPhase)
-
-	updateStatus := func(conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases) error {
-		return persistStatus(ctx, c, rc.Metrics, postgresDB, wasReady, conditionType, conditionStatus, reason, message, phase)
+	r := &databaseReconciliation{
+		rc: rc, db: postgresDB, newDBRepo: newDBRepo,
+		wasReady: postgresDB.Status.Phase != nil && *postgresDB.Status.Phase == string(readyDBPhase),
 	}
-
-	// Finalizer: cleanup on deletion, register on creation.
-	if postgresDB.GetDeletionTimestamp() != nil {
-		if err := handleDeletion(ctx, rc, postgresDB); err != nil {
-			if stderrors.Is(err, errRoleCleanupPending) {
-				return ctrl.Result{RequeueAfter: retryDelay}, nil
-			}
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDeletion, "handling deletion"); ok {
-				return result, conflictErr
-			}
-			rc.emitWarning(postgresDB, EventCleanupFailed, fmt.Sprintf("cleanup failed for PostgresDatabase %s — check operator logs", postgresDB.Name))
-			return ctrl.Result{}, fmt.Errorf("failed to clean up PostgresDatabase: %w", err)
-		}
-		return ctrl.Result{}, nil
-	}
-
-	// Add finalizer if not present.
-	if !controllerutil.ContainsFinalizer(postgresDB, postgresDatabaseFinalizerName) {
-		controllerutil.AddFinalizer(postgresDB, postgresDatabaseFinalizerName)
-		if err := c.Update(ctx, postgresDB); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictFinalizer, "adding finalizer"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
-		}
-		logger.InfoContext(ctx, "finalizer added successfully")
-		return ctrl.Result{}, nil
-	}
-
-	_, err := persistCustomMetricsPublication(ctx, c, postgresDB)
-	if err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictCustomMetricsStatus, "publishing custom metrics participation"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, fmt.Errorf("publishing custom metrics participation: %w", err)
-	}
-
-	currentReconcileFailure := hasCurrentReconcileFailure(postgresDB)
-
-	// A terminal failure only blocks the generation that observed it. A stale
-	// marker is kept until recovery succeeds because earlier status updates
-	// persist the whole status object and may return before the failed phase.
-	retryAfterStaleReconcileFailure := postgresDB.Status.ReconcileFailureType != "" && !currentReconcileFailure
-	if currentReconcileFailure {
-		return ctrl.Result{}, nil
-	}
-	previouslyProvisionedDatabases := existingDatabaseStatus(postgresDB)
-	if retryAfterStaleReconcileFailure {
-		// During stale terminal recovery the phase is still Failed, but status.databases
-		// records previously provisioned databases whose credentials must not be regenerated.
-		previouslyProvisionedDatabases = make(map[string]struct{}, len(postgresDB.Status.Databases))
-		for _, database := range postgresDB.Status.Databases {
-			previouslyProvisionedDatabases[database.Name] = struct{}{}
+	for _, phase := range []func(context.Context) (ctrl.Result, error, bool){
+		r.reconcileRetirement,
+		r.initialize,
+		r.reconcileEndpoints,
+		r.publishMetricsParticipation,
+		r.recoverTerminalFailure,
+		r.observeProvider,
+		r.reconcileCredentials,
+		r.reconcileConnectionMetadata,
+		r.observeRoles,
+		r.reconcileDatabases,
+		r.reconcilePrivileges,
+		r.completeBootstrap,
+		r.observeMetrics,
+		r.persistReady,
+	} {
+		if result, err, stop := phase(ctx); stop {
+			return result, err
 		}
 	}
-
-	// Phase: ClusterValidation
-	cluster, err := fetchCluster(ctx, c, postgresDB)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, clusterReady, EventClusterNotFound, fmt.Sprintf("PostgresCluster %s not found", postgresDB.Spec.ClusterRef.Name))
-			if err := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterNotFound, "Cluster CR not found", pendingDBPhase); err != nil {
-				if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictClusterStatus, "persisting cluster not found status"); ok {
-					return result, conflictErr
-				}
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: clusterNotFoundRetryDelay}, nil
-		}
-		if statusErr := updateStatus(clusterReady, metav1.ConditionFalse, reasonClusterInfoFetchFailed,
-			"Can't reach Cluster CR due to transient errors", pendingDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictClusterStatus, "persisting cluster fetch failure status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist cluster status", "error", statusErr)
-		}
-		return ctrl.Result{}, err
-	}
-	clusterStatus := getClusterReadyStatus(cluster)
-	logger.DebugContext(ctx, "cluster validation completed", "clusterRef", postgresDB.Spec.ClusterRef.Name, "status", clusterStatus)
-
-	switch clusterStatus {
-	case ClusterNotReady, ClusterNoProvisionerRef:
-		eventReason := EventClusterNotReady
-		eventMessage := fmt.Sprintf("referenced PostgresCluster %s is not ready yet", postgresDB.Spec.ClusterRef.Name)
-		conditionReason := reasonClusterProvisioning
-		conditionMessage := "Cluster is not in ready state yet"
-		clusterCondition := meta.FindStatusCondition(postgresDB.Status.Conditions, string(clusterReady))
-		reportRecovery := wasReady || (clusterCondition != nil && clusterCondition.Reason == string(reasonClusterRecovery))
-		if reportRecovery && isClusterInRecovery(cluster) {
-			eventReason = EventWaitingForClusterRecovery
-			eventMessage = fmt.Sprintf("referenced PostgresCluster %s is recovering", postgresDB.Spec.ClusterRef.Name)
-			conditionReason = reasonClusterRecovery
-			conditionMessage = "Cluster is recovering; waiting for it to become ready"
-		}
-		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, clusterReady, eventReason, eventMessage)
-		if err := updateStatus(clusterReady, metav1.ConditionFalse, conditionReason, conditionMessage, pendingDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictClusterStatus, "persisting cluster provisioning status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-
-	case ClusterReady:
-		rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, clusterReady, EventClusterValidated, "Referenced PostgresCluster is ready")
-		if err := updateStatus(clusterReady, metav1.ConditionTrue, reasonClusterAvailable, "Cluster is operational", provisioningDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictClusterStatus, "persisting cluster ready status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-	}
-
-	cnpgCluster := &cnpgv1.Cluster{}
-	if err := c.Get(ctx, types.NamespacedName{
-		Name:      cluster.Status.ProvisionerRef.Name,
-		Namespace: cluster.Status.ProvisionerRef.Namespace,
-	}, cnpgCluster); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to fetch CNPG Cluster %s: %w", cluster.Status.ProvisionerRef.Name, err)
-	}
-
-	// Phase: CredentialProvisioning — secrets must exist before roles are patched.
-	// CNPG rejects a PasswordSecretRef pointing at a missing secret.
-	if err := reconcileRoleSecrets(ctx, c, rc.Scheme, postgresDB, previouslyProvisionedDatabases); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictSecretsReconcile, "reconciling user secrets"); ok {
-			return result, conflictErr
-		}
-
-		// Both "missing" and "invalid/drift" share one typed carrier now; branch
-		// on the embedded reason. chooseSecretError prefers a missing-reason leaf
-		// across the joined admin/RW errors so a missing secret (hard failure)
-		// still wins over a merely invalid one, regardless of ordering.
-		if secretErr := chooseSecretError(err); secretErr != nil {
-			if secretErr.reason == reasonExternalSecretMissing {
-				rc.emitWarning(postgresDB, EventRoleSecretsFailed, fmt.Sprintf("external secret(s) are missing for PostgresDatabase %s — check operator logs", postgresDB.Name))
-				if statusErr := updateStatus(secretsReady, metav1.ConditionFalse, reasonExternalSecretMissing,
-					fmt.Sprintf("external secret(s) are missing: %v", err), failedDBPhase); statusErr != nil {
-					if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictSecretsStatus, "persisting secret failure status"); ok {
-						return result, conflictErr
-					}
-					logger.ErrorContext(ctx, "failed to persist secrets status", "error", statusErr)
-					return ctrl.Result{}, statusErr
-				}
-				// missing external secret == terminal
-				// recovery is driven by the external-Secret watch predicate.
-				return ctrl.Result{}, reconcile.TerminalError(err)
-			}
-
-			// Use err.Error() (not secretErr.message) so a combined admin+RW
-			// failure surfaces both causes rather than just the first match.
-			rc.emitWarning(postgresDB, EventRolesSecretsDriftDetected, err.Error())
-			if statusErr := updateStatus(secretsReady, metav1.ConditionFalse, secretErr.reason,
-				err.Error(), provisioningDBPhase); statusErr != nil {
-				if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictSecretsStatus, "persisting secret drift status"); ok {
-					return result, conflictErr
-				}
-				logger.ErrorContext(ctx, "failed to persist secret drift status", "error", statusErr)
-			}
-			return ctrl.Result{RequeueAfter: retryDelay}, nil
-		}
-
-		rc.emitWarning(postgresDB, EventRoleSecretsFailed, fmt.Sprintf("failed to reconcile user secrets for PostgresDatabase %s — check operator logs", postgresDB.Name))
-		if statusErr := updateStatus(secretsReady, metav1.ConditionFalse, reasonSecretsCreationFailed,
-			fmt.Sprintf("Failed to reconcile user secrets: %v", err), provisioningDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictSecretsStatus, "persisting secret failure status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist secrets status", "error", statusErr)
-		}
-		return ctrl.Result{}, err
-	}
-	rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, secretsReady, EventSecretsReady, fmt.Sprintf("All secrets provisioned for %d databases", len(postgresDB.Spec.Databases)))
-	if err := updateStatus(secretsReady, metav1.ConditionTrue, reasonSecretsCreated,
-		fmt.Sprintf("All secrets provisioned for %d databases", len(postgresDB.Spec.Databases)), provisioningDBPhase); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictSecretsStatus, "persisting secrets ready status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-	// Publish credential-ready roles for cluster-side role reconciliation.
-	if err := persistDatabaseInfos(ctx, c, postgresDB, false, rolesExist); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictSecretsStatus, "publishing credential-ready role status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-
-	// Phase: ConnectionMetadata — ConfigMaps carry connection info consumers need as soon
-	// as databases are ready, so they are created alongside secrets.
-	endpoints, err := resolveClusterEndpoints(cluster, cnpgCluster, postgresDB.Namespace)
-	if err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictConfigMapsReconcile, "resolving configmap endpoints"); ok {
-			return result, conflictErr
-		}
-		rc.emitWarning(postgresDB, EventAccessConfigFailed, fmt.Sprintf("failed to resolve ConfigMap endpoints for PostgresDatabase %s — check operator logs", postgresDB.Name))
-		if statusErr := updateStatus(configMapsReady, metav1.ConditionFalse, reasonConfigMapsCreationFailed,
-			fmt.Sprintf("Failed to resolve ConfigMap endpoints: %v", err), provisioningDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictConfigMapsStatus, "persisting configmaps endpoint failure status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist configmaps endpoint failure status", "error", statusErr)
-		}
-		return ctrl.Result{}, err
-	}
-	if err := reconcileRoleConfigMaps(ctx, c, rc.Scheme, postgresDB, endpoints); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictConfigMapsReconcile, "reconciling configmaps"); ok {
-			return result, conflictErr
-		}
-		rc.emitWarning(postgresDB, EventAccessConfigFailed, fmt.Sprintf("failed to reconcile ConfigMaps for PostgresDatabase %s — check operator logs", postgresDB.Name))
-		if statusErr := updateStatus(configMapsReady, metav1.ConditionFalse, reasonConfigMapsCreationFailed,
-			fmt.Sprintf("Failed to reconcile ConfigMaps: %v", err), provisioningDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictConfigMapsStatus, "persisting configmaps failure status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist configmaps status", "error", statusErr)
-		}
-		return ctrl.Result{}, err
-	}
-	rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, configMapsReady, EventConfigMapsReady, fmt.Sprintf("All ConfigMaps provisioned for %d databases", len(postgresDB.Spec.Databases)))
-	if err := updateStatus(configMapsReady, metav1.ConditionTrue, reasonConfigMapsCreated,
-		fmt.Sprintf("All ConfigMaps provisioned for %d databases", len(postgresDB.Spec.Databases)), provisioningDBPhase); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictConfigMapsStatus, "persisting configmaps ready status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-
-	switch gate := evaluateRoleGate(postgresDB, cluster.Status.ManagedRolesStatus); gate.State {
-	case roleGateConflict:
-		conflictMsg := fmt.Sprintf(msgFmtRoleConflict, postgresDB.Name, gate.Message)
-		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, rolesReady, EventRoleConflict, conflictMsg)
-		if statusErr := updateStatus(rolesReady, metav1.ConditionFalse, reasonRoleConflict, conflictMsg, failedDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictRoleConflictStatus, "persisting role conflict status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist role conflict status", "error", statusErr)
-			return ctrl.Result{}, statusErr
-		}
-		if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRoleConflictStatus, "persisting role conflict status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	case roleGateFailed:
-		failedMsg := fmt.Sprintf(msgFmtRoleReconcileFailed, postgresDB.Name, gate.Message)
-		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, rolesReady, EventRoleReconcileFailed, failedMsg)
-		if statusErr := updateStatus(rolesReady, metav1.ConditionFalse, reasonRoleReconcileFailed, failedMsg, failedDBPhase); statusErr != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictRolesStatus, "persisting role reconcile failed status"); ok {
-				return result, conflictErr
-			}
-			logger.ErrorContext(ctx, "failed to persist role reconcile failed status", "error", statusErr)
-			return ctrl.Result{}, statusErr
-		}
-		if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting role reconcile failed status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	case roleGatePending:
-		if err := updateStatus(rolesReady, metav1.ConditionFalse, reasonWaitingForCNPG, gate.Message, provisioningDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting roles pending status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		if err := persistDatabaseMessages(ctx, c, postgresDB, roleGateReasons(postgresDB, gate)); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting roles pending status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	}
-	rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, rolesReady, EventRolesReady, fmt.Sprintf("Roles reconciled: %d active", len(getDesiredRoles(postgresDB))))
-	if err := updateStatus(rolesReady, metav1.ConditionTrue, reasonRolesAvailable,
-		fmt.Sprintf("Roles reconciled: %d active", len(getDesiredRoles(postgresDB))), provisioningDBPhase); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictRolesStatus, "persisting roles ready status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-
-	// Phase: DatabaseProvisioning
-	adopted, err := reconcileCNPGDatabases(ctx, c, rc.Scheme, postgresDB, cluster)
-	if err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictCNPGDatabasesReconcile, "reconciling CNPG databases"); ok {
-			return result, conflictErr
-		}
-		rc.emitWarning(postgresDB, EventDatabasesReconcileFailed, fmt.Sprintf("failed to reconcile databases for PostgresDatabase %s — check operator logs", postgresDB.Name))
-		if statusErr := updateStatus(databasesReady, metav1.ConditionFalse, reasonDatabaseReconcileFailed,
-			fmt.Sprintf("Failed to reconcile databases: %v", err), failedDBPhase); statusErr != nil {
-			logger.ErrorContext(ctx, "failed to persist databases status", "error", statusErr)
-		}
-		return ctrl.Result{}, err
-	}
-	if len(adopted) > 0 {
-		rc.emitNormal(postgresDB, EventResourcesAdopted, fmt.Sprintf("Adopted retained databases: %v", adopted))
-	}
-
-	notReadyReasons := make(map[string]string)
-	notReadyDBs, err := verifyDatabasesReady(ctx, c, postgresDB, notReadyReasons)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to verify database readiness: %w", err)
-	}
-	if len(notReadyDBs) > 0 {
-		rc.emitOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, databasesReady, EventDatabaseReconciliationStarted, fmt.Sprintf("Reconciling %d databases, waiting for readiness", len(postgresDB.Spec.Databases)))
-		if err := updateStatus(databasesReady, metav1.ConditionFalse, reasonWaitingForCNPG,
-			fmt.Sprintf("Waiting for databases to be ready: %v", notReadyDBs), provisioningDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases pending status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		// Persisted separately: the condition message is stable across requeues, so a
-		// change confined to a per-database message would be invisible to updateStatus.
-		if err := persistDatabaseMessages(ctx, c, postgresDB, notReadyReasons); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases pending status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	}
-	rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, databasesReady, EventDatabasesReady, fmt.Sprintf("All %d databases ready", len(postgresDB.Spec.Databases)))
-	if err := updateStatus(databasesReady, metav1.ConditionTrue, reasonDatabasesAvailable,
-		fmt.Sprintf("All %d databases ready", len(postgresDB.Spec.Databases)), provisioningDBPhase); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases ready status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-	// Clear now-stale per-database messages before a later phase can fail and return early.
-	if err := persistDatabaseMessages(ctx, c, postgresDB, nil); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictDatabasesStatus, "persisting databases ready status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, err
-	}
-
-	// Phase: RWRolePrivileges
-	// Skipped when no new databases are detected — ALTER DEFAULT PRIVILEGES covers tables
-	// added by migrations on existing databases. Re-runs for all databases when a new one
-	// is added, or when a spec change leaves a stale terminal failure to recover.
-	databaseCount := len(postgresDB.Spec.Databases)
-	privilegesMsg := fmt.Sprintf("RW role privileges already current for all %d databases", databaseCount)
-	if hasNewDatabases(postgresDB) || retryAfterStaleReconcileFailure {
-		// Read from our own status — we created this secret and wrote the SecretKeySelector
-		// (name + key) when the cluster was provisioned. This avoids depending on CNPG's
-		// spec field and makes the key explicit.
-		if cluster.Status.Resources == nil || cluster.Status.Resources.SuperUserSecretRef == nil {
-			return ctrl.Result{}, fmt.Errorf("postgresCluster %s has no superuser secret ref in status", cluster.Name)
-		}
-		superSecretRef := cluster.Status.Resources.SuperUserSecretRef
-		superSecret := &corev1.Secret{}
-		if err := c.Get(ctx, types.NamespacedName{
-			Name:      superSecretRef.Name,
-			Namespace: postgresDB.Namespace,
-		}, superSecret); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to fetch superuser secret %s: %w", superSecretRef.Name, err)
-		}
-		pw, ok := superSecret.Data[superSecretRef.Key]
-		if !ok {
-			return ctrl.Result{}, fmt.Errorf("superuser secret %s missing %q key", superSecretRef.Name, superSecretRef.Key)
-		}
-
-		dbNames := make([]string, 0, len(postgresDB.Spec.Databases))
-		for _, dbSpec := range postgresDB.Spec.Databases {
-			dbNames = append(dbNames, dbSpec.Name)
-		}
-
-		if err := reconcileRWRolePrivileges(ctx, endpoints.RWHost, string(pw), dbNames, newDBRepo); err != nil {
-			if failureType, ok := terminalFailureType(err); ok {
-				upsertFailureState(postgresDB, failureType)
-				logger.ErrorContext(ctx, "RW role privileges grant failed terminally", "error_category", "terminal")
-				msg := "Failed to grant RW role privileges. Manual intervention required: " +
-					"fix the PostgresDatabase spec or referenced configuration, then redeploy with a spec change."
-				eventMsg := fmt.Sprintf("Failed to grant RW role privileges for PostgresDatabase %s. Manual intervention required: "+
-					"fix the PostgresDatabase spec or referenced configuration, then redeploy with a spec change. "+
-					"Check operator logs for details.", postgresDB.Name)
-				rc.emitWarning(postgresDB, EventPrivilegesGrantFailed, eventMsg)
-				if statusErr := updateStatus(privilegesReady, metav1.ConditionFalse, reasonPrivilegesTerminalFailure,
-					msg, failedDBPhase); statusErr != nil {
-					wrappedStatusErr := fmt.Errorf("failed to persist terminal privileges status: %w", statusErr)
-					if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictPrivilegesStatus,
-						"persisting terminal privileges status"); ok {
-						return result, conflictErr
-					}
-					return ctrl.Result{}, stderrors.Join(err, wrappedStatusErr)
-				}
-				return ctrl.Result{}, nil
-			}
-
-			msg := "Failed to grant RW role privileges. Will retry automatically; check operator logs for details."
-			eventMsg := fmt.Sprintf("failed to grant RW role privileges for PostgresDatabase %s — check operator logs", postgresDB.Name)
-			rc.emitWarning(postgresDB, EventPrivilegesGrantFailed, eventMsg)
-			if statusErr := updateStatus(privilegesReady, metav1.ConditionFalse, reasonPrivilegesGrantFailed,
-				msg, provisioningDBPhase); statusErr != nil {
-				wrappedStatusErr := fmt.Errorf("failed to persist privileges status: %w", statusErr)
-				if result, conflictErr, ok := requeueOnConflict(ctx, statusErr, conflictPrivilegesStatus,
-					"persisting privileges failure status"); ok {
-					return result, conflictErr
-				}
-				return ctrl.Result{}, stderrors.Join(err, wrappedStatusErr)
-			}
-			return ctrl.Result{}, err
-		}
-		if retryAfterStaleReconcileFailure {
-			postgresDB.Status.ReconcileFailureType = ""
-		}
-		privilegesMsg = fmt.Sprintf("RW role privileges granted for all %d databases", databaseCount)
-		rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, privilegesReady, EventPrivilegesReady, privilegesMsg)
-	}
-	applyStatus(postgresDB, privilegesReady, metav1.ConditionTrue, reasonPrivilegesGranted, privilegesMsg, readyDBPhase)
-	completedReadinessCycle := postgresDB.Status.LastTransitionTime != nil
-	var lastTransitionTime time.Time
-	if completedReadinessCycle {
-		lastTransitionTime = postgresDB.Status.LastTransitionTime.Time
-		postgresDB.Status.LastTransitionTime = nil
-	}
-
-	metricsOutcome, err := reconcileCustomMetricsGate(ctx, rc, postgresDB, cluster)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconciling custom-metrics acknowledgement: %w", err)
-	}
-	switch metricsOutcome.State {
-	case dbmetrics.GateFailed:
-		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, customMetricsReady, EventCustomMetricsFailed, metricsOutcome.Message)
-		if err := persistCustomMetricsStatus(ctx, rc, postgresDB, metricsOutcome, metav1.ConditionFalse, failedDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictCustomMetricsStatus, "persisting custom metrics failure"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	case dbmetrics.GatePending:
-		if err := persistCustomMetricsStatus(ctx, rc, postgresDB, metricsOutcome, metav1.ConditionUnknown, provisioningDBPhase); err != nil {
-			if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictCustomMetricsStatus, "persisting custom metrics pending status"); ok {
-				return result, conflictErr
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: retryDelay}, nil
-	default:
-		rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, customMetricsReady, EventCustomMetricsReady, metricsOutcome.Message)
-		applyCustomMetricsStatus(rc, postgresDB, metricsOutcome, metav1.ConditionTrue, readyDBPhase)
-	}
-
-	if !wasReady {
-		rc.emitNormal(postgresDB, EventPostgresDatabaseReady, fmt.Sprintf("PostgresDatabase %s is ready", postgresDB.Name))
-	}
-	postgresDB.Status.Databases = populateDatabaseStatus(postgresDB, true, rolesExist)
-	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
-
-	if err := c.Status().Update(ctx, postgresDB); err != nil {
-		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictFinalStatus, "persisting final status"); ok {
-			return result, conflictErr
-		}
-		return ctrl.Result{}, fmt.Errorf("failed to persist final status: %w", err)
-	}
-	if completedReadinessCycle && rc.Metrics != nil {
-		rc.Metrics.ObserveProvisioningDuration(
-			ports.ControllerDatabase,
-			time.Since(lastTransitionTime).Seconds(),
-		)
-	}
-
-	logger.DebugContext(ctx, "PostgresDatabase reconciliation completed")
 	return ctrl.Result{}, nil
 }
 
@@ -599,12 +151,13 @@ func PostgresDatabaseService(
 func reconcileRWRolePrivileges(
 	ctx context.Context,
 	rwHost, superPassword string,
-	dbNames []string,
-	newDBRepo NewDBRepoFunc,
+	privilegeTargets []databasePrivilegeTarget,
+	newDBRepo ports.NewDBRepoFunc,
 ) error {
 	var errs []error
 	logger := logging.FromContext(ctx)
-	for _, dbName := range dbNames {
+	for _, privilegeTarget := range privilegeTargets {
+		dbName := privilegeTarget.Database
 		started := time.Now()
 		repo, err := newDBRepo(ctx, rwHost, dbName, superPassword)
 		if err != nil {
@@ -623,7 +176,7 @@ func reconcileRWRolePrivileges(
 			errs = append(errs, safePrivilegeOperationError("connecting", dbName, err))
 			continue
 		}
-		if err := repo.ExecGrants(ctx, dbName); err != nil {
+		if err := repo.AssignRequiredPermissionsToRole(ctx, dbName, privilegeTarget.Roles); err != nil {
 			errorCategory := privilegeLogRetryable
 			if stderrors.Is(err, ErrTerminal) {
 				errorCategory = privilegeLogTerminal
@@ -658,41 +211,132 @@ func safePrivilegeOperationError(operation, dbName string, err error) error {
 	return fmt.Errorf("%s on database %s failed", operation, dbName)
 }
 
-func fetchCluster(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase) (*enterprisev4.PostgresCluster, error) {
-	cluster := &enterprisev4.PostgresCluster{}
+func fetchCluster(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase) (*platformv1alpha1.PostgresCluster, error) {
+	cluster := &platformv1alpha1.PostgresCluster{}
 	if err := c.Get(ctx, types.NamespacedName{Name: postgresDB.Spec.ClusterRef.Name, Namespace: postgresDB.Namespace}, cluster); err != nil {
 		return nil, err
 	}
 	return cluster, nil
 }
 
-func isClusterInRecovery(cluster *enterprisev4.PostgresCluster) bool {
-	cond := meta.FindStatusCondition(cluster.Status.Conditions, string(clusterReady))
-	if cond == nil {
-		return false
+func readReferencedClusterCard(ctx context.Context, rc *ReconcileContext, postgresDB *platformv1alpha1.PostgresDatabase) (*identitytypes.ClusterCard, error) {
+	if rc.ClusterReader == nil {
+		return nil, dbclusterinfo.ErrClusterReaderNotConfigured
 	}
-	return cond.Reason == string(cnpgReasonRecovery) || cond.Reason == string(cnpgReasonFailingOver)
+	facts, err := rc.ClusterReader.Read(ctx, postgresDB.Namespace, postgresDB.Spec.ClusterRef.Name)
+	if err != nil {
+		return nil, err
+	}
+	if facts.Cluster == nil {
+		return nil, fmt.Errorf("cluster reader returned no cluster identity")
+	}
+	return facts.Cluster, nil
 }
 
-func getClusterReadyStatus(cluster *enterprisev4.PostgresCluster) clusterReadyStatus {
-	if cluster.Status.Phase == nil || *cluster.Status.Phase != string(ClusterReady) {
-		return ClusterNotReady
+func validateAuthoritativeProviderUID(ctx context.Context, c client.Reader, authoritative identitytypes.Environment) error {
+	if authoritative.Identity.UID == "" {
+		return nil
 	}
-	if cluster.Status.ProvisionerRef == nil {
-		return ClusterNoProvisionerRef
+
+	provider := &cnpgv1.Cluster{}
+	if err := c.Get(ctx, types.NamespacedName{
+		Name:      authoritative.Identity.Name,
+		Namespace: authoritative.Identity.Namespace,
+	}, provider); err != nil {
+		return fmt.Errorf("fetching CNPG Cluster %s/%s: %w", authoritative.Identity.Namespace, authoritative.Identity.Name, err)
 	}
-	return ClusterReady
+	if provider.UID != authoritative.Identity.UID {
+		return fmt.Errorf("CNPG Cluster %s/%s UID %q does not match resolved provider identity UID %q", authoritative.Identity.Namespace, authoritative.Identity.Name, provider.UID, authoritative.Identity.UID)
+	}
+	return nil
 }
 
-func getDesiredRoles(postgresDB *enterprisev4.PostgresDatabase) []string {
+// observeClusterReadiness applies the pure cluster readiness decision at the
+// facade boundary, where condition transitions, events, and status persistence
+// remain owned by PostgresDatabase reconciliation.
+func observeClusterReadiness(
+	ctx context.Context,
+	rc *ReconcileContext,
+	postgresDB *platformv1alpha1.PostgresDatabase,
+	wasReady bool,
+	updateStatus func(conditionTypes, metav1.ConditionStatus, conditionReasons, string, reconcileDBPhases) error,
+) (dbclusterinfo.ResolvedClusterFacts, ctrl.Result, error, bool) {
+	previous := meta.FindStatusCondition(postgresDB.Status.Conditions, string(clusterReady))
+	previousReason := ""
+	if previous != nil {
+		previousReason = previous.Reason
+	}
+
+	decision := dbclusterreadiness.New(rc.ClusterReader).Observe(ctx, dbclusterreadiness.Input{
+		Namespace:                  postgresDB.Namespace,
+		Name:                       postgresDB.Spec.ClusterRef.Name,
+		WasReady:                   wasReady,
+		PreviousClusterReadyReason: previousReason,
+	})
+	outcome := decision.Outcome
+	if err := outcome.Validate("cluster readiness"); err != nil {
+		return decision.Facts, ctrl.Result{}, err, true
+	}
+	if outcome.StatusAction() != reconciliationtypes.StatusPersistAndContinue && outcome.StatusAction() != reconciliationtypes.StatusPersistAndStop {
+		return decision.Facts, ctrl.Result{}, fmt.Errorf("cluster readiness outcome %q does not persist status", outcome.Mode()), true
+	}
+	logger := logging.FromContext(ctx)
+	logger.DebugContext(ctx, "cluster validation completed", "clusterRef", postgresDB.Spec.ClusterRef.Name, "outcome", outcome.Mode(), "reason", outcome.Reason())
+
+	switch outcome.Reason() {
+	case string(reasonClusterNotFound):
+		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, clusterReady,
+			EventClusterNotFound, fmt.Sprintf("PostgresCluster %s not found", postgresDB.Spec.ClusterRef.Name))
+	case string(reasonClusterRecovery):
+		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, clusterReady,
+			EventWaitingForClusterRecovery, fmt.Sprintf("referenced PostgresCluster %s is recovering", postgresDB.Spec.ClusterRef.Name))
+	case string(reasonClusterProvisioning):
+		rc.emitWarnOnceBeforeWait(postgresDB, postgresDB.Status.Conditions, clusterReady,
+			EventClusterNotReady, fmt.Sprintf("referenced PostgresCluster %s is not ready yet", postgresDB.Spec.ClusterRef.Name))
+	case string(reasonClusterAvailable):
+		rc.emitOnConditionTransition(postgresDB, postgresDB.Status.Conditions, clusterReady,
+			EventClusterValidated, "Referenced PostgresCluster is ready")
+	}
+
+	if err := updateStatus(
+		conditionTypes(outcome.Condition()),
+		outcome.ConditionStatus(),
+		conditionReasons(outcome.Reason()),
+		outcome.Message(),
+		reconcileDBPhases(outcome.Phase()),
+	); err != nil {
+		if result, conflictErr, ok := requeueOnConflict(ctx, err, conflictClusterStatus, "persisting cluster readiness status"); ok {
+			return decision.Facts, result, conflictErr, true
+		}
+		if outcome.Mode() == reconciliationtypes.ModeRetryableRequeue {
+			logger.ErrorContext(ctx, "failed to persist cluster status", "error", err)
+			return decision.Facts, ctrl.Result{}, outcome.Err(), true
+		}
+		return decision.Facts, ctrl.Result{}, err, true
+	}
+
+	switch outcome.Mode() {
+	case reconciliationtypes.ModeConverged:
+		return decision.Facts, ctrl.Result{}, nil, false
+	case reconciliationtypes.ModeWaiting:
+		return decision.Facts, outcome.Result(), nil, true
+	case reconciliationtypes.ModeRetryableRequeue:
+		return decision.Facts, ctrl.Result{}, outcome.Err(), true
+	default:
+		return decision.Facts, ctrl.Result{}, fmt.Errorf("unexpected cluster readiness outcome %q", outcome.Mode()), true
+	}
+}
+
+func getDesiredRoles(postgresDB *platformv1alpha1.PostgresDatabase) []string {
 	users := make([]string, 0, len(postgresDB.Spec.Databases)*2)
 	for _, dbSpec := range postgresDB.Spec.Databases {
-		users = append(users, adminRoleName(dbSpec.Name), rwRoleName(dbSpec.Name))
+		roles := EffectiveRoleNames(dbSpec)
+		users = append(users, roles.Admin, roles.RW)
 	}
 	return users
 }
 
-func existingDatabaseStatus(postgresDB *enterprisev4.PostgresDatabase) map[string]struct{} {
+func existingDatabaseStatus(postgresDB *platformv1alpha1.PostgresDatabase) map[string]struct{} {
 	existing := make(map[string]struct{}, len(postgresDB.Status.Databases))
 	for _, database := range postgresDB.Status.Databases {
 		existing[database.Name] = struct{}{}
@@ -717,11 +361,11 @@ type roleGateDecision struct {
 	Role string
 }
 
-func evaluateRoleGate(postgresDB *enterprisev4.PostgresDatabase, status *enterprisev4.ManagedRolesStatus) roleGateDecision {
+func evaluateRoleGate(postgresDB *platformv1alpha1.PostgresDatabase, status *platformv1alpha1.ManagedRolesStatus) roleGateDecision {
 	if status == nil {
 		return roleGateDecision{State: roleGatePending, Message: "Waiting for cluster to publish managed role status"}
 	}
-	self := enterprisev4.RoleOwnerReference{Name: postgresDB.Name, UID: string(postgresDB.UID)}
+	self := platformv1alpha1.RoleOwnerReference{Name: postgresDB.Name, UID: string(postgresDB.UID)}
 	// Iterate desiredRoles in order so a multi-role failure blames the same role
 	// (and therefore the same database) on every reconcile; map iteration would
 	// pick an arbitrary offender and flap the published messages.
@@ -756,80 +400,11 @@ func evaluateRoleGate(postgresDB *enterprisev4.PostgresDatabase, status *enterpr
 	return roleGateDecision{State: roleGateProceed, Message: "Roles are reconciled and owned by this PostgresDatabase"}
 }
 
-func sameRoleOwner(a, b enterprisev4.RoleOwnerReference) bool {
+func sameRoleOwner(a, b platformv1alpha1.RoleOwnerReference) bool {
 	return a.Name == b.Name && a.UID == b.UID
 }
 
-func reconcileCNPGDatabases(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, cluster *enterprisev4.PostgresCluster) ([]string, error) {
-	logger := logging.FromContext(ctx)
-	var adopted []string
-	for _, dbSpec := range postgresDB.Spec.Databases {
-		cnpgDBName := cnpgDatabaseName(postgresDB.Name, dbSpec.Name)
-		reAdopted := false
-		cnpgDB := &cnpgv1.Database{
-			ObjectMeta: metav1.ObjectMeta{Name: cnpgDBName, Namespace: postgresDB.Namespace},
-		}
-		_, err := controllerutil.CreateOrUpdate(ctx, c, cnpgDB, func() error {
-			cnpgDB.Spec = buildCNPGDatabaseSpec(cluster.Status.ProvisionerRef.Name, dbSpec, reconcileExtensions(dbSpec.Extensions, cnpgDB.Spec.Extensions))
-			reAdopted = cnpgDB.Annotations[annotationRetainedFrom] == postgresDB.Name
-			if reAdopted {
-				delete(cnpgDB.Annotations, annotationRetainedFrom)
-				adopted = append(adopted, dbSpec.Name)
-			}
-			if cnpgDB.CreationTimestamp.IsZero() || reAdopted {
-				return controllerutil.SetControllerReference(postgresDB, cnpgDB, scheme)
-			}
-			return nil
-		})
-		if err != nil {
-			return adopted, fmt.Errorf("reconciling CNPG Database %s: %w", cnpgDBName, err)
-		}
-		if reAdopted {
-			logger.InfoContext(ctx, "CNPG Database re-adopted", "name", cnpgDBName)
-		}
-	}
-	return adopted, nil
-}
-
-func verifyDatabasesReady(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, reasons map[string]string) ([]string, error) {
-	if reasons == nil {
-		reasons = map[string]string{}
-	}
-	var notReady []string
-	for _, dbSpec := range postgresDB.Spec.Databases {
-		cnpgDBName := cnpgDatabaseName(postgresDB.Name, dbSpec.Name)
-		cnpgDB := &cnpgv1.Database{}
-		if err := c.Get(ctx, types.NamespacedName{Name: cnpgDBName, Namespace: postgresDB.Namespace}, cnpgDB); err != nil {
-			if errors.IsNotFound(err) {
-				notReady = append(notReady, dbSpec.Name)
-				reasons[dbSpec.Name] = reasonCNPGDatabaseNotFound
-				continue
-			}
-			return nil, fmt.Errorf("getting CNPG Database %s: %w", cnpgDBName, err)
-		}
-		if cnpgDB.Status.Applied == nil || !*cnpgDB.Status.Applied {
-			notReady = append(notReady, dbSpec.Name)
-			reasons[dbSpec.Name] = cnpgNotReadyReason(cnpgDB)
-		}
-	}
-	return notReady, nil
-}
-
-func cnpgNotReadyReason(cnpgDB *cnpgv1.Database) string {
-	// The top-level Message is a generic summary; the actionable, per-database detail
-	// lives in the failing sub-object's message.
-	for _, ext := range cnpgDB.Status.Extensions {
-		if !ext.Applied && ext.Message != "" {
-			return fmt.Sprintf("extension %q: %s", ext.Name, ext.Message)
-		}
-	}
-	if cnpgDB.Status.Message != "" {
-		return cnpgDB.Status.Message
-	}
-	return reasonCNPGDatabaseApplying
-}
-
-func persistStatus(ctx context.Context, c client.Client, metrics ports.Recorder, db *enterprisev4.PostgresDatabase, wasReadyAtReconcileStart bool, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases,
+func persistStatus(ctx context.Context, c client.Client, metrics ports.Recorder, db *platformv1alpha1.PostgresDatabase, wasReadyAtReconcileStart bool, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases,
 ) error {
 	before := db.Status.DeepCopy()
 	applyStatus(db, conditionType, conditionStatus, reason, message, phase)
@@ -843,7 +418,35 @@ func persistStatus(ctx context.Context, c client.Client, metrics ports.Recorder,
 	return c.Status().Update(ctx, db)
 }
 
-func applyStatus(db *enterprisev4.PostgresDatabase, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases) {
+// initializePendingPhase records that a newly observed PostgresDatabase has
+// entered reconciliation without claiming that its desired generation is ready.
+func initializePendingPhase(ctx context.Context, c client.Client, db *platformv1alpha1.PostgresDatabase) (bool, error) {
+	if db.Status.Phase != nil {
+		return false, nil
+	}
+	before := db.Status.DeepCopy()
+	pending := string(pendingDBPhase)
+	db.Status.Phase = &pending
+	beginReadinessCycle(db, before, false, metav1.ConditionFalse, pendingDBPhase)
+	// No sub-condition triggered this write, so pass ConditionTrue to have the reason
+	// and message synthesized from the phase rather than forwarded from a caller.
+	applyReadyCondition(db, pendingDBPhase, metav1.ConditionTrue, "", "")
+	if err := c.Status().Update(ctx, db); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func completeReadinessCycle(db *platformv1alpha1.PostgresDatabase) (time.Time, bool) {
+	if db.Status.LastTransitionTime == nil {
+		return time.Time{}, false
+	}
+	lastTransitionTime := db.Status.LastTransitionTime.Time
+	db.Status.LastTransitionTime = nil
+	return lastTransitionTime, true
+}
+
+func applyStatus(db *platformv1alpha1.PostgresDatabase, conditionType conditionTypes, conditionStatus metav1.ConditionStatus, reason conditionReasons, message string, phase reconcileDBPhases) {
 	meta.SetStatusCondition(&db.Status.Conditions, metav1.Condition{
 		Type:               string(conditionType),
 		Status:             conditionStatus,
@@ -854,13 +457,36 @@ func applyStatus(db *enterprisev4.PostgresDatabase, conditionType conditionTypes
 	p := string(phase)
 	db.Status.Phase = &p
 	db.Status.ObservedGeneration = &db.Generation
+	applyReadyCondition(db, phase, conditionStatus, reason, message)
+}
+
+// applyReadyCondition derives the aggregate Ready condition from the phase this
+// write is transitioning to. Naively forwarding the triggering call's reason/message
+// would self-contradict for the sub-checks that report ConditionTrue while the phase
+// is still non-ready (e.g. clusterReady=True at provisioningDBPhase), so those are
+// synthesized from the phase instead of forwarded.
+func applyReadyCondition(db *platformv1alpha1.PostgresDatabase, phase reconcileDBPhases, status metav1.ConditionStatus, reason conditionReasons, message string) {
+	readyStatus, readyReason, readyMessage := metav1.ConditionFalse, reason, message
+	switch {
+	case phase == readyDBPhase:
+		readyStatus, readyReason, readyMessage = metav1.ConditionTrue, reasonDatabaseReady, "All PostgresDatabase checks passed"
+	case status != metav1.ConditionFalse:
+		readyReason, readyMessage = conditionReasons(phase), fmt.Sprintf("PostgresDatabase is in phase %s", phase)
+	}
+	meta.SetStatusCondition(&db.Status.Conditions, metav1.Condition{
+		Type:               string(readyCondition),
+		Status:             readyStatus,
+		Reason:             string(readyReason),
+		Message:            readyMessage,
+		ObservedGeneration: db.Generation,
+	})
 }
 
 // beginReadinessCycle persists the start of a single time-to-Ready cycle. Initial
 // provisioning starts at creation. Later cycles start for a new generation or a
 // real readiness blocker. Routine successful Provisioning updates are written
 // on every reconcile and do not start a cycle.
-func beginReadinessCycle(db *enterprisev4.PostgresDatabase, before *enterprisev4.PostgresDatabaseStatus, wasReadyAtReconcileStart bool, conditionStatus metav1.ConditionStatus, phase reconcileDBPhases) {
+func beginReadinessCycle(db *platformv1alpha1.PostgresDatabase, before *platformv1alpha1.PostgresDatabaseStatus, wasReadyAtReconcileStart bool, conditionStatus metav1.ConditionStatus, phase reconcileDBPhases) {
 	if phase == readyDBPhase || db.Status.LastTransitionTime != nil {
 		return
 	}
@@ -880,7 +506,7 @@ func beginReadinessCycle(db *enterprisev4.PostgresDatabase, before *enterprisev4
 	}
 }
 
-func buildDeletionPlan(databases []enterprisev4.DatabaseDefinition) deletionPlan {
+func buildDeletionPlan(databases []platformv1alpha1.DatabaseDefinition) deletionPlan {
 	var plan deletionPlan
 	for _, db := range databases {
 		if db.DeletionPolicy == deletionPolicyRetain {
@@ -892,9 +518,15 @@ func buildDeletionPlan(databases []enterprisev4.DatabaseDefinition) deletionPlan
 	return plan
 }
 
-func handleDeletion(ctx context.Context, rc *ReconcileContext, postgresDB *enterprisev4.PostgresDatabase) error {
+func handleDeletion(ctx context.Context, rc *ReconcileContext, postgresDB *platformv1alpha1.PostgresDatabase) error {
 	logger := logging.FromContext(ctx)
 	c := rc.Client
+	cluster, err := fetchCluster(ctx, c, postgresDB)
+	if errors.IsNotFound(err) {
+		cluster = nil
+	} else if err != nil {
+		return fmt.Errorf("getting PostgresCluster for database cleanup: %w", err)
+	}
 	plan := buildDeletionPlan(postgresDB.Spec.Databases)
 	if err := orphanRetainedResources(ctx, c, postgresDB, plan.retained); err != nil {
 		return err
@@ -902,7 +534,7 @@ func handleDeletion(ctx context.Context, rc *ReconcileContext, postgresDB *enter
 	if err := deleteRemovedResources(ctx, c, postgresDB, plan.deleted); err != nil {
 		return err
 	}
-	if err := cleanupManagedRoles(ctx, rc, postgresDB, plan); err != nil {
+	if err := cleanupManagedRoles(ctx, rc, postgresDB, cluster, plan); err != nil {
 		return err
 	}
 	controllerutil.RemoveFinalizer(postgresDB, postgresDatabaseFinalizerName)
@@ -917,7 +549,7 @@ func handleDeletion(ctx context.Context, rc *ReconcileContext, postgresDB *enter
 	return nil
 }
 
-func orphanRetainedResources(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, retained []enterprisev4.DatabaseDefinition) error {
+func orphanRetainedResources(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, retained []platformv1alpha1.DatabaseDefinition) error {
 	if err := orphanCNPGDatabases(ctx, c, postgresDB, retained); err != nil {
 		return err
 	}
@@ -927,7 +559,7 @@ func orphanRetainedResources(ctx context.Context, c client.Client, postgresDB *e
 	return orphanSecrets(ctx, c, postgresDB, retained)
 }
 
-func deleteRemovedResources(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, deleted []enterprisev4.DatabaseDefinition) error {
+func deleteRemovedResources(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, deleted []platformv1alpha1.DatabaseDefinition) error {
 	if err := deleteCNPGDatabases(ctx, c, postgresDB, deleted); err != nil {
 		return err
 	}
@@ -938,7 +570,7 @@ func deleteRemovedResources(ctx context.Context, c client.Client, postgresDB *en
 }
 
 // cleanupManagedRoles publishes drop intent and retains the finalizer until the cluster stops owning deleted roles.
-func cleanupManagedRoles(ctx context.Context, rc *ReconcileContext, postgresDB *enterprisev4.PostgresDatabase, plan deletionPlan) error {
+func cleanupManagedRoles(ctx context.Context, rc *ReconcileContext, postgresDB *platformv1alpha1.PostgresDatabase, cluster *platformv1alpha1.PostgresCluster, plan deletionPlan) error {
 	c := rc.Client
 	logger := logging.FromContext(ctx)
 	if len(plan.deleted) == 0 {
@@ -946,11 +578,7 @@ func cleanupManagedRoles(ctx context.Context, rc *ReconcileContext, postgresDB *
 		postgresDB.Status.ObservedGeneration = &postgresDB.Generation
 		return c.Status().Update(ctx, postgresDB)
 	}
-	cluster := &enterprisev4.PostgresCluster{}
-	if err := c.Get(ctx, types.NamespacedName{Name: postgresDB.Spec.ClusterRef.Name, Namespace: postgresDB.Namespace}, cluster); err != nil {
-		if !errors.IsNotFound(err) {
-			return fmt.Errorf("getting PostgresCluster for role cleanup: %w", err)
-		}
+	if cluster == nil {
 		logger.InfoContext(ctx, "PostgresCluster already deleted, skipping managed roles cleanup")
 		return nil
 	}
@@ -972,15 +600,7 @@ func cleanupManagedRoles(ctx context.Context, rc *ReconcileContext, postgresDB *
 			message = fmt.Sprintf("Managed role cleanup is still pending after %s; retaining finalizer to avoid leaking roles", roleCleanupTimeout)
 			logger.WarnContext(ctx, "managed role cleanup timed out; retaining finalizer", "timeout", roleCleanupTimeout.String())
 		}
-		deleting := string(deletingDBPhase)
-		postgresDB.Status.Phase = &deleting
-		meta.SetStatusCondition(&postgresDB.Status.Conditions, metav1.Condition{
-			Type:               string(rolesReady),
-			Status:             metav1.ConditionFalse,
-			Reason:             string(reason),
-			Message:            message,
-			ObservedGeneration: postgresDB.Generation,
-		})
+		applyStatus(postgresDB, rolesReady, metav1.ConditionFalse, reason, message, deletingDBPhase)
 		if priorRolesCond == nil || priorRolesCond.Reason != string(reason) {
 			rc.emitWarning(postgresDB, EventRoleCleanupBlocked, fmt.Sprintf("PostgresDatabase %s deletion is %s", postgresDB.Name, message))
 		}
@@ -994,17 +614,13 @@ func cleanupManagedRoles(ctx context.Context, rc *ReconcileContext, postgresDB *
 	return nil
 }
 
-func orphanCNPGDatabases(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
+func orphanCNPGDatabases(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	logger := logging.FromContext(ctx)
-	for _, dbSpec := range databases {
-		name := cnpgDatabaseName(postgresDB.Name, dbSpec.Name)
-		db := &cnpgv1.Database{}
-		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: postgresDB.Namespace}, db); err != nil {
-			if errors.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("getting CNPG Database %s for orphaning: %w", name, err)
-		}
+	owned, err := ownedCNPGDatabases(ctx, c, postgresDB, databases)
+	if err != nil {
+		return err
+	}
+	for _, db := range owned {
 		if db.Annotations[annotationRetainedFrom] == postgresDB.Name {
 			continue
 		}
@@ -1014,14 +630,14 @@ func orphanCNPGDatabases(ctx context.Context, c client.Client, postgresDB *enter
 		}
 		db.Annotations[annotationRetainedFrom] = postgresDB.Name
 		if err := c.Update(ctx, db); err != nil {
-			return fmt.Errorf("orphaning CNPG Database %s: %w", name, err)
+			return fmt.Errorf("orphaning CNPG Database %s: %w", db.Name, err)
 		}
-		logger.InfoContext(ctx, "CNPG Database orphaned", "name", name)
+		logger.InfoContext(ctx, "CNPG Database orphaned", "name", db.Name)
 	}
 	return nil
 }
 
-func orphanConfigMaps(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
+func orphanConfigMaps(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	logger := logging.FromContext(ctx)
 	for _, dbSpec := range databases {
 		name := configMapName(postgresDB.Name, dbSpec.Name)
@@ -1032,7 +648,7 @@ func orphanConfigMaps(ctx context.Context, c client.Client, postgresDB *enterpri
 			}
 			return fmt.Errorf("getting ConfigMap %s for orphaning: %w", name, err)
 		}
-		if cm.Annotations[annotationRetainedFrom] == postgresDB.Name {
+		if !metav1.IsControlledBy(cm, postgresDB) {
 			continue
 		}
 		stripOwnerReference(cm, postgresDB.UID)
@@ -1048,7 +664,7 @@ func orphanConfigMaps(ctx context.Context, c client.Client, postgresDB *enterpri
 	return nil
 }
 
-func orphanSecrets(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
+func orphanSecrets(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	logger := logging.FromContext(ctx)
 	for _, dbSpec := range databases {
 		// if external secret is configured, skip
@@ -1064,7 +680,7 @@ func orphanSecrets(ctx context.Context, c client.Client, postgresDB *enterprisev
 				}
 				return fmt.Errorf("getting Secret %s for orphaning: %w", name, err)
 			}
-			if secret.Annotations[annotationRetainedFrom] == postgresDB.Name {
+			if !metav1.IsControlledBy(secret, postgresDB) {
 				continue
 			}
 			stripOwnerReference(secret, postgresDB.UID)
@@ -1081,40 +697,52 @@ func orphanSecrets(ctx context.Context, c client.Client, postgresDB *enterprisev
 	return nil
 }
 
-func deleteCNPGDatabases(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
+func deleteCNPGDatabases(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	logger := logging.FromContext(ctx)
-	for _, dbSpec := range databases {
-		name := cnpgDatabaseName(postgresDB.Name, dbSpec.Name)
-		db := &cnpgv1.Database{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: postgresDB.Namespace}}
-		if err := c.Delete(ctx, db); err != nil {
-			if errors.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("deleting CNPG Database %s: %w", name, err)
+	owned, err := ownedCNPGDatabases(ctx, c, postgresDB, databases)
+	if err != nil {
+		return err
+	}
+	for _, db := range owned {
+		if err := deleteObservedOwnedResource(ctx, c, postgresDB, db); err != nil {
+			return fmt.Errorf("deleting CNPG Database %s: %w", db.Name, err)
 		}
-		logger.InfoContext(ctx, "CNPG Database deleted", "name", name)
+		logger.InfoContext(ctx, "CNPG Database deleted", "name", db.Name)
 	}
 	return nil
 }
 
-func deleteConfigMaps(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
-	logger := logging.FromContext(ctx)
+func ownedCNPGDatabases(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) ([]*cnpgv1.Database, error) {
+	databaseNames := make(map[string]struct{}, len(databases))
+	for _, database := range databases {
+		databaseNames[database.Name] = struct{}{}
+	}
+	var list cnpgv1.DatabaseList
+	if err := c.List(ctx, &list, client.InNamespace(postgresDB.Namespace)); err != nil {
+		return nil, fmt.Errorf("listing CNPG Databases for cleanup: %w", err)
+	}
+	owned := make([]*cnpgv1.Database, 0)
+	for i := range list.Items {
+		database := &list.Items[i]
+		if _, found := databaseNames[database.Spec.Name]; found && metav1.IsControlledBy(database, postgresDB) {
+			owned = append(owned, database)
+		}
+	}
+	return owned, nil
+}
+
+func deleteConfigMaps(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	for _, dbSpec := range databases {
 		name := configMapName(postgresDB.Name, dbSpec.Name)
-		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: postgresDB.Namespace}}
-		if err := c.Delete(ctx, cm); err != nil {
-			if errors.IsNotFound(err) {
-				continue
-			}
+		cm := &corev1.ConfigMap{Name: name, Namespace: postgresDB.Namespace}
+		if err := deleteOwnedResource(ctx, c, postgresDB, cm); err != nil {
 			return fmt.Errorf("deleting ConfigMap %s: %w", name, err)
 		}
-		logger.InfoContext(ctx, "ConfigMap deleted", "name", name)
 	}
 	return nil
 }
 
-func deleteSecrets(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, databases []enterprisev4.DatabaseDefinition) error {
-	logger := logging.FromContext(ctx)
+func deleteSecrets(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, databases []platformv1alpha1.DatabaseDefinition) error {
 	for _, dbSpec := range databases {
 		// Do not delete externally managed Secrets; they may have other consumers.
 		if dbSpec.PasswordConfig != nil {
@@ -1122,30 +750,48 @@ func deleteSecrets(ctx context.Context, c client.Client, postgresDB *enterprisev
 		}
 		for _, role := range []string{secretRoleAdmin, secretRoleRW} {
 			name := roleSecretName(postgresDB.Name, dbSpec.Name, role)
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: postgresDB.Namespace}}
-			if err := c.Delete(ctx, secret); err != nil {
-				if errors.IsNotFound(err) {
-					continue
-				}
+			secret := &corev1.Secret{Name: name, Namespace: postgresDB.Namespace}
+			if err := deleteOwnedResource(ctx, c, postgresDB, secret); err != nil {
 				return fmt.Errorf("deleting Secret %s: %w", name, err)
 			}
-			logger.InfoContext(ctx, "secret deleted", "name", name)
 		}
 	}
 	return nil
 }
 
-func roleCleanupTimedOut(postgresDB *enterprisev4.PostgresDatabase) bool {
+// deleteOwnedResource checks the current owner and binds the delete to the
+// observed object version. A replacement or ownership change must be retried.
+func deleteOwnedResource(ctx context.Context, c client.Client, owner *platformv1alpha1.PostgresDatabase, obj client.Object) error {
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	return deleteObservedOwnedResource(ctx, c, owner, obj)
+}
+
+// Delete the exact snapshot validated by the caller. Re-reading here could
+// switch to a replacement with the same owner but a different database name.
+func deleteObservedOwnedResource(ctx context.Context, c client.Client, owner *platformv1alpha1.PostgresDatabase, obj client.Object) error {
+	if !metav1.IsControlledBy(obj, owner) {
+		return nil
+	}
+	err := c.Delete(ctx, obj, client.Preconditions{
+		UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion()),
+	})
+	return client.IgnoreNotFound(err)
+}
+
+func roleCleanupTimedOut(postgresDB *platformv1alpha1.PostgresDatabase) bool {
 	return postgresDB.DeletionTimestamp != nil && time.Since(postgresDB.DeletionTimestamp.Time) > roleCleanupTimeout
 }
 
-func rolesStillOwnedBySelf(postgresDB *enterprisev4.PostgresDatabase, status *enterprisev4.ManagedRolesStatus, databases []enterprisev4.DatabaseDefinition) bool {
+func rolesStillOwnedBySelf(postgresDB *platformv1alpha1.PostgresDatabase, status *platformv1alpha1.ManagedRolesStatus, databases []platformv1alpha1.DatabaseDefinition) bool {
 	if status == nil {
 		return true
 	}
-	self := enterprisev4.RoleOwnerReference{Name: postgresDB.Name, UID: string(postgresDB.UID)}
+	self := platformv1alpha1.RoleOwnerReference{Name: postgresDB.Name, UID: string(postgresDB.UID)}
 	for _, dbSpec := range databases {
-		for _, role := range []string{adminRoleName(dbSpec.Name), rwRoleName(dbSpec.Name)} {
+		roles := EffectiveRoleNames(dbSpec)
+		for _, role := range []string{roles.Admin, roles.RW} {
 			if owner, ok := status.RoleOwners[role]; ok && sameRoleOwner(owner, self) {
 				return true
 			}
@@ -1154,7 +800,9 @@ func rolesStillOwnedBySelf(postgresDB *enterprisev4.PostgresDatabase, status *en
 	return false
 }
 
-func resolveSecretNames(postgresDBName string, dbSpec enterprisev4.DatabaseDefinition) (adminSecretName string, rwSecretName string) {
+// ResolveSecretNames returns the credential Secret names for a database. Names are stable
+// regardless of adminRoleName/rwRoleName overrides.
+func ResolveSecretNames(postgresDBName string, dbSpec platformv1alpha1.DatabaseDefinition) (adminSecretName string, rwSecretName string) {
 	rwSecretName = ""
 	adminSecretName = ""
 
@@ -1179,7 +827,7 @@ func stripOwnerReference(obj metav1.Object, ownerUID types.UID) {
 	obj.SetOwnerReferences(filtered)
 }
 
-func adoptResource(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, obj client.Object) error {
+func adoptResource(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, obj client.Object) error {
 	if annotations := obj.GetAnnotations(); annotations != nil {
 		delete(annotations, annotationRetainedFrom)
 		obj.SetAnnotations(annotations)
@@ -1197,17 +845,18 @@ func secretMissingPolicyForDB(dbName string, existingDBs map[string]struct{}) se
 	return createSecretIfMissing
 }
 
-func reconcileRoleSecrets(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, existingDatabases map[string]struct{}) error {
+func reconcileRoleSecrets(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, existingDatabases map[string]struct{}) error {
 	for _, dbSpec := range postgresDB.Spec.Databases {
 		missingPolicy := secretMissingPolicyForDB(dbSpec.Name, existingDatabases)
-		adminSecretName, rwSecretName := resolveSecretNames(postgresDB.Name, dbSpec)
+		adminSecretName, rwSecretName := ResolveSecretNames(postgresDB.Name, dbSpec)
+		roles := EffectiveRoleNames(dbSpec)
 
 		adminErr := reconcileRoleSecret(ctx, c,
-			scheme, postgresDB, adminRoleName(dbSpec.Name),
+			scheme, postgresDB, roles.Admin,
 			adminSecretName,
 			missingPolicy, dbSpec)
 		rwErr := reconcileRoleSecret(ctx, c,
-			scheme, postgresDB, rwRoleName(dbSpec.Name),
+			scheme, postgresDB, roles.RW,
 			rwSecretName,
 			missingPolicy, dbSpec)
 		if err := stderrors.Join(adminErr, rwErr); err != nil {
@@ -1217,9 +866,9 @@ func reconcileRoleSecrets(ctx context.Context, c client.Client, scheme *runtime.
 	return nil
 }
 
-func reconcileRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, roleName, secretName string, missingPolicy secretMissingPolicy, dbSpec enterprisev4.DatabaseDefinition) error {
+func reconcileRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, roleName, secretName string, missingPolicy secretMissingPolicy, dbSpec platformv1alpha1.DatabaseDefinition) error {
 	if dbSpec.PasswordConfig != nil {
-		return ensureExternalSecret(ctx, c, postgresDB, secretName)
+		return ensureExternalSecret(ctx, c, postgresDB, secretName, roleName)
 	} else {
 		if missingPolicy == reportSecretDriftIfMissing {
 			return ensureProvisionedSecret(ctx, c, scheme, postgresDB, roleName, secretName)
@@ -1228,7 +877,7 @@ func reconcileRoleSecret(ctx context.Context, c client.Client, scheme *runtime.S
 	}
 }
 
-func ensureExternalSecret(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, secretName string) error {
+func ensureExternalSecret(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, secretName, roleName string) error {
 	// generic safety for this codeblock, as strict safety + verbose information
 	// is meant to be provided by kubebuilder validation (which cant be tested here)
 	if secretName == "" {
@@ -1249,10 +898,10 @@ func ensureExternalSecret(ctx context.Context, c client.Client, postgresDB *ente
 		return err
 	}
 
-	return ValidateExternalDatabaseSecret(secret, secretName)
+	return ValidateExternalDatabaseSecret(secret, secretName, roleName)
 }
 
-func ValidateExternalDatabaseSecret(secret *corev1.Secret, secretName string) error {
+func ValidateExternalDatabaseSecret(secret *corev1.Secret, secretName, expectedRoleName string) error {
 	if secret.Data == nil {
 		return secretReconcileError{
 			message: fmt.Sprintf("external secret \"%s\" is missing data", secretName),
@@ -1270,6 +919,13 @@ func ValidateExternalDatabaseSecret(secret *corev1.Secret, secretName string) er
 		}
 	}
 
+	if string(secret.Data[secretKeyUsername]) != expectedRoleName {
+		return secretReconcileError{
+			message: fmt.Sprintf("external secret %q username does not match PostgreSQL role %q", secretName, expectedRoleName),
+			reason:  reasonExternalSecretInvalid,
+		}
+	}
+
 	if secret.Labels[labelCNPGReload] != "true" {
 		return secretReconcileError{
 			message: fmt.Sprintf("external secret %q is missing the %s=\"true\" label", secretName, labelCNPGReload),
@@ -1280,7 +936,7 @@ func ValidateExternalDatabaseSecret(secret *corev1.Secret, secretName string) er
 	return nil
 }
 
-func ensureSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, roleName, secretName string) error {
+func ensureSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, roleName, secretName string) error {
 	secret, err := getSecret(ctx, c, postgresDB.Namespace, secretName)
 	if err != nil {
 		return err
@@ -1288,49 +944,65 @@ func ensureSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, 
 	if secret == nil {
 		return createRoleSecret(ctx, c, scheme, postgresDB, roleName, secretName)
 	}
-	return reconcileExistingSecret(ctx, c, scheme, postgresDB, secretName, secret)
+	return reconcileExistingSecret(ctx, c, scheme, postgresDB, roleName, secretName, secret)
 }
 
-func ensureProvisionedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, roleName, secretName string) error {
+func ensureProvisionedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, roleName, secretName string) error {
 	secret, err := getSecret(ctx, c, postgresDB.Namespace, secretName)
 	if err != nil {
 		return err
 	}
 	if secret == nil {
 		return secretReconcileError{
-			message: fmt.Sprintf("Managed Secret %s is missing for previously provisioned role %s", secretName, roleName),
-			reason:  reasonSecretsDriftDetected,
+			message: fmt.Sprintf("Managed Secret %s is missing for previously provisioned role %s; restore the Secret with the original credential data", secretName, roleName),
+			reason:  reasonManagedSecretMissing,
 		}
 	}
-	return reconcileExistingSecret(ctx, c, scheme, postgresDB, secretName, secret)
+	return reconcileExistingSecret(ctx, c, scheme, postgresDB, roleName, secretName, secret)
+}
+
+func isManagedSecretDriftReason(reason conditionReasons) bool {
+	return reason == reasonManagedSecretMissing || reason == reasonManagedSecretOwnershipConflict
 }
 
 // reconcileExistingSecret only reconciles ownership — it never rewrites secret data.
 // Passwords must not be regenerated for existing credentials; CNPG and consumers hold live references.
-func reconcileExistingSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, secretName string, secret *corev1.Secret) error {
+func reconcileExistingSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, roleName, secretName string, secret *corev1.Secret) error {
 	logger := logging.FromContext(ctx)
-	switch {
-	case secret.Annotations[annotationRetainedFrom] == postgresDB.Name:
-		if err := adoptResource(ctx, c, scheme, postgresDB, secret); err != nil {
-			return err
-		}
-		logger.InfoContext(ctx, "secret re-adopted", "name", secretName)
+	credentialOwner := secret.Annotations[annotationCredentialOwner]
+	identityMatches := string(secret.Data[secretKeyUsername]) == roleName &&
+		(credentialOwner == postgresDB.Name || (credentialOwner == "" && hasPublishedSecretReference(postgresDB, secretName)))
+	if err := validateResourceAdoption(secret, postgresDB, identityMatches); err != nil {
+		return secretReconcileError{message: err.Error(), reason: reasonManagedSecretOwnershipConflict}
+	}
+	if metav1.IsControlledBy(secret, postgresDB) && credentialOwner == postgresDB.Name && secret.Annotations[annotationRetainedFrom] != postgresDB.Name {
 		return nil
-	case metav1.IsControlledBy(secret, postgresDB):
-		return nil
-	case metav1.GetControllerOf(secret) == nil:
-		if err := adoptResource(ctx, c, scheme, postgresDB, secret); err != nil {
-			return err
-		}
-		logger.InfoContext(ctx, "secret adopted", "name", secretName)
-		return nil
-	default:
-		owner := metav1.GetControllerOf(secret)
-		return secretReconcileError{
-			message: fmt.Sprintf("Managed Secret %s is controlled by %s %s", secretName, owner.Kind, owner.Name),
-			reason:  reasonSecretsDriftDetected,
+	}
+	if secret.Annotations == nil {
+		secret.Annotations = make(map[string]string)
+	}
+	secret.Annotations[annotationCredentialOwner] = postgresDB.Name
+	if metav1.IsControlledBy(secret, postgresDB) {
+		delete(secret.Annotations, annotationRetainedFrom)
+		return c.Update(ctx, secret)
+	}
+	if err := adoptResource(ctx, c, scheme, postgresDB, secret); err != nil {
+		return err
+	}
+	logger.InfoContext(ctx, "secret ownership restored", "name", secretName)
+	return nil
+}
+
+// Published references let older credentials recover ownership without treating
+// a matching custom SQL role name as proof of their Kubernetes owner.
+func hasPublishedSecretReference(postgresDB *platformv1alpha1.PostgresDatabase, secretName string) bool {
+	for _, database := range postgresDB.Status.Databases {
+		if (database.AdminUserSecretRef != nil && database.AdminUserSecretRef.Name == secretName) ||
+			(database.RWUserSecretRef != nil && database.RWUserSecretRef.Name == secretName) {
+			return true
 		}
 	}
+	return false
 }
 
 func getSecret(ctx context.Context, c client.Client, namespace, name string) (*corev1.Secret, error) {
@@ -1345,7 +1017,7 @@ func getSecret(ctx context.Context, c client.Client, namespace, name string) (*c
 	return secret, nil
 }
 
-func createRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, roleName, secretName string) error {
+func createRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, roleName, secretName string) error {
 	pw, err := generatePassword()
 	if err != nil {
 		return err
@@ -1356,7 +1028,11 @@ func createRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Sche
 	}
 	if err := c.Create(ctx, secret); err != nil {
 		if errors.IsAlreadyExists(err) {
-			return nil
+			existing := &corev1.Secret{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(secret), existing); err != nil {
+				return err
+			}
+			return reconcileExistingSecret(ctx, c, scheme, postgresDB, roleName, secretName, existing)
 		}
 		return err
 	}
@@ -1364,57 +1040,33 @@ func createRoleSecret(ctx context.Context, c client.Client, scheme *runtime.Sche
 	return nil
 }
 
-func buildPasswordSecret(postgresDB *enterprisev4.PostgresDatabase, secretName, roleName, pw string) *corev1.Secret {
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: postgresDB.Namespace,
-			Labels:    map[string]string{labelManagedBy: "splunk-operator", labelCNPGReload: "true"},
-		},
-		Data: map[string][]byte{"username": []byte(roleName), secretKeyPassword: []byte(pw)},
-	}
-}
-
-func buildCNPGDatabaseSpec(clusterName string, dbSpec enterprisev4.DatabaseDefinition, extensions []cnpgv1.ExtensionSpec) cnpgv1.DatabaseSpec {
-	reclaimPolicy := cnpgv1.DatabaseReclaimDelete
-	if dbSpec.DeletionPolicy == deletionPolicyRetain {
-		reclaimPolicy = cnpgv1.DatabaseReclaimRetain
-	}
-	return cnpgv1.DatabaseSpec{
-		Name:          dbSpec.Name,
-		Owner:         adminRoleName(dbSpec.Name),
-		ClusterRef:    corev1.LocalObjectReference{Name: clusterName},
-		ReclaimPolicy: reclaimPolicy,
-		Extensions:    extensions,
-	}
-}
-
-// reconcileExtensions produces the final extension list for a CNPG Database spec.
-// Desired extensions are marked present; extensions previously declared but now removed
-// are carried forward as absent so CNPG issues DROP EXTENSION.
-func reconcileExtensions(desired []string, existing []cnpgv1.ExtensionSpec) []cnpgv1.ExtensionSpec {
-	desiredSet := make(map[string]struct{}, len(desired))
-	result := make([]cnpgv1.ExtensionSpec, 0, len(desired))
-	for _, name := range desired {
-		desiredSet[name] = struct{}{}
-		result = append(result, cnpgv1.ExtensionSpec{
-			DatabaseObjectSpec: cnpgv1.DatabaseObjectSpec{Name: name, Ensure: cnpgv1.EnsurePresent},
-		})
-	}
-	for _, ext := range existing {
-		if _, ok := desiredSet[ext.Name]; !ok {
-			result = append(result, cnpgv1.ExtensionSpec{
-				DatabaseObjectSpec: cnpgv1.DatabaseObjectSpec{Name: ext.Name, Ensure: cnpgv1.EnsureAbsent},
-			})
-		}
-	}
-	if len(result) == 0 {
+// validateResourceAdoption permits recovery of this owner's retained resources
+// or an unowned object with the expected identity, never a foreign retention.
+func validateResourceAdoption(obj metav1.Object, owner *platformv1alpha1.PostgresDatabase, identityMatches bool) error {
+	if metav1.IsControlledBy(obj, owner) {
 		return nil
 	}
-	return result
+	if controller := metav1.GetControllerOf(obj); controller != nil {
+		return fmt.Errorf("resource %s is controlled by %s %s; remove the conflicting owner or restore operator ownership", obj.GetName(), controller.Kind, controller.Name)
+	}
+	retainedFrom := obj.GetAnnotations()[annotationRetainedFrom]
+	if retainedFrom == owner.Name || (retainedFrom == "" && identityMatches) {
+		return nil
+	}
+	return fmt.Errorf("resource %s has a conflicting database identity or retention owner", obj.GetName())
 }
 
-func reconcileRoleConfigMaps(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *enterprisev4.PostgresDatabase, endpoints clusterEndpoints) error {
+func buildPasswordSecret(postgresDB *platformv1alpha1.PostgresDatabase, secretName, roleName, pw string) *corev1.Secret {
+	return &corev1.Secret{
+		Name:        secretName,
+		Namespace:   postgresDB.Namespace,
+		Labels:      map[string]string{labelManagedBy: "splunk-operator", labelCNPGReload: "true"},
+		Annotations: map[string]string{annotationCredentialOwner: postgresDB.Name},
+		Data:        map[string][]byte{"username": []byte(roleName), secretKeyPassword: []byte(pw)},
+	}
+}
+
+func reconcileRoleConfigMaps(ctx context.Context, c client.Client, scheme *runtime.Scheme, postgresDB *platformv1alpha1.PostgresDatabase, endpoints clusterEndpoints) error {
 	logger := logging.FromContext(ctx)
 	for _, dbSpec := range postgresDB.Spec.Databases {
 		cmName := configMapName(postgresDB.Name, dbSpec.Name)
@@ -1427,7 +1079,12 @@ func reconcileRoleConfigMaps(ctx context.Context, c client.Client, scheme *runti
 			},
 		}
 		_, err := controllerutil.CreateOrUpdate(ctx, c, cm, func() error {
-			data, _, err := buildDatabaseConfigMapData(dbSpec.Name, endpoints)
+			if !cm.CreationTimestamp.IsZero() || cm.ResourceVersion != "" {
+				if err := validateResourceAdoption(cm, postgresDB, cm.Data[ConfigMapKeyDatabaseName] == dbSpec.Name); err != nil {
+					return err
+				}
+			}
+			data, _, err := buildDatabaseConfigMapDataForDatabase(dbSpec, endpoints)
 			if err != nil {
 				return fmt.Errorf("building ConfigMap data for database %s: %w", dbSpec.Name, err)
 			}
@@ -1451,9 +1108,9 @@ func reconcileRoleConfigMaps(ctx context.Context, c client.Client, scheme *runti
 	return nil
 }
 
-func persistDatabaseInfos(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, ready bool, exists bool) error {
+func persistDatabaseInfos(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, ready bool, exists bool, providerClusterName string) error {
 	before := postgresDB.Status.DeepCopy()
-	postgresDB.Status.Databases = populateDatabaseStatus(postgresDB, ready, exists)
+	postgresDB.Status.Databases = populateDatabaseStatusForEnvironment(postgresDB, providerClusterName, ready, exists)
 	postgresDB.Status.ObservedGeneration = &postgresDB.Generation
 	if equality.Semantic.DeepEqual(*before, postgresDB.Status) {
 		return nil
@@ -1463,9 +1120,9 @@ func persistDatabaseInfos(ctx context.Context, c client.Client, postgresDB *ente
 
 // persistDatabaseMessages overlays per-database readiness onto existing status entries: a
 // database is ready exactly when the reasons map holds no failure for it, and carries that
-// reason as its message otherwise. Roles and the DatabaseRef provisioning marker hasNewDatabases
-// relies on are never touched, so reporting a failure here cannot re-run the privileges phase.
-func persistDatabaseMessages(ctx context.Context, c client.Client, postgresDB *enterprisev4.PostgresDatabase, reasons map[string]string) error {
+// reason as its message otherwise. Roles and the bootstrap identity are never touched, so
+// reporting a failure here cannot re-run the privileges phase.
+func persistDatabaseMessages(ctx context.Context, c client.Client, postgresDB *platformv1alpha1.PostgresDatabase, reasons map[string]string) error {
 	before := postgresDB.Status.DeepCopy()
 	for i := range postgresDB.Status.Databases {
 		reason, hasReason := reasons[postgresDB.Status.Databases[i].Name]
@@ -1479,7 +1136,11 @@ func persistDatabaseMessages(ctx context.Context, c client.Client, postgresDB *e
 	return c.Status().Update(ctx, postgresDB)
 }
 
-func populateDatabaseStatus(postgresDB *enterprisev4.PostgresDatabase, flags ...bool) []enterprisev4.DatabaseInfo {
+func populateDatabaseStatus(postgresDB *platformv1alpha1.PostgresDatabase, flags ...bool) []platformv1alpha1.DatabaseInfo {
+	return populateDatabaseStatusForEnvironment(postgresDB, "", flags...)
+}
+
+func populateDatabaseStatusForEnvironment(postgresDB *platformv1alpha1.PostgresDatabase, providerClusterName string, flags ...bool) []platformv1alpha1.DatabaseInfo {
 	ready := true
 	exists := true
 	includeRoles := false
@@ -1490,7 +1151,7 @@ func populateDatabaseStatus(postgresDB *enterprisev4.PostgresDatabase, flags ...
 	if len(flags) > 1 {
 		exists = flags[1]
 	}
-	statuses := populateDatabaseStatusForDefinitions(postgresDB, postgresDB.Spec.Databases, ready, exists, includeRoles)
+	statuses := populateDatabaseStatusForDefinitionsForEnvironment(postgresDB, postgresDB.Spec.Databases, ready, exists, includeRoles, providerClusterName)
 	if includeRoles {
 		statuses = append(statuses, removedDatabaseTombstones(postgresDB)...)
 	}
@@ -1504,12 +1165,12 @@ func populateDatabaseStatus(postgresDB *enterprisev4.PostgresDatabase, flags ...
 // computeDesiredRoles (pkg/postgresql/cluster/core/managed_roles_model.go) has no explicit
 // drop to observe, so it keeps treating the role as still owned forever. This mirrors the
 // tombstoning cleanupManagedRoles performs for a full CR deletion.
-func removedDatabaseTombstones(postgresDB *enterprisev4.PostgresDatabase) []enterprisev4.DatabaseInfo {
+func removedDatabaseTombstones(postgresDB *platformv1alpha1.PostgresDatabase) []platformv1alpha1.DatabaseInfo {
 	inSpec := make(map[string]struct{}, len(postgresDB.Spec.Databases))
 	for _, dbSpec := range postgresDB.Spec.Databases {
 		inSpec[dbSpec.Name] = struct{}{}
 	}
-	var tombstones []enterprisev4.DatabaseInfo
+	var tombstones []platformv1alpha1.DatabaseInfo
 	for _, existing := range postgresDB.Status.Databases {
 		if _, ok := inSpec[existing.Name]; ok {
 			continue
@@ -1517,9 +1178,9 @@ func removedDatabaseTombstones(postgresDB *enterprisev4.PostgresDatabase) []ente
 		if len(existing.Roles) == 0 {
 			continue
 		}
-		tombstone := enterprisev4.DatabaseInfo{Name: existing.Name}
+		tombstone := platformv1alpha1.DatabaseInfo{Name: existing.Name}
 		for _, role := range existing.Roles {
-			tombstone.Roles = append(tombstone.Roles, enterprisev4.DatabaseRoleInfo{
+			tombstone.Roles = append(tombstone.Roles, platformv1alpha1.DatabaseRoleInfo{
 				Name:      role.Name,
 				SecretRef: role.SecretRef,
 				Exists:    false,
@@ -1530,43 +1191,57 @@ func removedDatabaseTombstones(postgresDB *enterprisev4.PostgresDatabase) []ente
 	return tombstones
 }
 
-func populateDatabaseStatusForDefinitions(postgresDB *enterprisev4.PostgresDatabase, definitions []enterprisev4.DatabaseDefinition, ready bool, exists bool, includeRoles ...bool) []enterprisev4.DatabaseInfo {
+func populateDatabaseStatusForDefinitions(postgresDB *platformv1alpha1.PostgresDatabase, definitions []platformv1alpha1.DatabaseDefinition, ready bool, exists bool, includeRoles ...bool) []platformv1alpha1.DatabaseInfo {
 	publishRoles := true
 	if len(includeRoles) > 0 {
 		publishRoles = includeRoles[0]
 	}
+	return populateDatabaseStatusForDefinitionsForEnvironment(postgresDB, definitions, ready, exists, publishRoles, "")
+}
+
+func populateDatabaseStatusForDefinitionsForEnvironment(
+	postgresDB *platformv1alpha1.PostgresDatabase,
+	definitions []platformv1alpha1.DatabaseDefinition,
+	ready bool,
+	exists bool,
+	publishRoles bool,
+	providerClusterName string,
+) []platformv1alpha1.DatabaseInfo {
 	existingProvisioned := make(map[string]bool, len(postgresDB.Status.Databases))
 	existingMessage := make(map[string]string, len(postgresDB.Status.Databases))
+	existingUID := make(map[string]types.UID, len(postgresDB.Status.Databases))
 	for _, existing := range postgresDB.Status.Databases {
 		if databaseProvisioned(existing) {
 			existingProvisioned[existing.Name] = true
 		}
 		existingMessage[existing.Name] = existing.Message
+		existingUID[existing.Name] = existing.DatabaseUID
 	}
-	databases := make([]enterprisev4.DatabaseInfo, 0, len(definitions))
+	databases := make([]platformv1alpha1.DatabaseInfo, 0, len(definitions))
 	for _, dbSpec := range definitions {
-		adminSecretName, rwSecretName := resolveSecretNames(postgresDB.Name, dbSpec)
-		info := enterprisev4.DatabaseInfo{
+		adminSecretName, rwSecretName := ResolveSecretNames(postgresDB.Name, dbSpec)
+		roles := EffectiveRoleNames(dbSpec)
+		info := platformv1alpha1.DatabaseInfo{
 			Name:               dbSpec.Name,
 			Ready:              ready,
 			AdminUserSecretRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: adminSecretName}, Key: secretKeyPassword},
 			RWUserSecretRef:    &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: rwSecretName}, Key: secretKeyPassword},
 			ConfigMapRef:       &corev1.LocalObjectReference{Name: configMapName(postgresDB.Name, dbSpec.Name)},
 		}
-		// DatabaseRef is the sticky provisioned marker hasNewDatabases keys off: stamped once a
-		// database reaches ready, then preserved so a later not-ready blip does not re-run the
-		// privileges phase. Ready alone is transient and must not gate provisioning.
+		// DatabaseRef is the sticky bootstrap marker. Ready alone is transient and must not
+		// decide whether one-time privileges need to run again.
 		if ready || (exists && existingProvisioned[dbSpec.Name]) {
-			info.DatabaseRef = &corev1.LocalObjectReference{Name: cnpgDatabaseName(postgresDB.Name, dbSpec.Name)}
+			info.DatabaseRef = &corev1.LocalObjectReference{Name: cnpgDatabaseResourceName(postgresDB, dbSpec.Name, providerClusterName)}
+			info.DatabaseUID = existingUID[dbSpec.Name]
 		}
 		// Preserve any existing not-ready message; persistDatabaseMessages owns setting and clearing it.
 		if !info.Ready {
 			info.Message = existingMessage[dbSpec.Name]
 		}
 		if publishRoles {
-			info.Roles = []enterprisev4.DatabaseRoleInfo{
-				{Name: adminRoleName(dbSpec.Name), SecretRef: &corev1.LocalObjectReference{Name: adminSecretName}, Exists: exists},
-				{Name: rwRoleName(dbSpec.Name), SecretRef: &corev1.LocalObjectReference{Name: rwSecretName}, Exists: exists},
+			info.Roles = []platformv1alpha1.DatabaseRoleInfo{
+				{Name: roles.Admin, SecretRef: &corev1.LocalObjectReference{Name: adminSecretName}, Exists: exists},
+				{Name: roles.RW, SecretRef: &corev1.LocalObjectReference{Name: rwSecretName}, Exists: exists},
 			}
 		}
 		databases = append(databases, info)
@@ -1574,33 +1249,17 @@ func populateDatabaseStatusForDefinitions(postgresDB *enterprisev4.PostgresDatab
 	return databases
 }
 
-// databaseProvisioned reports whether a status entry represents an already-provisioned
-// database. DatabaseRef is stamped once a database reaches ready and stays put, so this
-// stays true across a later not-ready blip — unlike Ready, which the message overlay clears.
+// databaseProvisioned reports whether a status entry completed its initial bootstrap.
+// DatabaseRef stays present across later not-ready provider changes.
 // Entries with no role status are legacy credential-only rows and count as provisioned.
-func databaseProvisioned(dbInfo enterprisev4.DatabaseInfo) bool {
+func databaseProvisioned(dbInfo platformv1alpha1.DatabaseInfo) bool {
 	return dbInfo.DatabaseRef != nil || len(dbInfo.Roles) == 0
-}
-
-func hasNewDatabases(postgresDB *enterprisev4.PostgresDatabase) bool {
-	existing := make(map[string]bool, len(postgresDB.Status.Databases))
-	for _, dbInfo := range postgresDB.Status.Databases {
-		if databaseProvisioned(dbInfo) {
-			existing[dbInfo.Name] = true
-		}
-	}
-	for _, dbSpec := range postgresDB.Spec.Databases {
-		if !existing[dbSpec.Name] {
-			return true
-		}
-	}
-	return false
 }
 
 // roleGateReasons maps each spec database to a not-ready message for a role-gate
 // failure. The database owning the offending role gets the specific gate message;
 // the rest are reported as blocked by it, since the gate fails the CR as a whole.
-func roleGateReasons(postgresDB *enterprisev4.PostgresDatabase, gate roleGateDecision) map[string]string {
+func roleGateReasons(postgresDB *platformv1alpha1.PostgresDatabase, gate roleGateDecision) map[string]string {
 	blamed := databaseForRole(postgresDB, gate.Role)
 	reasons := make(map[string]string, len(postgresDB.Spec.Databases))
 	for _, dbSpec := range postgresDB.Spec.Databases {
@@ -1616,9 +1275,10 @@ func roleGateReasons(postgresDB *enterprisev4.PostgresDatabase, gate roleGateDec
 }
 
 // databaseForRole resolves a managed role name back to its spec database, or "" if none matches.
-func databaseForRole(postgresDB *enterprisev4.PostgresDatabase, role string) string {
+func databaseForRole(postgresDB *platformv1alpha1.PostgresDatabase, role string) string {
 	for _, dbSpec := range postgresDB.Spec.Databases {
-		if role == adminRoleName(dbSpec.Name) || role == rwRoleName(dbSpec.Name) {
+		roles := EffectiveRoleNames(dbSpec)
+		if role == roles.Admin || role == roles.RW {
 			return dbSpec.Name
 		}
 	}
@@ -1631,6 +1291,21 @@ func rwRoleName(dbName string) string    { return dbName + "_rw" }
 func cnpgDatabaseName(postgresDBName, dbName string) string {
 	return fmt.Sprintf("%s-%s", postgresDBName, dbName)
 }
+
+func cnpgDatabaseResourceName(postgresDB *platformv1alpha1.PostgresDatabase, dbName, providerClusterName string) string {
+	if providerClusterName == "" || providerClusterName == postgresDB.Spec.ClusterRef.Name {
+		return cnpgDatabaseName(postgresDB.Name, dbName)
+	}
+	return fmt.Sprintf("%s-%s-%s", postgresDB.Name, providerClusterName, dbName)
+}
+
+func cnpgDatabaseEnvironmentName(environment identitytypes.Environment) string {
+	if environment.Scope != identitytypes.NamingScopeEnvironment {
+		return ""
+	}
+	return environment.Identity.Name
+}
+
 func roleSecretName(postgresDBName, dbName, role string) string {
 	return fmt.Sprintf("%s-%s-%s", postgresDBName, dbName, role)
 }
@@ -1644,7 +1319,7 @@ func generatePassword() (string, error) {
 	return password.Generate(passwordLength, passwordDigits, passwordSymbols, false, true)
 }
 
-func upsertFailureState(db *enterprisev4.PostgresDatabase, failureType string) {
+func upsertFailureState(db *platformv1alpha1.PostgresDatabase, failureType string) {
 	db.Status.ReconcileFailureType = failureType
 }
 
@@ -1655,7 +1330,7 @@ func terminalFailureType(err error) (string, bool) {
 	return "", false
 }
 
-func hasCurrentReconcileFailure(db *enterprisev4.PostgresDatabase) bool {
+func hasCurrentReconcileFailure(db *platformv1alpha1.PostgresDatabase) bool {
 	if db.Status.Phase == nil || *db.Status.Phase != string(failedDBPhase) {
 		return false
 	}

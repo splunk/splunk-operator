@@ -20,8 +20,8 @@ import (
 	"errors"
 	"fmt"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
 	backuptypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/backup"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -78,12 +78,12 @@ type backupModel struct {
 	events       backupEmitter
 	backend      BackupBackend
 	updateStatus healthStatusUpdater
-	cluster      *enterprisev4.PostgresCluster
+	cluster      *platformv1alpha1.PostgresCluster
 	mergedConfig *MergedConfig
 	contracts    *reconcileContracts
 }
 
-func newBackupModel(backend BackupBackend, events backupEmitter, updateStatus healthStatusUpdater, cluster *enterprisev4.PostgresCluster, mergedConfig *MergedConfig, contracts *reconcileContracts) *backupModel {
+func newBackupModel(backend BackupBackend, events backupEmitter, updateStatus healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, mergedConfig *MergedConfig, contracts *reconcileContracts) *backupModel {
 	return &backupModel{
 		events:       events,
 		backend:      backend,
@@ -124,21 +124,25 @@ const (
 // activeBackupProviders returns the providers configured for an enabled backup, in a stable
 // order. Empty when backup is disabled or no provider is configured.
 func (b *backupModel) activeBackupProviders() []backupProvider {
-	if !b.backupEnabled() || b.mergedConfig.CNPG == nil || b.mergedConfig.CNPG.Backup == nil {
+	return activeBackupProviders(b.mergedConfig, b.contracts.EnvironmentNamer.EnvironmentName(b.cluster.Name, b.contracts.CNPGCluster.Name))
+}
+
+func activeBackupProviders(cfg *MergedConfig, environment string) []backupProvider {
+	if !backupIsEnabled(cfg) || cfg.CNPG == nil || cfg.CNPG.Backup == nil {
 		return nil
 	}
 	var providers []backupProvider
-	if b.mergedConfig.CNPG.Backup.VolumeSnapshot != nil {
+	if cfg.CNPG.Backup.VolumeSnapshot != nil {
 		providers = append(providers, backupProvider{
 			kind:   providerVolumeSnapshot,
-			sbName: scheduledBackupName(b.cluster.Name),
+			sbName: scheduledBackupName(environment),
 			method: backuptypes.BackupMethodVolumeSnapshot,
 		})
 	}
-	if b.mergedConfig.CNPG.Backup.BarmanObjectStore != nil {
+	if cfg.CNPG.Backup.BarmanObjectStore != nil {
 		providers = append(providers, backupProvider{
 			kind:       providerObjectStore,
-			sbName:     objectStoreBackupName(b.cluster.Name),
+			sbName:     objectStoreBackupName(environment),
 			method:     backuptypes.BackupMethodPlugin,
 			pluginName: barmanCloudPluginName,
 		})
@@ -146,13 +150,21 @@ func (b *backupModel) activeBackupProviders() []backupProvider {
 	return providers
 }
 
-// allScheduledBackupNames lists every ScheduledBackup name the model may own, so the reconcile
-// can garbage-collect the ones whose provider is no longer configured.
+// allScheduledBackupNames lists current and retained-environment ScheduledBackups for cleanup.
 func (b *backupModel) allScheduledBackupNames() []string {
-	return []string{
-		scheduledBackupName(b.cluster.Name),
-		objectStoreBackupName(b.cluster.Name),
+	environments := append([]string{b.contracts.EnvironmentNamer.EnvironmentName(b.cluster.Name, b.contracts.CNPGCluster.Name)}, b.contracts.EnvironmentNamer.ManagedEnvironmentNames(b.contracts.Authority)...)
+	names := make([]string, 0, len(environments)*2)
+	seen := make(map[string]struct{}, len(environments)*2)
+	for _, environment := range environments {
+		for _, name := range []string{scheduledBackupName(environment), objectStoreBackupName(environment)} {
+			if _, found := seen[name]; found {
+				continue
+			}
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
 	}
+	return names
 }
 
 // backupConfigured reports whether the class defines a backup provider
@@ -164,8 +176,10 @@ func (b *backupModel) backupConfigured() bool {
 			b.mergedConfig.CNPG.Backup.BarmanObjectStore != nil)
 }
 
-func (b *backupModel) Name() string            { return pgcConstants.ComponentBackup }
-func (b *backupModel) Requires() []contractKey { return []contractKey{contractCNPGCluster} }
+func (b *backupModel) Name() string { return pgcconstants.ComponentBackup }
+func (b *backupModel) Requires() []contractKey {
+	return []contractKey{contractCNPGCluster, contractAuthority, contractEnvironmentNamer}
+}
 func (b *backupModel) Provides() []contractKey { return nil }
 
 func (b *backupModel) CheckContracts() error {
@@ -177,7 +191,7 @@ func (b *backupModel) CheckContracts() error {
 
 // barmanObjectStoreCfg returns the BarmanObjectStore config from MergedConfig, or nil if not set.
 // Used by both backupModel and objectStoreModel to avoid duplicating the nil-guard chain.
-func barmanObjectStoreCfg(cfg *MergedConfig) *enterprisev4.CNPGBarmanObjectStoreConfig {
+func barmanObjectStoreCfg(cfg *MergedConfig) *platformv1alpha1.CNPGBarmanObjectStoreConfig {
 	if cfg == nil || cfg.CNPG == nil || cfg.CNPG.Backup == nil {
 		return nil
 	}
@@ -192,7 +206,7 @@ func backupIsEnabled(cfg *MergedConfig) bool {
 		*cfg.Spec.Backup.Enabled
 }
 
-func activeBarmanObjectStoreCfg(cfg *MergedConfig) *enterprisev4.CNPGBarmanObjectStoreConfig {
+func activeBarmanObjectStoreCfg(cfg *MergedConfig) *platformv1alpha1.CNPGBarmanObjectStoreConfig {
 	if !backupIsEnabled(cfg) {
 		return nil
 	}
@@ -253,14 +267,27 @@ func (b *backupModel) Reconcile(ctx context.Context) error {
 
 // scheduleSpec builds the backend-agnostic ScheduleSpec for a provider from the merged config.
 func (b *backupModel) scheduleSpec(provider backupProvider) backuptypes.ScheduleSpec {
+	return backupScheduleSpec(b.mergedConfig, b.contracts.CNPGCluster.Name, b.cluster.Namespace, provider)
+}
+
+// BackupSchedulesForEnvironment builds the class-configured backup schedules.
+func BackupSchedulesForEnvironment(cfg *MergedConfig, environment, namespace string) []backuptypes.ScheduleSpec {
+	var schedules []backuptypes.ScheduleSpec
+	for _, provider := range activeBackupProviders(cfg, environment) {
+		schedules = append(schedules, backupScheduleSpec(cfg, environment, namespace, provider))
+	}
+	return schedules
+}
+
+func backupScheduleSpec(cfg *MergedConfig, environment, namespace string, provider backupProvider) backuptypes.ScheduleSpec {
 	return backuptypes.ScheduleSpec{
 		Name:            provider.sbName,
-		Namespace:       b.cluster.Namespace,
-		CNPGClusterName: b.contracts.CNPGCluster.Name,
+		Namespace:       namespace,
+		CNPGClusterName: environment,
 		// Schedule has a kubebuilder default but may be nil when constructed programmatically.
-		Schedule: ptr.Deref(b.mergedConfig.Spec.Backup.Schedule, ""),
+		Schedule: ptr.Deref(cfg.Spec.Backup.Schedule, ""),
 		// Target has a kubebuilder default but may be nil when constructed programmatically.
-		Target:     ptr.Deref(b.mergedConfig.CNPG.Backup.Target, "prefer-standby"),
+		Target:     ptr.Deref(cfg.CNPG.Backup.Target, "prefer-standby"),
 		Method:     provider.method,
 		PluginName: provider.pluginName,
 	}
@@ -287,7 +314,7 @@ func (b *backupModel) computeHealth(ctx context.Context, reconcileErr error) (co
 
 	// Build status per configured provider. Each provider has its own ScheduledBackup; report
 	// Pending if any expected one has not appeared yet, Failed on a get error.
-	status := &enterprisev4.BackupStatus{}
+	status := &platformv1alpha1.BackupStatus{}
 	for _, p := range b.activeBackupProviders() {
 		schedule, err := b.backend.GetSchedule(ctx, p.sbName, b.cluster.Namespace)
 		if err != nil {
@@ -298,13 +325,13 @@ func (b *backupModel) computeHealth(ctx context.Context, reconcileErr error) (co
 		}
 		switch p.kind {
 		case providerObjectStore:
-			status.ObjectStore = &enterprisev4.ObjectStoreBackupStatus{
+			status.ObjectStore = &platformv1alpha1.ObjectStoreBackupStatus{
 				Enabled:          true,
 				LastScheduleTime: schedule.LastScheduleTime,
 				NextScheduleTime: schedule.NextScheduleTime,
 			}
 		case providerVolumeSnapshot:
-			status.VolumeSnapshot = &enterprisev4.VolumeSnapshotBackupStatus{
+			status.VolumeSnapshot = &platformv1alpha1.VolumeSnapshotBackupStatus{
 				Enabled:          true,
 				LastScheduleTime: schedule.LastScheduleTime,
 				NextScheduleTime: schedule.NextScheduleTime,

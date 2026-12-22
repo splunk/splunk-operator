@@ -16,11 +16,18 @@ limitations under the License.
 package core
 
 import (
+	"context"
+	"fmt"
 	"time"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	usecases "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases"
+	clusteridentity "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/identity"
+	tlsport "github.com/splunk/splunk-operator/pkg/postgresql/cluster/ports/tls"
+	pgcnpg "github.com/splunk/splunk-operator/pkg/postgresql/shared/cnpg"
 	"github.com/splunk/splunk-operator/pkg/postgresql/shared/ports"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -46,11 +53,46 @@ type managedRole struct {
 // shell (primary adapter). The service layer declares what it needs via this struct
 // rather than reaching into context — keeping ports explicit and testable.
 type ReconcileContext struct {
+	Finalizer interface {
+		AdvanceFinalization(context.Context, *platformv1alpha1.PostgresCluster) (bool, error)
+	}
+
 	Client                  client.Client
+	APIReader               client.Reader
 	Scheme                  *runtime.Scheme
 	Recorder                record.EventRecorder
 	Metrics                 ports.Recorder
 	UseCaseRegistryProvider UseCaseRegistryProvider
+	ClusterCardResolver     clusteridentity.ClusterCardResolver
+	EnvironmentNamer        clusteridentity.EnvironmentNamer
+	ClusterInputFactory     ClusterInputFactory
+	ServerTLSManager        tlsport.Manager
+}
+
+// ClusterInputFactory translates a PostgresCluster API snapshot into neutral
+// identity facts at the primary-adapter boundary. It deliberately performs no
+// Kubernetes I/O; ClusterCardResolver then resolves those facts into the
+// card core consumes.
+type ClusterInputFactory func(*platformv1alpha1.PostgresCluster) (identitytypes.ClusterInput, error)
+
+func (rc *ReconcileContext) resolveClusterCard(cluster *platformv1alpha1.PostgresCluster) (identitytypes.ClusterCard, error) {
+	if cluster == nil {
+		return identitytypes.ClusterCard{}, fmt.Errorf("postgres cluster is required")
+	}
+	if rc == nil {
+		return identitytypes.ClusterCard{}, fmt.Errorf("reconcile context is required")
+	}
+	if rc.ClusterInputFactory == nil && rc.ClusterCardResolver == nil {
+		return conventionalClusterCard(cluster), nil
+	}
+	if rc.ClusterInputFactory == nil || rc.ClusterCardResolver == nil {
+		return identitytypes.ClusterCard{}, fmt.Errorf("cluster authority dependencies are incomplete")
+	}
+	input, err := rc.ClusterInputFactory(cluster)
+	if err != nil {
+		return identitytypes.ClusterCard{}, err
+	}
+	return rc.ClusterCardResolver.ResolveCluster(input)
 }
 
 // UseCaseRegistryProvider returns dumb per-use-case factories for one reconcile
@@ -60,13 +102,15 @@ type ReconcileContext struct {
 // registers all known use cases unconditionally — relevance is not its concern.
 // The reconciler owns the trigger policies and skips any use case whose policy
 // returns false for the current spec, so factories stay pure builders.
-type UseCaseRegistryProvider func(types.NamespacedName, *enterprisev4.PostgresCluster, *MergedConfig) map[string]usecases.Factory
+type UseCaseRegistryProvider func(types.NamespacedName, *platformv1alpha1.PostgresCluster, *MergedConfig) map[string]usecases.Factory
 
 // normalizedCNPGClusterSpec is a subset of cnpgv1.ClusterSpec fields used for drift detection.
 // Only fields we set in buildCNPGClusterSpec are included — CNPG-injected defaults are excluded
 // to avoid false-positive drift on every reconcile.
 type normalizedCNPGClusterSpec struct {
+	ImageCatalogRef      *cnpgv1.ImageCatalogRef
 	ImageName            string
+	ImagePullSecrets     []corev1.LocalObjectReference
 	Instances            int
 	PrimaryUpdateMethod  string
 	PgHBA                []string
@@ -76,10 +120,30 @@ type normalizedCNPGClusterSpec struct {
 	Resources            corev1.ResourceRequirements
 	InheritedAnnotations map[string]string
 	ServerAltDNSNames    []string
+	ServerTLSSecret      string
+	ServerCASecret       string
 	Backup               *normalizedBackupSpec
 	Plugins              []normalizedPluginSpec
 	BootstrapType        bootstrapKind
 	Recovery             *normalizedRecoverySpec
+	// Keep the persisted BlueGreenSourceCNPGSpec.Managed fingerprint format
+	// stable when extending reconcile drift detection. StorageClass is frozen
+	// separately there; source affinity was never part of that receipt.
+	StorageClass *string                      `json:"-"`
+	Affinity     cnpgv1.AffinityConfiguration `json:"-"`
+}
+
+// BlueGreenSourceCNPGSpec is the live blue configuration that must remain stable
+// during an upgrade attempt. The ordinary reconcile projection excludes CNPG
+// defaults; these additional fields cover blue settings relevant to replication
+// and to the future green cluster.
+type BlueGreenSourceCNPGSpec struct {
+	Managed               normalizedCNPGClusterSpec
+	PostgreSQLParameters  map[string]string
+	SuperuserSecretName   string
+	EnableSuperuserAccess bool
+	StorageClass          string
+	ReplicationSlots      cnpgv1.ReplicationSlotsConfiguration
 }
 
 // normalizedRecoverySpec captures the operator-owned recovery wiring (recovery.source, the
@@ -143,6 +207,8 @@ type normalizedPluginSpec struct {
 // Only fields we set in buildCNPGPooler are included — CNPG/Kubernetes-injected defaults are
 // excluded to avoid false-positive drift on every reconcile.
 type normalizedCNPGPoolerSpec struct {
+	Image               string
+	ImagePullSecrets    []corev1.LocalObjectReference
 	ClusterName         string
 	Type                string
 	Instances           int32
@@ -154,8 +220,8 @@ type normalizedCNPGPoolerSpec struct {
 
 // MergedConfig is the resolved configuration after overlaying PostgresCluster on PostgresClusterClass defaults.
 type MergedConfig struct {
-	Spec *enterprisev4.PostgresClusterSpec
-	CNPG *enterprisev4.CNPGConfig
+	Spec *platformv1alpha1.PostgresClusterSpec
+	CNPG *platformv1alpha1.CNPGConfig
 }
 
 type reconcileClusterPhases string
@@ -193,7 +259,7 @@ const (
 
 	// PostgresClusterFinalizerName is exported so the primary adapter (controller) can
 	// reference it in event predicates without duplicating the string.
-	PostgresClusterFinalizerName string = "postgresclusters.enterprise.splunk.com/finalizer"
+	PostgresClusterFinalizerName string = "postgresclusters.platform.splunk.com/finalizer"
 
 	// postgresqlParametersFieldManager owns only CNPG spec.postgresql.parameters keys applied from PostgresCluster.spec.postgresqlConfig.
 	postgresqlParametersFieldManager string = "splunk-postgrescluster-postgresql-parameters"
@@ -210,7 +276,7 @@ const (
 	failedClusterPhase       reconcileClusterPhases = "Failed"
 
 	// condition types
-	clusterReady       conditionTypes = "ClusterReady"
+	clusterReady       conditionTypes = pgcnpg.ClusterReadyCondition
 	poolerReady        conditionTypes = "PoolerReady"
 	backupReady        conditionTypes = "BackupReady"
 	objectStoreReady   conditionTypes = "ObjectStoreReady"
@@ -218,6 +284,8 @@ const (
 	secretsReady       conditionTypes = "SecretsReady"
 	configMapsReady    conditionTypes = "ConfigMapsReady"
 	customMetricsReady conditionTypes = "CustomMetricsReady"
+	certificatesReady  conditionTypes = "CertificatesReady"
+	readyCondition     conditionTypes = "Ready"
 
 	// credential-sweep log values
 	credentialSweepLogOutcomeSuccess string = "success"
@@ -229,6 +297,7 @@ const (
 
 	// condition reasons — cross-component
 	reasonUpstreamNotReady conditionReasons = "UpstreamNotReady"
+	reasonClusterReady     conditionReasons = "AllComponentsReady"
 
 	// condition reasons — cluster/provisioner
 	reasonClusterClassNotFound       conditionReasons = "ClusterClassNotFound"
@@ -267,9 +336,12 @@ const (
 	reasonPoolerConfigMissing        conditionReasons = "PoolerConfigMissing"
 	reasonPoolerCreating             conditionReasons = "PoolerCreating"
 	reasonPoolerDisabled             conditionReasons = "PoolerDisabled"
-	reasonPoolerSANsPending          conditionReasons = "PoolerSANsPending"
 	reasonPoolerTLSLeafPending       conditionReasons = "PoolerTLSLeafPending"
 	reasonPoolerTLSLeafInvalidCert   conditionReasons = "PoolerTLSLeafInvalidCert"
+	reasonCertificatePending         conditionReasons = "CertificatePending"
+	reasonCertificateInvalid         conditionReasons = "CertificateInvalid"
+	reasonCertManagerNotInstalled    conditionReasons = "CertManagerNotInstalled"
+	reasonCertificateConfigError     conditionReasons = "CertificateConfigError"
 	reasonAllInstancesReady          conditionReasons = "AllInstancesReady"
 
 	// condition reasons — backupReady
@@ -299,9 +371,9 @@ const (
 	// condition reasons — CNPG cluster phase mapping
 	reasonCNPGClusterHealthy     conditionReasons = "CNPGClusterHealthy"
 	reasonCNPGProvisioning       conditionReasons = "CNPGClusterProvisioning"
-	reasonCNPGRecovery           conditionReasons = "CNPGClusterRecovery"
+	reasonCNPGRecovery           conditionReasons = pgcnpg.ClusterReadyReasonRecovery
 	reasonCNPGSwitchover         conditionReasons = "CNPGSwitchover"
-	reasonCNPGFailingOver        conditionReasons = "CNPGFailingOver"
+	reasonCNPGFailingOver        conditionReasons = pgcnpg.ClusterReadyReasonFailingOver
 	reasonCNPGRestarting         conditionReasons = "CNPGRestarting"
 	reasonCNPGUpgrading          conditionReasons = "CNPGUpgrading"
 	reasonCNPGApplyingConfig     conditionReasons = "CNPGApplyingConfiguration"
@@ -356,9 +428,11 @@ const (
 	msgWaitRWPoolerObject             statusMessage = "Waiting for RW pooler object"
 	msgWaitROPoolerObject             statusMessage = "Waiting for RO pooler object"
 	msgPoolersNotReady                statusMessage = "Connection poolers are not ready yet"
-	msgPoolerSANsPending              statusMessage = "Waiting for pooler SAN reconcile"
 	msgPoolerTLSLeafPending           statusMessage = "Waiting for pooler server TLS leaf to match spec"
 	msgFmtPoolerTLSLeafInvalidCert    statusMessage = "Server TLS secret %s/%s cannot be parsed; see operator logs"
+	msgCertificatePending             statusMessage = "Waiting for cert-manager server certificate"
+	msgCertManagerNotInstalled        statusMessage = "cert-manager Certificate API is not installed"
+	msgCertificateInvalid             statusMessage = "cert-manager server certificate material is invalid"
 	msgPoolersReady                   statusMessage = "Connection poolers are ready"
 	msgConfigMapRefNotPublished       statusMessage = "ConfigMap reference not published yet"
 	msgConfigMapCAMetadataPending     statusMessage = "Waiting for CA metadata in access ConfigMap"

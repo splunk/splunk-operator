@@ -196,13 +196,18 @@ spec:
                     name:
                       description: |-
                         Name of the PostgreSQL database to create. It must start with a lowercase
-                        letter and contain only lowercase letters and digits because it is also
-                        used to derive Kubernetes resource names. Underscores and hyphens are not
-                        allowed.
+                        letter, end with a lowercase letter or digit, and contain only lowercase
+                        letters, digits, and internal hyphens (including repeated hyphens).
+                        The -bg-<10 lowercase hex digits>- form is reserved for blue/green resources.
+                        The name is preserved in PostgreSQL and derived Kubernetes resources.
                       maxLength: 30
                       minLength: 1
-                      pattern: ^[a-z][a-z0-9]*$
+                      pattern: ^[a-z]([a-z0-9-]*[a-z0-9])?$
                       type: string
+                      x-kubernetes-validations:
+                      - message: the -bg-<10 lowercase hex digits>- name form is reserved
+                          for blue/green resources
+                        rule: '!self.matches(''-bg-[0-9a-f]{10}-'')'
                     passwordConfig:
                       description: |-
                         External Admin and RW secret configuration,
@@ -599,6 +604,264 @@ spec:
                       x-kubernetes-map-type: atomic
                   type: object
                 type: array
+              endpointPreparation:
+                description: |-
+                  EndpointPreparation acknowledges green endpoint validation without changing
+                  application-facing database ConfigMaps.
+                properties:
+                  attemptID:
+                    description: AttemptID identifies the active blue/green attempt.
+                    minLength: 1
+                    type: string
+                  databases:
+                    description: Databases contains one proof per declared database.
+                    items:
+                      description: |-
+                        DatabaseEndpointAcknowledgementStatus records validated or published routing
+                        data for one database access ConfigMap.
+                      properties:
+                        acknowledgedAt:
+                          format: date-time
+                          type: string
+                        configMapResourceVersion:
+                          description: ConfigMapResourceVersion is diagnostic evidence
+                            of the verified read.
+                          type: string
+                        configMapUID:
+                          description: ConfigMapUID is present after publication and
+                            read-back verification.
+                          type: string
+                        databaseName:
+                          minLength: 1
+                          type: string
+                        endpointFingerprint:
+                          description: EndpointFingerprint covers the complete routing
+                            payload, including port.
+                          minLength: 1
+                          type: string
+                      required:
+                      - databaseName
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - databaseName
+                    x-kubernetes-list-type: map
+                  greenClusterUID:
+                    description: GreenClusterUID binds the proof to the exact candidate
+                      CNPG Cluster.
+                    type: string
+                  intentGeneration:
+                    description: IntentGeneration is the parent's monotonic endpoint-intent
+                      revision.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  observedDatabaseGeneration:
+                    description: ObservedDatabaseGeneration is the child spec generation
+                      validated for this intent.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              endpointPublication:
+                description: EndpointPublication acknowledges verified post-commit
+                  ConfigMap publication.
+                properties:
+                  attemptID:
+                    description: AttemptID identifies the active blue/green attempt.
+                    minLength: 1
+                    type: string
+                  databases:
+                    description: Databases contains one proof per declared database.
+                    items:
+                      description: |-
+                        DatabaseEndpointAcknowledgementStatus records validated or published routing
+                        data for one database access ConfigMap.
+                      properties:
+                        acknowledgedAt:
+                          format: date-time
+                          type: string
+                        configMapResourceVersion:
+                          description: ConfigMapResourceVersion is diagnostic evidence
+                            of the verified read.
+                          type: string
+                        configMapUID:
+                          description: ConfigMapUID is present after publication and
+                            read-back verification.
+                          type: string
+                        databaseName:
+                          minLength: 1
+                          type: string
+                        endpointFingerprint:
+                          description: EndpointFingerprint covers the complete routing
+                            payload, including port.
+                          minLength: 1
+                          type: string
+                      required:
+                      - databaseName
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - databaseName
+                    x-kubernetes-list-type: map
+                  greenClusterUID:
+                    description: GreenClusterUID binds the proof to the exact candidate
+                      CNPG Cluster.
+                    type: string
+                  intentGeneration:
+                    description: IntentGeneration is the parent's monotonic endpoint-intent
+                      revision.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  observedDatabaseGeneration:
+                    description: ObservedDatabaseGeneration is the child spec generation
+                      validated for this intent.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              environmentRetirement:
+                description: EnvironmentRetirement acknowledges removal from a non-authoritative
+                  environment.
+                properties:
+                  attemptID:
+                    minLength: 1
+                    type: string
+                  databases:
+                    description: Databases includes removed definitions from the parent's
+                      frozen inventory.
+                    items:
+                      description: DatabaseEnvironmentRetirementStatus records verified
+                        provider declaration absence.
+                      properties:
+                        acknowledgedAt:
+                          format: date-time
+                          type: string
+                        databaseName:
+                          minLength: 1
+                          type: string
+                        resources:
+                          description: Resources identifies the declarations verified
+                            absent.
+                          items:
+                            description: ObjectReference contains enough information
+                              to let you inspect or modify the referred object.
+                            properties:
+                              apiVersion:
+                                description: API version of the referent.
+                                type: string
+                              fieldPath:
+                                description: |-
+                                  If referring to a piece of an object instead of an entire object, this string
+                                  should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                                  For example, if the object reference is to a container within a pod, this would take on a value like:
+                                  "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                                  the event) or if no container name is specified "spec.containers[2]" (container with
+                                  index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                                  referencing a part of an object.
+                                type: string
+                              kind:
+                                description: |-
+                                  Kind of the referent.
+                                  More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                                type: string
+                              name:
+                                description: |-
+                                  Name of the referent.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                              namespace:
+                                description: |-
+                                  Namespace of the referent.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                                type: string
+                              resourceVersion:
+                                description: |-
+                                  Specific resourceVersion to which this reference is made, if any.
+                                  More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                                type: string
+                              uid:
+                                description: |-
+                                  UID of the referent.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                                type: string
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - databaseName
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - databaseName
+                    x-kubernetes-list-type: map
+                  environmentRef:
+                    description: EnvironmentRef identifies the retired CNPG Cluster.
+                    properties:
+                      apiVersion:
+                        description: API version of the referent.
+                        type: string
+                      fieldPath:
+                        description: |-
+                          If referring to a piece of an object instead of an entire object, this string
+                          should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
+                          For example, if the object reference is to a container within a pod, this would take on a value like:
+                          "spec.containers{name}" (where "name" refers to the name of the container that triggered
+                          the event) or if no container name is specified "spec.containers[2]" (container with
+                          index 2 in this pod). This syntax is chosen only to have some well-defined way of
+                          referencing a part of an object.
+                        type: string
+                      kind:
+                        description: |-
+                          Kind of the referent.
+                          More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+                        type: string
+                      name:
+                        description: |-
+                          Name of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                        type: string
+                      namespace:
+                        description: |-
+                          Namespace of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
+                        type: string
+                      resourceVersion:
+                        description: |-
+                          Specific resourceVersion to which this reference is made, if any.
+                          More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
+                        type: string
+                      uid:
+                        description: |-
+                          UID of the referent.
+                          More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
+                        type: string
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  observedDatabaseGeneration:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  parentUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    minLength: 1
+                    type: string
+                  retirementGeneration:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                required:
+                - attemptID
+                - environmentRef
+                - observedDatabaseGeneration
+                - parentUID
+                - retirementGeneration
+                type: object
               lastTransitionTime:
                 description: |-
                   LastTransitionTime is the start time of the active time-to-Ready cycle.

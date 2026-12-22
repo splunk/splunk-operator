@@ -16,15 +16,17 @@ package postgrescontrollers
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	pgtesthelpers "github.com/splunk/splunk-operator/test/postgrescontrollers/helpers"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/test/testenv"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -44,7 +46,7 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 	})
 
 	It("postgrescontrollers, integration, postgres: can deploy a PostgresCluster and reach Ready",
-		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "feature:postgres"),
+		Label("tier:e2e-full", "tier:e2e-pr", "sva:s1", "cloud:aws", "cloud:kraken", "feature:postgres"),
 		NodeTimeout(testenv.ShortTimeout),
 		func(ctx SpecContext) {
 			ns := testcaseEnvInst.GetName()
@@ -52,11 +54,13 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
 
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -65,10 +69,13 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 
 			By("waiting for PostgresCluster to reach Ready phase")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
+				readyCondition := meta.FindStatusCondition(pc.Status.Conditions, "Ready")
+				g.Expect(readyCondition).NotTo(BeNil())
+				g.Expect(readyCondition.Status).To(Equal(metav1.ConditionTrue))
 			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Succeed())
 
 			By("verifying CNPG Cluster exists and is healthy")
@@ -76,12 +83,14 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 				cnpg := &cnpgv1.Cluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, cnpg)).To(Succeed())
 				g.Expect(cnpg.Status.Phase).To(Equal(cnpgv1.PhaseHealthy))
+				g.Expect(cnpg.Spec.ImageName).To(Equal(string(pgCluster.Spec.Images.PostgreSQL[platformv1alpha1.DefaultPostgresVersion])))
 			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Succeed())
+
 		},
 	)
 
 	It("postgrescontrollers, integration, postgres: deletes CNPG Cluster when PostgresCluster is deleted with Delete policy",
-		Label("tier:e2e-full", "sva:s1", "cloud:aws", "feature:postgres"),
+		Label("tier:e2e-full", "sva:s1", "cloud:aws", "cloud:kraken", "feature:postgres"),
 		NodeTimeout(testenv.ShortTimeout),
 		func(ctx SpecContext) {
 			ns := testcaseEnvInst.GetName()
@@ -89,11 +98,13 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
 
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "delete-cluster", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -102,26 +113,14 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 
 			By("waiting for PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
 			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Succeed())
 
-			By("deleting PostgresCluster")
-			Expect(kubeClient.Delete(ctx, pgCluster)).To(Succeed())
-
-			By("waiting for PostgresCluster to be removed")
-			Eventually(func() error {
-				pc := &enterprisev4.PostgresCluster{}
-				return kubeClient.Get(ctx, clusterKey, pc)
-			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Satisfy(apierrors.IsNotFound))
-
-			By("verifying underlying CNPG Cluster was also deleted")
-			Eventually(func() error {
-				cnpg := &cnpgv1.Cluster{}
-				return kubeClient.Get(ctx, clusterKey, cnpg)
-			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Satisfy(apierrors.IsNotFound))
+			By("deleting the cluster and verifying its CNPG workloads and PVCs disappear")
+			pgtesthelpers.DeletePostgresClusterAndWait(ctx, kubeClient, pgCluster)
 		},
 	)
 
@@ -135,9 +134,11 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 			pgClass := createPGClass(ctx, kubeClient, ns)
 
 			// clusterDeletionPolicy defaults to Retain — omit it to test the default.
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "retain-cluster", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class: pgClass.Name,
 				},
 			}
@@ -148,7 +149,7 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 			By("waiting for PostgresCluster to reach Ready")
 			var secretName string
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -175,7 +176,7 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 
 			By("waiting for PostgresCluster to be removed")
 			Eventually(func() error {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				return kubeClient.Get(ctx, clusterKey, pc)
 			}, testenv.DefaultTimeout, testenv.PollInterval).Should(Satisfy(apierrors.IsNotFound))
 
@@ -200,20 +201,31 @@ var _ = Describe("postgrescontrollers, integration, postgres", Label("tier:e2e-f
 // a DeferCleanup to delete it. PostgresClusterClass is cluster-scoped, so it is not
 // covered by the per-namespace TestCaseEnv teardown — the name is keyed by namespace
 // to keep parallel specs isolated.
-func createPGClass(ctx SpecContext, kubeClient client.Client, ns string) *enterprisev4.PostgresClusterClass {
-	pgClass := &enterprisev4.PostgresClusterClass{
+func createPGClass(ctx SpecContext, kubeClient client.Client, ns string) *platformv1alpha1.PostgresClusterClass {
+	return createPGClassAtVersion(ctx, kubeClient, ns, "")
+}
+
+// createPGClassAtVersion creates a class with an explicit PostgreSQL version.
+// An empty version retains the API default used by general scenarios.
+func createPGClassAtVersion(ctx SpecContext, kubeClient client.Client, ns, postgresVersion string) *platformv1alpha1.PostgresClusterClass {
+	config := &platformv1alpha1.PostgresClusterClassConfig{
+		Instances: new(int32(1)),
+	}
+	if postgresVersion != "" {
+		config.PostgresVersion = new(postgresVersion)
+	}
+
+	pgClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "postgres-e2e-" + ns,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "e2e-test",
 			},
 		},
-		Spec: enterprisev4.PostgresClusterClassSpec{
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
 			Provisioner: "postgresql.cnpg.io",
-			Config: &enterprisev4.PostgresClusterClassConfig{
-				Instances: ptr.To(int32(1)),
-			},
-			CNPG: &enterprisev4.CNPGConfig{},
+			Config:      config,
+			CNPG:        &platformv1alpha1.CNPGConfig{},
 		},
 	}
 	Expect(kubeClient.Create(ctx, pgClass)).To(Succeed())

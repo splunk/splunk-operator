@@ -23,7 +23,14 @@ type DefaultYML struct {
 
 // SplunkDefault holds the splunk-ansible configuration entries.
 type SplunkDefault struct {
-	Conf []ConfFileEntry `yaml:"conf"`
+	Conf  []ConfFileEntry        `yaml:"conf"`
+	Users map[string]UserDefault `yaml:"users,omitempty"`
+}
+
+// UserDefault is one splunk.users entry in the splunk-ansible default.yml.
+type UserDefault struct {
+	Password string   `yaml:"password"`
+	Roles    []string `yaml:"roles"`
 }
 
 // ConfFileEntry represents a single .conf file entry in the splunk-ansible default.yml.
@@ -48,7 +55,7 @@ type ConfFileValue struct {
 	// Directory is the app-local directory where the .conf file is written.
 	// Defaults to $SPLUNK_HOME/etc/system/local when omitted.
 	// SOK sets this to $SPLUNK_HOME/etc/apps/100-sok/local to isolate managed config.
-	Directory string `yaml:"directory"`
+	Directory string `yaml:"directory,omitempty"`
 	// Stanzas holds the stanza names and their field values. Keys are stanza
 	// names (e.g. "remote_queue://smartbus").
 	Stanzas ConfFileStanzas `yaml:"content"`

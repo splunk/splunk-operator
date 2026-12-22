@@ -6,6 +6,21 @@ metadata:
   name: {{ include "splunk-operator.operator.fullname" . }}-manager-role
 rules:
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - apiextensions.k8s.io
   resources:
   - customresourcedefinitions
@@ -22,6 +37,17 @@ rules:
   - get
   - list
   - patch
+  - update
+  - watch
+- apiGroups:
+  - autoscaling
+  resources:
+  - horizontalpodautoscalers
+  verbs:
+  - create
+  - delete
+  - get
+  - list
   - update
   - watch
 - apiGroups:
@@ -96,6 +122,14 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - pods
   verbs:
   - create
@@ -129,7 +163,9 @@ rules:
   - poddisruptionbudgets
   verbs:
   - create
+  - get
   - list
+  - update
   - watch
 - apiGroups:
   - ""
@@ -361,6 +397,16 @@ rules:
   - get
   - patch
   - update
+# NoahCluster is configuration-only: it has no status subresource and no
+# finalizer, so read access is the whole permission set the operator needs.
+- apiGroups:
+  - enterprise.splunk.com
+  resources:
+  - noahclusters
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
     - enterprise.splunk.com
   resources:
@@ -465,4 +511,46 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - enterprise.splunk.com
+  resources:
+  - kvservices
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - enterprise.splunk.com
+  resources:
+  - kvservices/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - enterprise.splunk.com
+  resources:
+  - kvservices/status
+  verbs:
+  - get
+  - patch
+  - update
+{{- if include "splunk-operator.postgresEnabled" . }}
+{{ include "splunk-operator.postgresNamespacedRules" . }}
+{{ include "splunk-operator.postgresClusterRules" . }}
+{{- end }}
 {{- end }}

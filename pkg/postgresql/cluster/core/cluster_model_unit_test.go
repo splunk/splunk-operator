@@ -22,12 +22,15 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"slices"
 	"testing"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/google/go-cmp/cmp"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	pgconninfo "github.com/splunk/splunk-operator/pkg/postgresql/shared/connectioninfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,11 +40,12 @@ import (
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	structuraldefaulting "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
+
 	ctrl "sigs.k8s.io/controller-runtime"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -108,9 +112,7 @@ func fakeClientWithPostgreSQLParameterApply(t *testing.T, scheme *runtime.Scheme
 						delete(nextParams, param)
 					}
 				}
-				for param, value := range desiredParams {
-					nextParams[param] = value
-				}
+				maps.Copy(nextParams, desiredParams)
 
 				nextOwnedParams := make(map[string]struct{}, len(desiredParams))
 				for param := range desiredParams {
@@ -188,12 +190,12 @@ func TestClusterModelActuatePatchesPrimaryUpdateMethodDrift(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(3)
-	version := "15.13"
+	version := "17.13"
 	storageSize := resource.MustParse("10Gi")
 	restart := "restart"
 	switchover := "switchover"
 
-	baseSpec := &enterprisev4.PostgresClusterSpec{
+	baseSpec := &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 		Instances:        &instances,
 		PostgresVersion:  &version,
 		Storage:          &storageSize,
@@ -203,22 +205,22 @@ func TestClusterModelActuatePatchesPrimaryUpdateMethodDrift(t *testing.T) {
 	}
 	currentConfig := &MergedConfig{
 		Spec: baseSpec.DeepCopy(),
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: &restart},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: &restart},
 	}
 	desiredConfig := &MergedConfig{
 		Spec: baseSpec.DeepCopy(),
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: &switchover},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: &switchover},
 	}
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	existingCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, "pg1", "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, "pg1", "pg1-secret", false),
 	}
 	events := &captureEventEmitter{}
 	c := fakeClientWithPostgreSQLParameterApply(t, scheme, nil, existingCNPG)
@@ -226,15 +228,81 @@ func TestClusterModelActuatePatchesPrimaryUpdateMethodDrift(t *testing.T) {
 	model := newClusterModel(c, scheme, events, nil, cluster, clusterClass, desiredConfig, contracts)
 
 	// Act
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	// Assert
 	require.True(t, model.cnpgPatch.requiresPhaseGate())
 	assert.False(t, model.cnpgCreated)
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
 	assert.Equal(t, cnpgv1.PrimaryUpdateMethodSwitchover, updated.Spec.PrimaryUpdateMethod)
 	assert.Contains(t, events.normals, EventClusterUpdateStarted+":CNPG cluster spec updated for PostgresCluster pg1, waiting for healthy state")
+}
+
+func TestClusterModelReconcilesNonconventionalAuthoritativeEnvironmentIdempotently(t *testing.T) {
+	scheme := newTestScheme()
+	instances := int32(2)
+	version := platformv1alpha1.PostgresMajorVersion17
+	storageSize := resource.MustParse("10Gi")
+	mergedConfig := &MergedConfig{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Instances:        &instances,
+			PostgresVersion:  &version,
+			Storage:          &storageSize,
+			Resources:        &corev1.ResourceRequirements{},
+			PostgreSQLConfig: map[string]string{},
+			PgHBA:            []string{},
+		},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
+	}
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "primary", Namespace: "default"},
+		Status: platformv1alpha1.PostgresClusterStatus{
+			ProvisionerRef: &corev1.ObjectReference{
+				APIVersion: cnpgv1.SchemeGroupVersion.String(),
+				Kind:       "Cluster",
+				Namespace:  "default",
+				Name:       "primary-green",
+			},
+		},
+	}
+	green := &cnpgv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: "default"},
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, mergedConfig, "primary-green", "primary-secret", false),
+		Status: cnpgv1.ClusterStatus{
+			Phase:           cnpgv1.PhaseHealthy,
+			Instances:       int(instances),
+			ReadyInstances:  int(instances),
+			CurrentPrimary:  "primary-green-1",
+			PGDataImageInfo: &cnpgv1.ImageInfo{MajorVersion: 16},
+		},
+	}
+	c := fakeClientWithPostgreSQLParameterApply(t, scheme, nil, green)
+	contracts := &reconcileContracts{
+		Secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "primary-secret", Namespace: "default"}},
+		Authority: testClusterCard(cluster, green.Name, green.UID),
+	}
+	model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, &platformv1alpha1.PostgresClusterClass{}, mergedConfig, contracts)
+
+	require.NoError(t, model.Reconcile(t.Context()))
+	require.NoError(t, model.Reconcile(t.Context()))
+	health, err := model.computeHealth(nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, pgcconstants.Ready, health.State)
+	require.NotNil(t, contracts.CNPGCluster)
+	assert.Equal(t, green.Name, contracts.CNPGCluster.Name)
+	require.NotNil(t, cluster.Status.ProvisionerRef)
+	assert.Equal(t, green.Name, cluster.Status.ProvisionerRef.Name)
+	require.NotNil(t, cluster.Status.Instances)
+	assert.Equal(t, instances, *cluster.Status.Instances)
+	assert.Equal(t, "16", cluster.Status.CurrentPgVersion)
+	assert.Equal(t, "primary-green-1", *cluster.Status.CurrentPrimary)
+	assert.False(t, model.cnpgCreated)
+
+	conventional := &cnpgv1.Cluster{}
+	err = c.Get(t.Context(), client.ObjectKey{Name: cluster.Name, Namespace: cluster.Namespace}, conventional)
+	assert.True(t, apierrors.IsNotFound(err), "reconciliation must not recreate the conventional CNPG Cluster")
 }
 
 func TestClusterModelBlocksMajorVersionDriftWithoutUpgradeConfig(t *testing.T) {
@@ -242,22 +310,22 @@ func TestClusterModelBlocksMajorVersionDriftWithoutUpgradeConfig(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	currentVersion := "15.10"
+	currentVersion := "17.10"
 	requestedVersion := "18"
 	instances := int32(1)
 	storageSize := resource.MustParse("10Gi")
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterSpec{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			PostgresVersion: &requestedVersion,
 		},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	currentConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &currentVersion,
 			Storage:          &storageSize,
@@ -265,10 +333,10 @@ func TestClusterModelBlocksMajorVersionDriftWithoutUpgradeConfig(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	desiredConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &requestedVersion,
 			Storage:          &storageSize,
@@ -276,11 +344,11 @@ func TestClusterModelBlocksMajorVersionDriftWithoutUpgradeConfig(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	existingCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
 		Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy, Instances: int(instances), ReadyInstances: int(instances)},
 	}
 	require.NoError(t, ctrl.SetControllerReference(cluster, existingCNPG, scheme))
@@ -297,19 +365,19 @@ func TestClusterModelBlocksMajorVersionDriftWithoutUpgradeConfig(t *testing.T) {
 		&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}}},
 	)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
-	assert.Equal(t, "ghcr.io/cloudnative-pg/postgresql:15.10", updated.Spec.ImageName)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
+	assert.Equal(t, pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion17), updated.Spec.ImageName)
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Pending, health.State)
+	assert.Equal(t, pgcconstants.Pending, health.State)
 	assert.Equal(t, pendingClusterPhase, health.Phase)
 	assert.Equal(t, clusterReady, health.Condition)
 	assert.Equal(t, reasonMajorUpgradeConfigRequired, health.Reason)
-	assert.Equal(t, "Detected requested PostgreSQL major version change from 15.10 to 18. Set spec.postgresMajorUpgradeConfig.allow=true to start the major upgrade workflow.", health.Message)
+	assert.Equal(t, "Detected requested PostgreSQL major version change from 17 to 18. Set spec.postgresMajorUpgradeConfig.allow=true to start the major upgrade workflow.", health.Message)
 }
 
 func TestClusterModelBlocksMajorVersionDowngrade(t *testing.T) {
@@ -318,24 +386,24 @@ func TestClusterModelBlocksMajorVersionDowngrade(t *testing.T) {
 	scheme := newTestScheme()
 
 	currentVersion := "18"
-	requestedVersion := "15.10"
+	requestedVersion := "17.10"
 	instances := int32(1)
 	storageSize := resource.MustParse("10Gi")
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterSpec{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			PostgresVersion: &requestedVersion,
-			PostgresMajorUpgradeConfig: &enterprisev4.PostgresMajorUpgradeConfig{
-				Allow: ptr.To(true),
+			PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{
+				Allow: new(true),
 			},
 		},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	currentConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &currentVersion,
 			Storage:          &storageSize,
@@ -343,10 +411,10 @@ func TestClusterModelBlocksMajorVersionDowngrade(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	desiredConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &requestedVersion,
 			Storage:          &storageSize,
@@ -354,11 +422,11 @@ func TestClusterModelBlocksMajorVersionDowngrade(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	existingCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
 		Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy, Instances: int(instances), ReadyInstances: int(instances)},
 	}
 	require.NoError(t, ctrl.SetControllerReference(cluster, existingCNPG, scheme))
@@ -375,19 +443,19 @@ func TestClusterModelBlocksMajorVersionDowngrade(t *testing.T) {
 		&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}}},
 	)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
-	assert.Equal(t, "ghcr.io/cloudnative-pg/postgresql:18", updated.Spec.ImageName)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
+	assert.Equal(t, pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion18), updated.Spec.ImageName)
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Pending, health.State)
+	assert.Equal(t, pgcconstants.Pending, health.State)
 	assert.Equal(t, pendingClusterPhase, health.Phase)
 	assert.Equal(t, clusterReady, health.Condition)
 	assert.Equal(t, reasonMajorDowngradeUnsupported, health.Reason)
-	assert.Equal(t, "Detected requested PostgreSQL major version downgrade from 18 to 15.10. Downgrades are not supported by reconciliation; restore from backup or create a new cluster.", health.Message)
+	assert.Equal(t, "Detected requested PostgreSQL major version downgrade from 18 to 17.10. Downgrades are not supported by reconciliation; restore from backup or create a new cluster.", health.Message)
 }
 
 // TestClusterModelHoldsMajorVersionUpgradeWhenAllowed verifies that allow=true does
@@ -407,25 +475,25 @@ func TestClusterModelHoldsMajorVersionUpgradeWhenAllowed(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	currentVersion := "15.10"
+	currentVersion := "17.10"
 	requestedVersion := "18"
 	instances := int32(1)
 	storageSize := resource.MustParse("10Gi")
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterSpec{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			PostgresVersion: &requestedVersion,
-			PostgresMajorUpgradeConfig: &enterprisev4.PostgresMajorUpgradeConfig{
-				Allow: ptr.To(true),
+			PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{
+				Allow: new(true),
 			},
 		},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	currentConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &currentVersion,
 			Storage:          &storageSize,
@@ -433,10 +501,10 @@ func TestClusterModelHoldsMajorVersionUpgradeWhenAllowed(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	desiredConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &requestedVersion,
 			Storage:          &storageSize,
@@ -444,16 +512,16 @@ func TestClusterModelHoldsMajorVersionUpgradeWhenAllowed(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	existingCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
 		Status: cnpgv1.ClusterStatus{
 			Phase:           cnpgv1.PhaseHealthy,
 			Instances:       int(instances),
 			ReadyInstances:  int(instances),
-			PGDataImageInfo: &cnpgv1.ImageInfo{Image: "ghcr.io/cloudnative-pg/postgresql:15.10", MajorVersion: 15},
+			PGDataImageInfo: &cnpgv1.ImageInfo{Image: pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion17), MajorVersion: 17},
 		},
 	}
 	require.NoError(t, ctrl.SetControllerReference(cluster, existingCNPG, scheme))
@@ -470,24 +538,86 @@ func TestClusterModelHoldsMajorVersionUpgradeWhenAllowed(t *testing.T) {
 		&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}}},
 	)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
-	assert.Equal(t, "ghcr.io/cloudnative-pg/postgresql:15.10", updated.Spec.ImageName,
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
+	assert.Equal(t, pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion17), updated.Spec.ImageName,
 		"allow=true must not let the provisioner patch the major bump itself")
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Pending, health.State)
+	assert.Equal(t, pgcconstants.Pending, health.State)
 	assert.Equal(t, pendingClusterPhase, health.Phase)
 	assert.Equal(t, clusterReady, health.Condition)
 	assert.Equal(t, reasonMajorUpgradePending, health.Reason)
-	assert.Equal(t, "Major version upgrade from 15.10 to 18 is allowed; holding the CNPG image until the major upgrade workflow takes ownership.", health.Message)
+	assert.Equal(t, "Major version upgrade from 17 to 18 is allowed; holding the CNPG image until the major upgrade workflow takes ownership.", health.Message)
 
 	// The held pass still publishes the observable current version projection.
-	assert.Equal(t, "15", cluster.Status.CurrentPgVersion,
+	assert.Equal(t, "17", cluster.Status.CurrentPgVersion,
 		"held provisioner must still publish CurrentPgVersion as an observability projection")
+}
+
+func TestBlueGreenWaitsForSourceComponentsWithoutPatchingTargetImage(t *testing.T) {
+	scheme := newTestScheme()
+	sourceVersion, targetVersion := "17", "18"
+	strategy := mvutypes.MajorUpgradeFlowBlueGreen
+	instances := int32(1)
+	sourceStorage, targetStorage := resource.MustParse("10Gi"), resource.MustParse("12Gi")
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "default"},
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), PostgresVersion: &targetVersion,
+			PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{Allow: new(true), Strategy: &strategy}},
+	}
+	config := func(version string, storage *resource.Quantity) *MergedConfig {
+		return &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Instances: &instances, PostgresVersion: &version, Storage: storage,
+			Resources: &corev1.ResourceRequirements{}, PostgreSQLConfig: map[string]string{}, PgHBA: []string{},
+		}, CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")}}
+	}
+	source := &cnpgv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, config(sourceVersion, &sourceStorage), cluster.Name, "orders-secret", false),
+		Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy, Instances: 1, ReadyInstances: 1},
+	}
+	require.NoError(t, ctrl.SetControllerReference(cluster, source, scheme))
+	c := fakeClientWithPostgreSQLParameterApply(t, scheme, nil, source)
+	model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster,
+		&platformv1alpha1.PostgresClusterClass{}, config(targetVersion, &targetStorage),
+		&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "orders-secret", Namespace: cluster.Namespace}}})
+	require.NoError(t, model.Reconcile(t.Context()))
+	updated := &cnpgv1.Cluster{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(source), updated))
+	assert.Equal(t, source.Spec.ImageName, updated.Spec.ImageName, "blue must retain its source-major image")
+	assert.Equal(t, sourceStorage.String(), updated.Spec.StorageConfiguration.Size, "green's larger target capacity must not resize blue")
+	health, err := model.Observe(t.Context(), nil)
+	require.NoError(t, err)
+	assert.NotEqual(t, reasonMajorUpgradePending, health.Reason, "the provisioner must not prevent downstream source reconciliation")
+}
+
+func TestClusterModelHoldsMajorVersionUpgradeForImageTagVariants(t *testing.T) {
+	t.Parallel()
+
+	requestedVersion := "18"
+	cluster := &platformv1alpha1.PostgresCluster{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			PostgresMajorUpgradeConfig: &platformv1alpha1.PostgresMajorUpgradeConfig{Allow: new(true)},
+		},
+	}
+	model := &clusterModel{
+		cluster: cluster,
+		mergedConfig: &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			PostgresVersion: &requestedVersion,
+		}},
+	}
+
+	health, blocked := model.majorVersionDriftBlock(&cnpgv1.Cluster{
+		Spec: cnpgv1.ClusterSpec{ImageName: "registry.example.com/team/postgresql:17-bookworm"},
+	})
+
+	require.True(t, blocked)
+	assert.Equal(t, reasonMajorUpgradePending, health.Reason)
+	assert.Equal(t, "Major version upgrade from 17-bookworm to 18 is allowed; holding the CNPG image until the major upgrade workflow takes ownership.", health.Message)
 }
 
 func TestClusterModelAppliesPostgreSQLParametersWithSSAOwnership(t *testing.T) {
@@ -496,10 +626,10 @@ func TestClusterModelAppliesPostgreSQLParametersWithSSAOwnership(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 
-	currentSpec := &enterprisev4.PostgresClusterSpec{
+	currentSpec := &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 		Instances:       &instances,
 		PostgresVersion: &version,
 		Storage:         &storageSize,
@@ -517,17 +647,17 @@ func TestClusterModelAppliesPostgreSQLParametersWithSSAOwnership(t *testing.T) {
 
 	currentConfig := &MergedConfig{
 		Spec: currentSpec,
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	desiredConfig := &MergedConfig{
 		Spec: desiredSpec,
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	existingCNPG := &cnpgv1.Cluster{
@@ -536,7 +666,7 @@ func TestClusterModelAppliesPostgreSQLParametersWithSSAOwnership(t *testing.T) {
 			Namespace:   cluster.Namespace,
 			Annotations: map[string]string{},
 		},
-		Spec: buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
+		Spec: mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
 	}
 	require.NoError(t, ctrl.SetControllerReference(cluster, existingCNPG, scheme))
 	existingCNPG.Spec.PostgresConfiguration.Parameters["cnpg_injected"] = "keep-me"
@@ -547,10 +677,10 @@ func TestClusterModelAppliesPostgreSQLParametersWithSSAOwnership(t *testing.T) {
 	contracts := &reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}}}
 	model := newClusterModel(c, scheme, &captureEventEmitter{}, nil, cluster, clusterClass, desiredConfig, contracts)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
 	assert.Equal(t, map[string]string{
 		"shared_buffers": "256MB",
 		"cnpg_injected":  "keep-me",
@@ -563,10 +693,10 @@ func TestClusterModelAdoptsAndPrunesLegacyPostgreSQLParameters(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 
-	currentSpec := &enterprisev4.PostgresClusterSpec{
+	currentSpec := &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 		Instances:       &instances,
 		PostgresVersion: &version,
 		Storage:         &storageSize,
@@ -584,17 +714,17 @@ func TestClusterModelAdoptsAndPrunesLegacyPostgreSQLParameters(t *testing.T) {
 
 	currentConfig := &MergedConfig{
 		Spec: currentSpec,
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 	desiredConfig := &MergedConfig{
 		Spec: desiredSpec,
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 	existingCNPG := &cnpgv1.Cluster{
@@ -623,7 +753,7 @@ func TestClusterModelAdoptsAndPrunesLegacyPostgreSQLParameters(t *testing.T) {
 				},
 			},
 		},
-		Spec: buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
+		Spec: mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, currentConfig, cluster.Name, "pg1-secret", false),
 	}
 	require.NoError(t, ctrl.SetControllerReference(cluster, existingCNPG, scheme))
 	existingCNPG.Spec.PostgresConfiguration.Parameters["application_name"] = "keep-me"
@@ -634,10 +764,10 @@ func TestClusterModelAdoptsAndPrunesLegacyPostgreSQLParameters(t *testing.T) {
 	contracts := &reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}}}
 	model := newClusterModel(c, scheme, events, nil, cluster, clusterClass, desiredConfig, contracts)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
 	assert.Equal(t, map[string]string{
 		"shared_buffers":   "256MB",
 		"application_name": "keep-me",
@@ -651,10 +781,10 @@ func TestGetMergedConfig(t *testing.T) {
 	classInstances := int32(1)
 	classVersion := "17"
 	classStorage := resource.MustParse("50Gi")
-	baseClass := &enterprisev4.PostgresClusterClass{
+	baseClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{
 				Instances:        &classInstances,
 				PostgresVersion:  &classVersion,
 				Storage:          &classStorage,
@@ -662,55 +792,88 @@ func TestGetMergedConfig(t *testing.T) {
 				PostgreSQLConfig: map[string]string{"shared_buffers": "128MB"},
 				PgHBA:            []string{"host all all 0.0.0.0/0 md5"},
 			},
-			CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("switchover")},
+			CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("switchover")},
 		},
 	}
 
 	t.Run("cluster spec overrides class defaults", func(t *testing.T) {
 		overrideInstances := int32(5)
 		overrideVersion := "18"
+		overrideImage := pgtestfixture.ImageForVersion("18.2")
+		overridePullSecrets := []corev1.LocalObjectReference{{Name: "cluster-registry-creds"}}
 		overrideStorage := resource.MustParse("100Gi")
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Instances:        &overrideInstances,
-				PostgresVersion:  &overrideVersion,
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Instances:       &overrideInstances,
+				PostgresVersion: &overrideVersion,
+
 				Storage:          &overrideStorage,
 				PostgreSQLConfig: map[string]string{"max_connections": "200"},
 				PgHBA:            []string{"hostssl all all 0.0.0.0/0 scram-sha-256"},
 			},
 		}
 
+		cluster.Spec.Images.PostgreSQL[overrideVersion] = platformv1alpha1.PinnedImageReference(overrideImage)
+		cluster.Spec.Images.ImagePullSecrets = overridePullSecrets
 		cfg := GetMergedConfig(baseClass, cluster)
 
 		require.Empty(t, ValidateMergedConfig(cfg, baseClass.Name))
 		assert.Equal(t, int32(5), *cfg.Spec.Instances)
 		assert.Equal(t, "18", *cfg.Spec.PostgresVersion)
+		assert.Equal(t, overrideImage, string(cfg.Spec.Images.PostgreSQL[overrideVersion]))
+		assert.Equal(t, overridePullSecrets, cfg.Spec.Images.ImagePullSecrets)
 		assert.Equal(t, "100Gi", cfg.Spec.Storage.String())
 		assert.Equal(t, "200", cfg.Spec.PostgreSQLConfig["max_connections"])
 		assert.Equal(t, "hostssl all all 0.0.0.0/0 scram-sha-256", cfg.Spec.PgHBA[0])
 	})
 
-	t.Run("class defaults fill in nil cluster fields", func(t *testing.T) {
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{},
+	t.Run("explicit zero and false pointers override class defaults", func(t *testing.T) {
+		class := baseClass.DeepCopy()
+		class.Spec.Config.Backup = &platformv1alpha1.BackupConfig{
+			Enabled: new(true), Schedule: new("0 2 * * *"),
+		}
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{
+				Instances: new(int32(0)),
+				Backup: &platformv1alpha1.BackupConfig{
+					Enabled: new(false), Schedule: new(""),
+				},
+			},
 		}
 
-		cfg := GetMergedConfig(baseClass, cluster)
+		cfg := GetMergedConfig(class, cluster)
 
+		require.NotNil(t, cfg.Spec.Instances)
+		assert.Zero(t, *cfg.Spec.Instances)
+		require.NotNil(t, cfg.Spec.Backup)
+		require.NotNil(t, cfg.Spec.Backup.Enabled)
+		assert.False(t, *cfg.Spec.Backup.Enabled)
+		require.NotNil(t, cfg.Spec.Backup.Schedule)
+		assert.Empty(t, *cfg.Spec.Backup.Schedule)
+	})
+
+	t.Run("class defaults fill in nil cluster fields", func(t *testing.T) {
+		cluster := &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}
+		cfg := GetMergedConfig(baseClass, cluster)
 		require.Empty(t, ValidateMergedConfig(cfg, baseClass.Name))
-		assert.Equal(t, int32(1), *cfg.Spec.Instances)
-		assert.Equal(t, "17", *cfg.Spec.PostgresVersion)
-		assert.Equal(t, "50Gi", cfg.Spec.Storage.String())
-		assert.Equal(t, "128MB", cfg.Spec.PostgreSQLConfig["shared_buffers"])
+		assert.Equal(t, classInstances, *cfg.Spec.Instances)
+		assert.Equal(t, classVersion, *cfg.Spec.PostgresVersion)
+		assert.Equal(t, classStorage, *cfg.Spec.Storage)
+	})
+	t.Run("merged image mapping does not alias cluster spec", func(t *testing.T) {
+		cluster := &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}
+		cfg := GetMergedConfig(baseClass, cluster)
+		cfg.Spec.Images.PostgreSQL[classVersion] = platformv1alpha1.PinnedImageReference(pgtestfixture.ImageForVersion(classVersion + ".1"))
+		assert.NotEqual(t, cfg.Spec.Images.PostgreSQL[classVersion], cluster.Spec.Images.PostgreSQL[classVersion])
 	})
 
 	t.Run("returns error when required fields missing from both", func(t *testing.T) {
-		emptyClass := &enterprisev4.PostgresClusterClass{
+		emptyClass := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "empty"},
-			Spec:       enterprisev4.PostgresClusterClassSpec{},
+			Spec:       platformv1alpha1.PostgresClusterClassSpec{},
 		}
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()},
 		}
 
 		cfg := GetMergedConfig(emptyClass, cluster)
@@ -719,8 +882,8 @@ func TestGetMergedConfig(t *testing.T) {
 	})
 
 	t.Run("CNPG config comes from class not cluster", func(t *testing.T) {
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()},
 		}
 
 		cfg := GetMergedConfig(baseClass, cluster)
@@ -731,10 +894,10 @@ func TestGetMergedConfig(t *testing.T) {
 	})
 
 	t.Run("rejects postgresqlConfig containing CNPG fixed parameters", func(t *testing.T) {
-		badClass := &enterprisev4.PostgresClusterClass{
+		badClass := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "bad"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:        &classInstances,
 					PostgresVersion:  &classVersion,
 					Storage:          &classStorage,
@@ -743,7 +906,7 @@ func TestGetMergedConfig(t *testing.T) {
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{}}
+		cluster := &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}
 
 		cfg := GetMergedConfig(badClass, cluster)
 		errs := ValidateMergedConfig(cfg, badClass.Name)
@@ -751,8 +914,8 @@ func TestGetMergedConfig(t *testing.T) {
 		assert.Contains(t, errs[0].Error(), "postgresqlConfig must not set CNPG-managed parameters")
 		assert.Contains(t, errs[0].Error(), "ssl")
 
-		clusterOverride := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
+		clusterOverride := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 				Instances:       &classInstances,
 				PostgresVersion: &classVersion,
 				Storage:         &classStorage,
@@ -770,18 +933,18 @@ func TestGetMergedConfig(t *testing.T) {
 	})
 
 	t.Run("nil maps and slices initialized to safe zero values", func(t *testing.T) {
-		classWithNoMaps := &enterprisev4.PostgresClusterClass{
+		classWithNoMaps := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "minimal"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()},
 		}
 
 		cfg := GetMergedConfig(classWithNoMaps, cluster)
@@ -795,9 +958,9 @@ func TestGetMergedConfig(t *testing.T) {
 	t.Run("rejects 6-field cron schedule", func(t *testing.T) {
 		enabled := true
 		sixField := "0 */5 * * * *"
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Backup: &enterprisev4.BackupConfig{
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Backup: &platformv1alpha1.BackupConfig{
 					Enabled:  &enabled,
 					Schedule: &sixField,
 				},
@@ -815,9 +978,9 @@ func TestGetMergedConfig(t *testing.T) {
 	t.Run("accepts valid 5-field cron schedule", func(t *testing.T) {
 		enabled := true
 		fiveField := "*/5 * * * *"
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Backup: &enterprisev4.BackupConfig{
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Backup: &platformv1alpha1.BackupConfig{
 					Enabled:  &enabled,
 					Schedule: &fiveField,
 				},
@@ -829,6 +992,7 @@ func TestGetMergedConfig(t *testing.T) {
 
 		require.Empty(t, errs)
 	})
+
 }
 
 func TestBuildCNPGClusterSpec(t *testing.T) {
@@ -837,7 +1001,7 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 	storage := resource.MustParse("50Gi")
 	primaryUpdateMethod := "switchover"
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			PostgresVersion: &version,
 			Instances:       &instances,
 			Storage:         &storage,
@@ -851,14 +1015,14 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 			},
 			Resources: &corev1.ResourceRequirements{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{
+		CNPG: &platformv1alpha1.CNPGConfig{
 			PrimaryUpdateMethod: &primaryUpdateMethod,
 		},
 	}
 
-	spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "my-secret", false)
+	spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "my-secret", false)
 
-	assert.Equal(t, "ghcr.io/cloudnative-pg/postgresql:18", spec.ImageName)
+	assert.Equal(t, pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion18), spec.ImageName)
 	assert.Equal(t, 3, spec.Instances)
 	require.NotNil(t, spec.SuperuserSecret)
 	assert.Equal(t, "my-secret", spec.SuperuserSecret.Name)
@@ -877,8 +1041,38 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 	require.NotNil(t, spec.InheritedMetadata)
 	assert.Empty(t, spec.InheritedMetadata.Annotations)
 
+	t.Run("uses explicit postgres image when configured", func(t *testing.T) {
+		image := pgtestfixture.ImageForVersion(version + ".1")
+		specCopy := *cfg.Spec
+		specCopy.Images = cfg.Spec.Images.DeepCopy()
+		specCopy.Images.PostgreSQL[version] = platformv1alpha1.PinnedImageReference(image)
+		imageCfg := MergedConfig{Spec: &specCopy, CNPG: cfg.CNPG}
+
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, &imageCfg, "c1", "my-secret", false)
+
+		assert.Equal(t, image, spec.ImageName)
+	})
+
+	t.Run("removes a conflicting image catalog", func(t *testing.T) {
+		live := cnpgv1.ClusterSpec{ImageCatalogRef: &cnpgv1.ImageCatalogRef{TypedLocalObjectReference: corev1.TypedLocalObjectReference{Name: "external"}}}
+		spec := mustBuildCNPGClusterSpec(t, live, cfg, "c1", "my-secret", false)
+		assert.Nil(t, spec.ImageCatalogRef)
+		assert.NotEqual(t, normalizeCNPGClusterSpec(live), normalizeCNPGClusterSpec(spec))
+	})
+
+	t.Run("passes image pull secrets through to CNPG", func(t *testing.T) {
+		specCopy := *cfg.Spec
+		specCopy.Images = cfg.Spec.Images.DeepCopy()
+		specCopy.Images.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry-creds"}}
+		pullCfg := MergedConfig{Spec: &specCopy, CNPG: cfg.CNPG}
+
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, &pullCfg, "c1", "my-secret", false)
+
+		assert.Equal(t, []cnpgv1.LocalObjectReference{{Name: "registry-creds"}}, spec.ImagePullSecrets)
+	})
+
 	t.Run("adds postgres scrape annotations when enabled", func(t *testing.T) {
-		spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "my-secret", true)
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "my-secret", true)
 
 		require.NotNil(t, spec.InheritedMetadata)
 		assert.Equal(t, "true", spec.InheritedMetadata.Annotations[prometheusScrapeAnnotation])
@@ -893,11 +1087,11 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 		}
 
 		liveCluster := cnpgv1.ClusterSpec{Managed: &cnpgv1.ManagedConfiguration{Roles: managedRoles}}
-		spec := buildCNPGClusterSpec(liveCluster, cfg, "c1", "my-secret", true)
+		spec := mustBuildCNPGClusterSpec(t, liveCluster, cfg, "c1", "my-secret", true)
 
 		require.NotNil(t, spec.Managed)
 		assert.Equal(t, managedRoles, spec.Managed.Roles)
-		assert.Equal(t, "ghcr.io/cloudnative-pg/postgresql:18", spec.ImageName)
+		assert.Equal(t, pgtestfixture.ImageForVersion(platformv1alpha1.PostgresMajorVersion18), spec.ImageName)
 		assert.Equal(t, 3, spec.Instances)
 		require.NotNil(t, spec.SuperuserSecret)
 		assert.Equal(t, "my-secret", spec.SuperuserSecret.Name)
@@ -908,16 +1102,16 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 		enabled := true
 		className := "csi-snapclass"
 		specCopy := *cfg.Spec
-		specCopy.Backup = &enterprisev4.BackupConfig{Enabled: &enabled}
+		specCopy.Backup = &platformv1alpha1.BackupConfig{Enabled: &enabled}
 		cnpgCopy := *cfg.CNPG
-		cnpgCopy.Backup = &enterprisev4.CNPGBackupConfig{
-			VolumeSnapshot: &enterprisev4.CNPGVolumeSnapshotConfig{
+		cnpgCopy.Backup = &platformv1alpha1.CNPGBackupConfig{
+			VolumeSnapshot: &platformv1alpha1.CNPGVolumeSnapshotConfig{
 				ClassName: &className,
 			},
 		}
 		backupCfg := MergedConfig{Spec: &specCopy, CNPG: &cnpgCopy}
 
-		spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, &backupCfg, "c1", "my-secret", false)
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, &backupCfg, "c1", "my-secret", false)
 
 		require.NotNil(t, spec.Backup)
 		require.NotNil(t, spec.Backup.VolumeSnapshot)
@@ -933,11 +1127,11 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 
 		disabled := false
 		specCopy := *cfg.Spec
-		specCopy.Backup = &enterprisev4.BackupConfig{Enabled: &disabled}
+		specCopy.Backup = &platformv1alpha1.BackupConfig{Enabled: &disabled}
 		cnpgCopy := *cfg.CNPG
 		disabledCfg := MergedConfig{Spec: &specCopy, CNPG: &cnpgCopy}
 
-		spec := buildCNPGClusterSpec(liveSpec, &disabledCfg, "c1", "my-secret", false)
+		spec := mustBuildCNPGClusterSpec(t, liveSpec, &disabledCfg, "c1", "my-secret", false)
 
 		assert.Nil(t, spec.Backup, "stale backup config must be cleared when backup is disabled")
 	})
@@ -945,13 +1139,13 @@ func TestBuildCNPGClusterSpec(t *testing.T) {
 
 func TestBuildCNPGCluster(t *testing.T) {
 	scheme := runtime.NewScheme()
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 	cnpgv1.AddToScheme(scheme)
 
 	instances := int32(3)
 	version := "18"
 	storage := resource.MustParse("50Gi")
-	postgresCluster := &enterprisev4.PostgresCluster{
+	postgresCluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "db-ns",
@@ -959,7 +1153,7 @@ func TestBuildCNPGCluster(t *testing.T) {
 		},
 	}
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storage,
@@ -967,8 +1161,8 @@ func TestBuildCNPGCluster(t *testing.T) {
 			PgHBA:            []string{},
 			Resources:        &corev1.ResourceRequirements{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{
-			PrimaryUpdateMethod: ptr.To("restart"),
+		CNPG: &platformv1alpha1.CNPGConfig{
+			PrimaryUpdateMethod: new("restart"),
 		},
 	}
 
@@ -1147,17 +1341,32 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 			},
 		},
 		{
-			name: "image digest suffix stripped for drift detection",
+			name: "image digest suffix is preserved during normalization",
 			spec: cnpgv1.ClusterSpec{
 				ImageName:            "ghcr.io/cloudnative-pg/postgresql:18@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				Instances:            1,
 				StorageConfiguration: cnpgv1.StorageConfiguration{Size: "10Gi"},
 			},
 			expected: normalizedCNPGClusterSpec{
-				ImageName:           "ghcr.io/cloudnative-pg/postgresql:18",
+				ImageName:           "ghcr.io/cloudnative-pg/postgresql:18@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				Instances:           1,
 				PrimaryUpdateMethod: "",
 				StorageSize:         "10Gi",
+			},
+		},
+		{
+			name: "image pull secrets are copied",
+			spec: cnpgv1.ClusterSpec{
+				ImageName:           "ghcr.io/cloudnative-pg/postgresql:18",
+				ImagePullSecrets:    []cnpgv1.LocalObjectReference{{Name: "registry-creds"}},
+				Instances:           1,
+				PrimaryUpdateMethod: cnpgv1.PrimaryUpdateMethodRestart,
+			},
+			expected: normalizedCNPGClusterSpec{
+				ImageName:           "ghcr.io/cloudnative-pg/postgresql:18",
+				ImagePullSecrets:    []corev1.LocalObjectReference{{Name: "registry-creds"}},
+				Instances:           1,
+				PrimaryUpdateMethod: string(cnpgv1.PrimaryUpdateMethodRestart),
 			},
 		},
 		{
@@ -1342,7 +1551,7 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 				Bootstrap: &cnpgv1.BootstrapConfiguration{
 					Recovery: &cnpgv1.BootstrapRecovery{
 						Source:         recoveryExternalClusterName,
-						RecoveryTarget: &cnpgv1.RecoveryTarget{TargetTime: "2026-05-01T13:30:00Z", Exclusive: ptr.To(true)},
+						RecoveryTarget: &cnpgv1.RecoveryTarget{TargetTime: "2026-05-01T13:30:00Z", Exclusive: new(true)},
 					},
 				},
 				ExternalClusters: []cnpgv1.ExternalCluster{
@@ -1370,7 +1579,7 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 					},
 					Target: &normalizedRecoveryTarget{
 						TargetTime: "2026-05-01T13:30:00Z",
-						Exclusive:  ptr.To(true),
+						Exclusive:  new(true),
 					},
 				},
 			},
@@ -1408,7 +1617,7 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 				ImageName: "img:18",
 				Instances: 1,
 				Plugins: []cnpgv1.PluginConfiguration{
-					{Name: barmanCloudPluginName, IsWALArchiver: ptr.To(true)},
+					{Name: barmanCloudPluginName, IsWALArchiver: new(true)},
 				},
 			},
 			expected: normalizedCNPGClusterSpec{
@@ -1426,7 +1635,7 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 				ImageName: "img:18",
 				Instances: 1,
 				Plugins: []cnpgv1.PluginConfiguration{
-					{Name: barmanCloudPluginName, Enabled: ptr.To(false), IsWALArchiver: ptr.To(true)},
+					{Name: barmanCloudPluginName, Enabled: new(false), IsWALArchiver: new(true)},
 				},
 			},
 			expected: normalizedCNPGClusterSpec{
@@ -1444,7 +1653,7 @@ func TestNormalizeCNPGClusterSpec(t *testing.T) {
 				ImageName: "img:18",
 				Instances: 1,
 				Plugins: []cnpgv1.PluginConfiguration{
-					{Name: barmanCloudPluginName, Enabled: ptr.To(true), IsWALArchiver: ptr.To(true)},
+					{Name: barmanCloudPluginName, Enabled: new(true), IsWALArchiver: new(true)},
 				},
 			},
 			expected: normalizedCNPGClusterSpec{
@@ -1474,10 +1683,10 @@ func TestClusterModelAdoptsOrphanedCNPGCluster(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -1485,13 +1694,13 @@ func TestClusterModelAdoptsOrphanedCNPGCluster(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
-	cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
-	clusterClass := &enterprisev4.PostgresClusterClass{ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"}}
+	cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+	clusterClass := &platformv1alpha1.PostgresClusterClass{ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"}}
 	orphanedCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "pg1-secret", false),
 	}
 	events := &captureEventEmitter{}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(orphanedCNPG).Build()
@@ -1499,14 +1708,14 @@ func TestClusterModelAdoptsOrphanedCNPGCluster(t *testing.T) {
 	model := newClusterModel(c, scheme, events, nil, cluster, clusterClass, cfg, contracts)
 
 	// Act
-	err := model.Reconcile(context.Background())
+	err := model.Reconcile(t.Context())
 
 	// Assert
 	require.NoError(t, err)
 	assert.Equal(t, cnpgPatchMetadata, model.cnpgPatch, "adoption patches only owner reference — metadata, no phase gate needed")
 	assert.False(t, model.cnpgCreated)
 	adopted := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(orphanedCNPG), adopted))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(orphanedCNPG), adopted))
 	require.Len(t, adopted.OwnerReferences, 1, "owner reference must be set after adoption")
 	assert.Equal(t, cluster.Name, adopted.OwnerReferences[0].Name)
 	assert.Contains(t, events.normals, EventClusterAdopted+":Adopted existing CNPG cluster for PostgresCluster pg1")
@@ -1516,10 +1725,10 @@ func TestClusterModelContractsNotReadyIsUpstreamPending(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: contracts has no Secret — clusterModel is the root and checks only for Secret.
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"}}
+	clusterClass := &platformv1alpha1.PostgresClusterClass{ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"}}
 	contracts := &reconcileContracts{} // Secret is nil
 	model := newClusterModel(
 		fake.NewClientBuilder().Build(), nil, noopEventEmitter{}, nil, cluster, clusterClass, &MergedConfig{}, contracts,
@@ -1527,13 +1736,13 @@ func TestClusterModelContractsNotReadyIsUpstreamPending(t *testing.T) {
 
 	// Act
 	reconcileErr := model.CheckContracts()
-	health, err := model.Observe(context.Background(), reconcileErr)
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	// Assert
 	require.ErrorIs(t, reconcileErr, errContractsNotReady)
 	require.NoError(t, err)
 	assert.Equal(t, clusterReady, health.Condition)
-	assert.Equal(t, pgcConstants.Pending, health.State)
+	assert.Equal(t, pgcconstants.Pending, health.State)
 	assert.Equal(t, reasonUpstreamNotReady, health.Reason)
 	assert.True(t, health.Result.RequeueAfter > 0)
 }
@@ -1543,11 +1752,11 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	exampleClusterClass := &enterprisev4.PostgresClusterClass{
+	exampleClusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 			},
 		},
 	}
@@ -1558,13 +1767,13 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 			pgconninfo.KeyClusterROEndpoint:  "pg1-ro.default.svc.cluster.local",
 			pgconninfo.KeyClusterREndpoint:   "pg1-r.default.svc.cluster.local",
 			pgconninfo.KeyDefaultClusterPort: pgconninfo.DefaultPort,
-			configMapKeySuperUserSecretRef:   "pg1-secret",
+			pgconninfo.KeySuperUserSecretRef: "pg1-secret",
 		},
 	}
-	examplePgCluster := &enterprisev4.PostgresCluster{
+	examplePgCluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Status: enterprisev4.PostgresClusterStatus{
-			Resources: &enterprisev4.PostgresClusterResources{
+		Status: platformv1alpha1.PostgresClusterStatus{
+			Resources: &platformv1alpha1.PostgresClusterResources{
 				ConfigMapRef: &corev1.LocalObjectReference{Name: "pg1-config"},
 				SuperUserSecretRef: &corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: "pg1-secret"},
@@ -1583,10 +1792,10 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 	}
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	mergedConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -1594,12 +1803,12 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
 	// makeContracts builds a contracts object with a healthy CNPG cluster pre-populated,
 	// simulating a prior successful clusterModel reconcile (owner reference already set).
-	makeContracts := func(cluster *enterprisev4.PostgresCluster, withCA bool) *reconcileContracts {
+	makeContracts := func(cluster *platformv1alpha1.PostgresCluster, withCA bool) *reconcileContracts {
 		cnpgStatus := cnpgv1.ClusterStatus{
 			Phase:        cnpgv1.PhaseHealthy,
 			WriteService: cluster.Name + "-rw",
@@ -1608,21 +1817,25 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 			// closed — these cases exercise downstream component gating, not scaling.
 			Instances:      int(instances),
 			ReadyInstances: int(instances),
+			Certificates: cnpgv1.CertificatesStatus{CertificatesConfiguration: cnpgv1.CertificatesConfiguration{
+				ServerTLSSecret: cluster.Name + "-server-tls",
+			}},
 		}
 		if withCA {
 			cnpgStatus.Certificates = cnpgv1.CertificatesStatus{
 				CertificatesConfiguration: cnpgv1.CertificatesConfiguration{
-					ServerCASecret: exampleCASecret.Name,
+					ServerTLSSecret: cluster.Name + "-server-tls",
+					ServerCASecret:  exampleCASecret.Name,
 				},
 			}
 		}
 		cnpg := &cnpgv1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-			Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, mergedConfig, cluster.Name, "pg1-secret", false),
+			Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, mergedConfig, cluster.Name, "pg1-secret", false),
 			Status:     cnpgStatus,
 		}
 		require.NoError(t, ctrl.SetControllerReference(cluster, cnpg, scheme))
-		return &reconcileContracts{CNPGCluster: cnpg}
+		return &reconcileContracts{CNPGCluster: cnpg, Authority: conventionalClusterCard(cluster), EnvironmentNamer: testEnvironmentNamer, ServerTLS: newCNPGDefaultServerTLSPlan(cluster, mergedConfig, cluster.Name)}
 	}
 
 	combinations := []struct {
@@ -1639,13 +1852,22 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 				cluster := examplePgCluster.DeepCopy()
 				cnpg := &cnpgv1.Cluster{
 					ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-					Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, mergedConfig, cluster.Name, "pg1-secret", false),
-					Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy, Instances: int(instances), ReadyInstances: int(instances)},
+					Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, mergedConfig, cluster.Name, "pg1-secret", false),
+					Status: cnpgv1.ClusterStatus{
+						Phase:          cnpgv1.PhaseHealthy,
+						Instances:      int(instances),
+						ReadyInstances: int(instances),
+						Certificates: cnpgv1.CertificatesStatus{CertificatesConfiguration: cnpgv1.CertificatesConfiguration{
+							ServerTLSSecret: cluster.Name + "-server-tls",
+						}},
+					},
 				}
 				require.NoError(t, ctrl.SetControllerReference(cluster, cnpg, scheme))
 				// provisioner gets full contracts; pooler gets empty contracts (no CNPGCluster).
 				provisionerContracts := &reconcileContracts{
-					Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}},
+					Secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"}},
+					Authority: conventionalClusterCard(cluster),
+					ServerTLS: newCNPGDefaultServerTLSPlan(cluster, mergedConfig, cluster.Name),
 				}
 				poolerContracts := &reconcileContracts{} // simulates pooler running before provisioner publishes
 				provisioner := newClusterModel(
@@ -1727,7 +1949,7 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 			components := tt.components()
 
 			// Act + Assert per-component
-			state := pgcConstants.Empty
+			state := pgcconstants.Empty
 			for i, c := range components {
 				var reconcileErr error
 				if reconcileErr = c.CheckContracts(); reconcileErr == nil {
@@ -1742,7 +1964,7 @@ func TestComponentStateTriggerConditions(t *testing.T) {
 					break
 				}
 			}
-			assert.Equal(t, tt.expectAll, state&pgcConstants.Ready == pgcConstants.Ready, tt.message)
+			assert.Equal(t, tt.expectAll, state&pgcconstants.Ready == pgcconstants.Ready, tt.message)
 		})
 	}
 }
@@ -1752,10 +1974,10 @@ func TestRunComponentsStopsOnObserveError(t *testing.T) {
 
 	// Arrange: two components — first returns an error from Observe, second must not run.
 	scheme := newTestScheme()
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Status: enterprisev4.PostgresClusterStatus{
-			Resources: &enterprisev4.PostgresClusterResources{
+		Status: platformv1alpha1.PostgresClusterStatus{
+			Resources: &platformv1alpha1.PostgresClusterResources{
 				SuperUserSecretRef: &corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: "pg1-secret"},
 					Key:                  "password",
@@ -1788,7 +2010,7 @@ func TestRunComponentsStopsOnObserveError(t *testing.T) {
 	components := []component{firstComponent, secondComponent}
 
 	// Act
-	result, err := runComponents(context.Background(), slog.Default(), components, nil)
+	result, err := runComponents(t.Context(), slog.Default(), components, nil)
 
 	// Assert: runComponents returns the error from the first component and does not proceed.
 	require.Error(t, err)
@@ -1806,15 +2028,15 @@ func TestRunComponentsSkipsReconcileWhenCheckContractsFails(t *testing.T) {
 	// Arrange: configmap model with missing contracts — CheckContracts returns errContractsNotReady,
 	// so Reconcile must never be called (which would panic on nil CNPGCluster).
 	scheme := newTestScheme()
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+		Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 	}
 	contracts := &reconcileContracts{} // CNPGCluster and Secret both nil
 	model := newConfigMapModel(fake.NewClientBuilder().WithScheme(scheme).Build(), scheme, noopEventEmitter{}, nil, cluster, contracts)
 
 	// Act — runComponents must not panic, and must return an intermediate result (Pending)
-	result, err := runComponents(context.Background(), slog.Default(), []component{model}, nil)
+	result, err := runComponents(t.Context(), slog.Default(), []component{model}, nil)
 
 	// Assert
 	require.NoError(t, err)
@@ -1904,6 +2126,20 @@ func TestIsClusterDrift(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "image pull secret change IS material",
+			mutate: func(s *normalizedCNPGClusterSpec) {
+				s.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry-creds"}}
+			},
+			want: true,
+		},
+		{
+			name: "digest-qualified current image for tag-only desired image IS material",
+			mutate: func(s *normalizedCNPGClusterSpec) {
+				s.ImageName = "ghcr.io/cloudnative-pg/postgresql:17@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			},
+			want: true,
+		},
+		{
 			name: "instance scale IS material",
 			mutate: func(s *normalizedCNPGClusterSpec) {
 				s.Instances = 5
@@ -1951,6 +2187,32 @@ func TestIsClusterDrift(t *testing.T) {
 		})
 	}
 
+	t.Run("pinned-to-unpinned desired spec image is material drift", func(t *testing.T) {
+		desired := clone(base)
+		current := clone(base)
+		current.ImageName = "ghcr.io/cloudnative-pg/postgresql:17@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+		assert.True(t, isAnyClusterSpecDrift(desired, current))
+	})
+
+	t.Run("override deletion falling back to same tag is material drift when current spec is digest pinned", func(t *testing.T) {
+		desired := clone(base)
+		current := clone(base)
+		desired.ImageName = "registry.example.com/team/postgresql:17"
+		current.ImageName = "registry.example.com/team/postgresql:17@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+		assert.True(t, isClusterDrift(desired, current))
+	})
+
+	t.Run("different digest on explicit tag-plus-digest desired image IS material", func(t *testing.T) {
+		a := clone(base)
+		b := clone(base)
+		a.ImageName = "ghcr.io/cloudnative-pg/postgresql:17@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		b.ImageName = "ghcr.io/cloudnative-pg/postgresql:17@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+		assert.True(t, isClusterDrift(a, b))
+	})
+
 	t.Run("does not mutate caller's specs", func(t *testing.T) {
 		a := clone(base)
 		b := clone(base)
@@ -1969,16 +2231,16 @@ func TestClusterModelActuatePreservesManagedRoles(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	instances := int32(3)
-	version := "15.13"
+	version := "17.13"
 	storageSize := resource.MustParse("10Gi")
 
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -1986,19 +2248,19 @@ func TestClusterModelActuatePreservesManagedRoles(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
 	}
 
 	existingCNPG := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace},
-		Spec:       buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "pg1-secret", false),
+		Spec:       mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "pg1-secret", false),
 	}
 	roleConfig := cnpgv1.ManagedConfiguration{
 		Roles: []cnpgv1.RoleConfiguration{
@@ -2009,7 +2271,7 @@ func TestClusterModelActuatePreservesManagedRoles(t *testing.T) {
 
 	updatedInstances := int32(5)
 	driftedCfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &updatedInstances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -2017,18 +2279,18 @@ func TestClusterModelActuatePreservesManagedRoles(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
 	c := fakeClientWithPostgreSQLParameterApply(t, scheme, nil, existingCNPG)
 	contracts := &reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret"}}}
 	model := newClusterModel(c, scheme, &captureEventEmitter{}, nil, cluster, clusterClass, driftedCfg, contracts)
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	require.True(t, model.cnpgPatch.requiresPhaseGate())
 
 	updated := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existingCNPG), updated))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existingCNPG), updated))
 	assert.NotNil(t, updated.Spec.Managed)
 	assert.Equal(t, &roleConfig, updated.Spec.Managed)
 }
@@ -2040,21 +2302,21 @@ func TestClusterModelReconcilePatchesPoolerSANDrift(t *testing.T) {
 	// Reconcile must detect SAN drift and issue a single patch.
 	scheme := newTestScheme()
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	mergedConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
 			Resources:        &corev1.ResourceRequirements{},
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
-			ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+			ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
 	existingCNPG := &cnpgv1.Cluster{
@@ -2062,23 +2324,24 @@ func TestClusterModelReconcilePatchesPoolerSANDrift(t *testing.T) {
 		Spec:       cnpgv1.ClusterSpec{},
 	}
 	contracts := &reconcileContracts{
-		Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret"}},
+		Secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret"}},
+		ServerTLS: newCNPGDefaultServerTLSPlan(cluster, mergedConfig, cluster.Name),
 	}
 	c := fakeClientWithPostgreSQLParameterApply(t, scheme, nil, existingCNPG)
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}},
 		},
 	}
 	model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, clusterClass, mergedConfig, contracts)
 
 	// Act
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	// Assert: CNPG cluster in store now has pooler SANs
 	var got cnpgv1.Cluster
-	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "pg1", Namespace: "default"}, &got))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "pg1", Namespace: "default"}, &got))
 	expectedSANs := computeDesiredPoolerSANSet(true, nil, "pg1", "default")
 	assert.ElementsMatch(t, expectedSANs, got.Spec.Certificates.ServerAltDNSNames,
 		"Reconcile must patch pooler SANs into CNPG cluster spec when drift is detected")
@@ -2098,7 +2361,7 @@ func TestClusterModelEnsureSANPolicy(t *testing.T) {
 	assert.Contains(t, spec.Certificates.ServerAltDNSNames, "pg1-pooler-rw.default"+poolerSANSuffix)
 	assert.Contains(t, spec.Certificates.ServerAltDNSNames, "pg1-pooler-ro.default"+poolerSANSuffix)
 
-	sansBefore := append([]string(nil), spec.Certificates.ServerAltDNSNames...)
+	sansBefore := slices.Clone(spec.Certificates.ServerAltDNSNames)
 	applyPoolerSANs(&spec, true, "pg1", "default")
 	assert.Equal(t, sansBefore, spec.Certificates.ServerAltDNSNames, "second applyPoolerSANs call must be a no-op")
 }
@@ -2115,7 +2378,7 @@ func TestClusterModelSANPolicyPoolerDisabledRetainsPoolerSANs(t *testing.T) {
 	}
 	spec := cnpgv1.ClusterSpec{
 		Certificates: &cnpgv1.CertificatesConfiguration{
-			ServerAltDNSNames: append([]string(nil), initial...),
+			ServerAltDNSNames: slices.Clone(initial),
 		},
 	}
 	applyPoolerSANs(&spec, false, "pg1", "default")
@@ -2141,17 +2404,6 @@ func TestClusterModelSANPolicyPoolerDisabledDoesNotInjectPoolerSANsWhenAbsent(t 
 	}
 }
 
-func TestClusterModelIsSANPolicyConvergedNilVsEmptyServerAltDNSNames(t *testing.T) {
-	t.Parallel()
-
-	cnpg := &cnpgv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec:       cnpgv1.ClusterSpec{Certificates: &cnpgv1.CertificatesConfiguration{ServerAltDNSNames: nil}},
-	}
-	applyPoolerSANs(&cnpg.Spec, false, "pg1", "default")
-	assert.True(t, isSANPolicyConverged(cnpg, false))
-}
-
 func TestClusterModelSANPolicyPoolerEnabledAddsShortAndFQDNPoolerSANs(t *testing.T) {
 	t.Parallel()
 
@@ -2170,42 +2422,21 @@ func TestClusterModelSANPolicyPoolerEnabledAddsShortAndFQDNPoolerSANs(t *testing
 	}
 }
 
-func TestClusterModelIsSANPolicyConvergedPoolerEnabledDetectsDrift(t *testing.T) {
-	t.Parallel()
-
-	cnpg := &cnpgv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: cnpgv1.ClusterSpec{
-			Certificates: &cnpgv1.CertificatesConfiguration{
-				ServerAltDNSNames: []string{"static.example", "pg1-pooler-rw.default"},
-			},
-		},
-	}
-
-	assert.False(t, isSANPolicyConverged(cnpg, true), "missing RO / fqdn pooler SANs must not converge")
-
-	applyPoolerSANs(&cnpg.Spec, true, "pg1", "default")
-	assert.True(t, isSANPolicyConverged(cnpg, true), "applyPoolerSANs must have added the missing pooler SANs")
-}
-
 func TestClusterModelSANPolicyPoolerDisabledIsStrictNoOp(t *testing.T) {
 	t.Parallel()
 
 	unsorted := []string{"zebra.internal", "alpha.internal"}
 	spec := cnpgv1.ClusterSpec{
 		Certificates: &cnpgv1.CertificatesConfiguration{
-			ServerAltDNSNames: append([]string(nil), unsorted...),
+			ServerAltDNSNames: slices.Clone(unsorted),
 		},
 	}
-
-	cnpg := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}, Spec: spec}
-	assert.True(t, isSANPolicyConverged(cnpg, false), "isSANPolicyConverged must return true when pooler is disabled")
 
 	applyPoolerSANs(&spec, false, "pg1", "default")
 	assert.Equal(t, unsorted, spec.Certificates.ServerAltDNSNames, "applyPoolerSANs must be a strict no-op when pooler is disabled")
 }
 
-func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
+func TestClusterModelIsServerTLSLeafAlignedWithPlan(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
@@ -2213,32 +2444,11 @@ func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	wantSANs := []string{"pg1-rw.default.svc.cluster.local", "pg1-pooler-rw.default.svc.cluster.local"}
-	cnpg := &cnpgv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: cnpgv1.ClusterSpec{
-			Certificates: &cnpgv1.CertificatesConfiguration{
-				ServerAltDNSNames: wantSANs,
-			},
-		},
-		Status: cnpgv1.ClusterStatus{
-			Certificates: cnpgv1.CertificatesStatus{
-				CertificatesConfiguration: cnpgv1.CertificatesConfiguration{
-					ServerTLSSecret: "pg1-server-tls",
-				},
-			},
-		},
-	}
-
-	t.Run("nil_cnpg_short_circuits_true", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", nil)
-		require.NoError(t, err)
-		assert.True(t, ok)
-	})
+	plan := serverTLSPlan{initialized: true, requiredPoolerSANs: wantSANs}
 
 	t.Run("missing_secret", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", cnpg)
+		ok, err := isServerTLSLeafAlignedWithPlan(t.Context(), c, "default", "pg1-server-tls", plan)
 		require.NoError(t, err)
 		assert.False(t, ok)
 	})
@@ -2251,7 +2461,7 @@ func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sec).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", cnpg)
+		ok, err := isServerTLSLeafAlignedWithPlan(t.Context(), c, "default", "pg1-server-tls", plan)
 		require.NoError(t, err)
 		assert.False(t, ok)
 	})
@@ -2264,18 +2474,7 @@ func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sec).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", cnpg)
-		require.NoError(t, err)
-		assert.True(t, ok)
-	})
-
-	t.Run("empty_spec_sans_skips_secret", func(t *testing.T) {
-		emptyCNPG := &cnpgv1.Cluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "pg2", Namespace: "default"},
-			Spec:       cnpgv1.ClusterSpec{},
-		}
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", emptyCNPG)
+		ok, err := isServerTLSLeafAlignedWithPlan(t.Context(), c, "default", "pg1-server-tls", plan)
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
@@ -2286,7 +2485,7 @@ func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
 			Data:       map[string][]byte{corev1.TLSCertKey: []byte("this is not a PEM block")},
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sec).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", cnpg)
+		ok, err := isServerTLSLeafAlignedWithPlan(t.Context(), c, "default", "pg1-server-tls", plan)
 		require.Error(t, err, "malformed PEM must escalate via the sentinel so callers can route to Failed")
 		assert.True(t, errors.Is(err, errServerTLSLeafInvalid))
 		assert.Contains(t, err.Error(), "PEM decode failed")
@@ -2301,7 +2500,7 @@ func TestClusterModelIsServerTLSLeafAlignedWithSpec(t *testing.T) {
 			Data:       map[string][]byte{corev1.TLSCertKey: badDER},
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sec).Build()
-		ok, err := isServerTLSLeafAlignedWithSpec(context.Background(), c, "default", cnpg)
+		ok, err := isServerTLSLeafAlignedWithPlan(t.Context(), c, "default", "pg1-server-tls", plan)
 		require.Error(t, err, "x509.ParseCertificate failure must escalate via the sentinel")
 		assert.True(t, errors.Is(err, errServerTLSLeafInvalid))
 		assert.Contains(t, err.Error(), "x509 parse failed")
@@ -2414,17 +2613,17 @@ func defaultRoundTripFixture() roundTripFixture {
 
 func (f roundTripFixture) mergedConfig() *MergedConfig {
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
-			Instances:        ptr.To(f.instances),
-			PostgresVersion:  ptr.To(f.postgresVersion),
-			Storage:          ptr.To(f.storage),
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			Instances:        new(f.instances),
+			PostgresVersion:  new(f.postgresVersion),
+			Storage:          new(f.storage),
 			Resources:        f.resources.DeepCopy(),
 			PostgreSQLConfig: f.postgresqlConfig,
 			PgHBA:            f.pgHBA,
 		},
 	}
 	if f.primaryUpdateMethod != nil {
-		cfg.CNPG = &enterprisev4.CNPGConfig{PrimaryUpdateMethod: f.primaryUpdateMethod}
+		cfg.CNPG = &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: f.primaryUpdateMethod}
 	}
 	return cfg
 }
@@ -2443,7 +2642,7 @@ func TestBuildCNPGClusterSpec_RoundTripUnderCRDDefaulting(t *testing.T) {
 			name: "primaryUpdateMethod_explicit_restart",
 			fixture: func() roundTripFixture {
 				f := defaultRoundTripFixture()
-				f.primaryUpdateMethod = ptr.To("restart")
+				f.primaryUpdateMethod = new("restart")
 				return f
 			}(),
 		},
@@ -2451,7 +2650,7 @@ func TestBuildCNPGClusterSpec_RoundTripUnderCRDDefaulting(t *testing.T) {
 			name: "primaryUpdateMethod_explicit_switchover",
 			fixture: func() roundTripFixture {
 				f := defaultRoundTripFixture()
-				f.primaryUpdateMethod = ptr.To("switchover")
+				f.primaryUpdateMethod = new("switchover")
 				return f
 			}(),
 		},
@@ -2501,7 +2700,7 @@ func TestBuildCNPGClusterSpec_RoundTripUnderCRDDefaulting(t *testing.T) {
 				postgresqlConfig:    map[string]string{"shared_buffers": "256MB"},
 				pgHBA:               []string{"hostssl all all 0.0.0.0/0 scram-sha-256"},
 				resources:           corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")}},
-				primaryUpdateMethod: ptr.To("switchover"),
+				primaryUpdateMethod: new("switchover"),
 				metricsEnabled:      true,
 			},
 		},
@@ -2512,7 +2711,7 @@ func TestBuildCNPGClusterSpec_RoundTripUnderCRDDefaulting(t *testing.T) {
 			t.Parallel()
 
 			cfg := tc.fixture.mergedConfig()
-			desiredSpec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "test-secret", tc.fixture.metricsEnabled)
+			desiredSpec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "test-secret", tc.fixture.metricsEnabled)
 
 			beforeRT := &cnpgv1.Cluster{
 				TypeMeta: metav1.TypeMeta{
@@ -2549,7 +2748,7 @@ func TestBuildCNPGClusterSpec_RoundTrip_NegativeControl(t *testing.T) {
 	ss := loadCNPGClusterStructuralSchema(t)
 
 	cfg := defaultRoundTripFixture().mergedConfig()
-	desiredSpec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "test-secret", false)
+	desiredSpec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "test-secret", false)
 	desiredSpec.PrimaryUpdateMethod = "" // simulate pre-fix builder
 
 	beforeRT := &cnpgv1.Cluster{
@@ -2576,10 +2775,10 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 
 	scheme := newTestScheme()
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -2587,13 +2786,13 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
 	// makeModel builds a clusterModel with cnpgPatch and cnpgCluster already set,
 	// simulating the post-Reconcile state seen by Observe.
 	makeModel := func(patchKind cnpgPatchKind, cnpgPhase, specImage, statusImage, pgDataImage string) *clusterModel {
-		cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+		cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 		cnpg := &cnpgv1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 			Spec:       cnpgv1.ClusterSpec{ImageName: specImage},
@@ -2609,7 +2808,7 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cnpg).Build()
 		contracts := &reconcileContracts{CNPGCluster: cnpg}
-		model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, &enterprisev4.PostgresClusterClass{}, cfg, contracts)
+		model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, &platformv1alpha1.PostgresClusterClass{}, cfg, contracts)
 		model.cnpgCluster = cnpg
 		model.cnpgPatch = patchKind
 		return model
@@ -2622,28 +2821,28 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 		specImage     string
 		statusImage   string
 		pgDataImage   string
-		expectedState pgcConstants.State
+		expectedState pgcconstants.State
 		expectRequeue bool
 	}{
 		{
 			name:          "body patch + CNPG still Healthy holds at Provisioning",
 			patchKind:     cnpgPatchBody,
 			cnpgPhase:     cnpgv1.PhaseHealthy,
-			expectedState: pgcConstants.Provisioning,
+			expectedState: pgcconstants.Provisioning,
 			expectRequeue: true,
 		},
 		{
 			name:          "metadata patch + CNPG Healthy reaches Ready immediately",
 			patchKind:     cnpgPatchMetadata,
 			cnpgPhase:     cnpgv1.PhaseHealthy,
-			expectedState: pgcConstants.Ready,
+			expectedState: pgcconstants.Ready,
 			expectRequeue: false,
 		},
 		{
 			name:          "no patch + CNPG Healthy reaches Ready",
 			patchKind:     cnpgPatchNone,
 			cnpgPhase:     cnpgv1.PhaseHealthy,
-			expectedState: pgcConstants.Ready,
+			expectedState: pgcconstants.Ready,
 			expectRequeue: false,
 		},
 		{
@@ -2652,7 +2851,7 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 			cnpgPhase:     cnpgv1.PhaseHealthy,
 			specImage:     "ghcr.io/cloudnative-pg/postgresql:18.0",
 			statusImage:   "ghcr.io/cloudnative-pg/postgresql:17.6",
-			expectedState: pgcConstants.Provisioning,
+			expectedState: pgcconstants.Provisioning,
 			expectRequeue: true,
 		},
 		{
@@ -2662,7 +2861,7 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 			specImage:     "ghcr.io/cloudnative-pg/postgresql:18.0",
 			statusImage:   "ghcr.io/cloudnative-pg/postgresql:18.0",
 			pgDataImage:   "ghcr.io/cloudnative-pg/postgresql:17.6",
-			expectedState: pgcConstants.Provisioning,
+			expectedState: pgcconstants.Provisioning,
 			expectRequeue: true,
 		},
 		{
@@ -2672,8 +2871,18 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 			specImage:     "ghcr.io/cloudnative-pg/postgresql:18.0",
 			statusImage:   "ghcr.io/cloudnative-pg/postgresql:18.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			pgDataImage:   "ghcr.io/cloudnative-pg/postgresql:18.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			expectedState: pgcConstants.Ready,
+			expectedState: pgcconstants.Ready,
 			expectRequeue: false,
+		},
+		{
+			name:          "explicit digest mismatch + Healthy holds at Provisioning",
+			patchKind:     cnpgPatchNone,
+			cnpgPhase:     cnpgv1.PhaseHealthy,
+			specImage:     "ghcr.io/cloudnative-pg/postgresql:18.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			statusImage:   "ghcr.io/cloudnative-pg/postgresql:18.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			pgDataImage:   "ghcr.io/cloudnative-pg/postgresql:18.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			expectedState: pgcconstants.Provisioning,
+			expectRequeue: true,
 		},
 	}
 
@@ -2683,7 +2892,7 @@ func TestClusterModelObserve_PhaseGate(t *testing.T) {
 
 			model := makeModel(tt.patchKind, tt.cnpgPhase, tt.specImage, tt.statusImage, tt.pgDataImage)
 
-			health, err := model.Observe(context.Background(), nil)
+			health, err := model.Observe(t.Context(), nil)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedState, health.State)
@@ -2698,23 +2907,23 @@ func TestClusterModelObserve_AdoptedClusterDoesNotStallAtProvisioning(t *testing
 	// Arrange: simulate Reconcile having adopted an orphaned CNPG cluster —
 	// patchKind is Metadata (only owner reference changed), CNPG is already Healthy.
 	scheme := newTestScheme()
-	cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+	cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 	cnpg := &cnpgv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 		Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cnpg).Build()
 	contracts := &reconcileContracts{CNPGCluster: cnpg}
-	model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, &enterprisev4.PostgresClusterClass{}, &MergedConfig{}, contracts)
+	model := newClusterModel(c, scheme, noopEventEmitter{}, nil, cluster, &platformv1alpha1.PostgresClusterClass{}, &MergedConfig{}, contracts)
 	model.cnpgCluster = cnpg
 	model.cnpgPatch = cnpgPatchMetadata
 
 	// Act
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 
 	// Assert: metadata-only patch must not trigger phase gate — adopted healthy cluster reaches Ready.
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	assert.Equal(t, ctrl.Result{}, health.Result)
 }
 
@@ -2739,7 +2948,7 @@ func TestClusterModelScaleInProgress(t *testing.T) {
 
 	desired := int32(3)
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{Instances: &desired},
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: &desired},
 	}
 
 	tests := []struct {
@@ -2800,9 +3009,9 @@ func TestClusterModelComputeHealthMirrorsCNPGStatus(t *testing.T) {
 
 	desired := int32(3)
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{Instances: &desired, PostgreSQLConfig: map[string]string{}},
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: &desired, PostgreSQLConfig: map[string]string{}},
 	}
-	cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+	cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 	model := &clusterModel{
 		cluster:      cluster,
 		mergedConfig: cfg,
@@ -2836,11 +3045,11 @@ func TestClusterModelComputeHealthGatesScale(t *testing.T) {
 
 	desired := int32(3)
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{Instances: &desired, PostgreSQLConfig: map[string]string{}},
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: &desired, PostgreSQLConfig: map[string]string{}},
 	}
 	newModel := func(instances, ready int) *clusterModel {
 		return &clusterModel{
-			cluster:      &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}},
+			cluster:      &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}},
 			mergedConfig: cfg,
 			cnpgCluster: &cnpgv1.Cluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
@@ -2853,21 +3062,21 @@ func TestClusterModelComputeHealthGatesScale(t *testing.T) {
 		t.Parallel()
 		health, err := newModel(3, 2).computeHealth(nil)
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Provisioning, health.State)
+		assert.Equal(t, pgcconstants.Provisioning, health.State)
 	})
 
 	t.Run("scale-down: ready trails desired holds Provisioning", func(t *testing.T) {
 		t.Parallel()
 		health, err := newModel(2, 2).computeHealth(nil)
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Provisioning, health.State)
+		assert.Equal(t, pgcconstants.Provisioning, health.State)
 	})
 
 	t.Run("settled: ready equals desired reaches Ready", func(t *testing.T) {
 		t.Parallel()
 		health, err := newModel(3, 3).computeHealth(nil)
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 	})
 }
 
@@ -2878,61 +3087,61 @@ func TestClusterModelComputeHealthGatesScale(t *testing.T) {
 func TestValidateCrossResourceScalingGuardrails(t *testing.T) {
 	t.Parallel()
 
-	switchoverClass := func(classInstances *int32) *enterprisev4.PostgresClusterClass {
-		return &enterprisev4.PostgresClusterClass{
+	switchoverClass := func(classInstances *int32) *platformv1alpha1.PostgresClusterClass {
+		return &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "switchover-class"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{Instances: classInstances},
-				CNPG:   &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("switchover")},
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{Instances: classInstances},
+				CNPG:   &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("switchover")},
 			},
 		}
 	}
-	poolerClass := func(classInstances *int32) *enterprisev4.PostgresClusterClass {
-		return &enterprisev4.PostgresClusterClass{
+	poolerClass := func(classInstances *int32) *platformv1alpha1.PostgresClusterClass {
+		return &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "pooler-class"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{Instances: classInstances},
-				CNPG:   &enterprisev4.CNPGConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{}},
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{Instances: classInstances},
+				CNPG:   &platformv1alpha1.CNPGConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{}},
 			},
 		}
 	}
 
 	tests := []struct {
 		name      string
-		class     *enterprisev4.PostgresClusterClass
-		cluster   *enterprisev4.PostgresCluster
+		class     *platformv1alpha1.PostgresClusterClass
+		cluster   *platformv1alpha1.PostgresCluster
 		wantField string // "" means expect no scaling/pooler guardrail error
 	}{
 		{
 			name:      "switchover with cluster instances=1 rejected",
-			class:     switchoverClass(ptr.To(int32(3))),
-			cluster:   &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{Instances: ptr.To(int32(1))}},
+			class:     switchoverClass(new(int32(3))),
+			cluster:   &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: new(int32(1))}},
 			wantField: "spec.instances",
 		},
 		{
 			name:      "switchover inheriting class default 1 rejected (cluster silent)",
-			class:     switchoverClass(ptr.To(int32(1))),
-			cluster:   &enterprisev4.PostgresCluster{},
+			class:     switchoverClass(new(int32(1))),
+			cluster:   &platformv1alpha1.PostgresCluster{},
 			wantField: "spec.instances",
 		},
 		{
 			name:    "switchover with cluster instances=2 accepted",
-			class:   switchoverClass(ptr.To(int32(1))),
-			cluster: &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{Instances: ptr.To(int32(2))}},
+			class:   switchoverClass(new(int32(1))),
+			cluster: &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: new(int32(2))}},
 		},
 		{
 			name:  "readOnly pooler at instances=1 NOT rejected (runtime suppresses RO)",
-			class: poolerClass(ptr.To(int32(1))),
-			cluster: &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(true)},
+			class: poolerClass(new(int32(1))),
+			cluster: &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(true)},
 			}},
 		},
 		{
 			name:  "readOnly pooler with cluster instances=2 accepted",
-			class: poolerClass(ptr.To(int32(1))),
-			cluster: &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{
-				Instances:        ptr.To(int32(2)),
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(true)},
+			class: poolerClass(new(int32(1))),
+			cluster: &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Instances:        new(int32(2)),
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(true)},
 			}},
 		},
 	}

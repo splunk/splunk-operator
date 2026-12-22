@@ -22,17 +22,20 @@ Users need to deploy the latest CRDs manually. This is a [limitation](https://he
 
 ```
 git clone https://github.com/splunk/splunk-operator.git .
-git checkout release/3.2.0
+git checkout release/3.3.0
 make install
 ```
 
 OR
 
 ```
-kubectl apply -f https://github.com/splunk/splunk-operator/releases/download/3.2.0/splunk-operator-crds.yaml --server-side
+kubectl apply -f https://github.com/splunk/splunk-operator/releases/download/3.3.0/splunk-operator-crds.yaml --server-side
 ```
 
 Helm provides a long list of commands to manage your deployment, we'll be going over a few useful ones in the sections to come. You can learn more about supported commands [here](https://helm.sh/docs/helm/helm/).
+
+For opt-in shared PostgreSQL and KVService provisioning, required values and
+readiness checks, see [KVService through Helm](../operate/KVServiceHelm.md).
 
 ## Splunk Operator deployments
 
@@ -41,6 +44,118 @@ Installing the ```splunk/splunk-operator``` chart deploys the Splunk Operator wi
 ```
 helm show values splunk/splunk-operator
 ```
+
+### Prerequisite: cert-manager
+
+By default the chart requires [cert-manager](https://cert-manager.io/). It creates a cert-manager `Issuer` and `Certificate` for the operator's webhook serving certificate, and cert-manager injects that certificate's CA into the chart's `ValidatingWebhookConfiguration`s. Install cert-manager before the chart. If the cluster does not already run cert-manager, you can install it as a subchart with `--set cert-manager.enabled=true`; don't do this when cert-manager is already installed, because a second copy conflicts.
+
+To supply your own serving certificate instead of using cert-manager, create the certificate Secret, set `splunkOperator.webhook.useCertManager=false` and pass the CA that signed it with `--set-file splunkOperator.webhook.caBundle=ca.crt`. The chart then creates no `Issuer` or `Certificate` and writes the CA into its `ValidatingWebhookConfiguration`s; see [Option B: Use Your Own Certificates](../reference/ValidationWebhook.md#option-b-use-your-own-certificates), including how to rotate the CA.
+
+### Validation webhooks
+
+The chart creates a `<fullname>-webhook-service` Service that forwards port 443 to the operator's webhook server on port 9443. It renders up to two `ValidatingWebhookConfiguration`s pointing at that Service, both with `failurePolicy: Fail`:
+
+| `ValidatingWebhookConfiguration` | Rendered when | What it validates |
+|---|---|---|
+| `<fullname>-cross-version-field-protection[-<namespace>]` | The `CrossVersionFieldProtection` gate is on (the default) | Writes through an older served API version that would silently drop fields only the stored version can represent. It denies them. |
+| `<fullname>-validating-webhook-configuration[-<namespace>]` | The `ValidationWebhook` gate is on (off by default) | Writes to the operator's custom resources, checked against each resource's validation rules. |
+
+Set gates under `splunkOperator.featureGates`. The chart also honours a `FEATURE_GATES` or the deprecated `ENABLE_VALIDATION_WEBHOOK` entry in `extraEnvs`, with `splunkOperator.featureGates` taking precedence, in the same order the operator applies them. `AllAlpha` and `AllBeta` count as well: for example, `AllBeta: false` turns `CrossVersionFieldProtection` off, and removes its webhook configuration, unless that gate is also set by name. Either env var must use `value`, not `valueFrom`, because the chart reads it to decide what to render.
+
+`<fullname>` is `splunk-operator` unless you set `splunkOperator.nameOverride`. The resources, API versions and operations each webhook covers are listed in its rules; see `helm template` output or `kubectl get validatingwebhookconfiguration <name> -o yaml`.
+
+For namespace-mode installs (`splunkOperator.clusterWideAccess=false`), the chart appends the Helm release namespace to each webhook configuration name. Each configuration selects that namespace and points to the webhook Service for that install, so multiple namespace-mode releases can coexist and be managed independently. For cluster-wide installs, names have no namespace suffix. Cluster-wide installs with `splunkOperator.watchNamespaces` set only match the listed namespaces; otherwise they match every namespace. Kubernetes doesn't apply a `namespaceSelector` to cluster-scoped resources, so writes to any cluster-scoped resource in a webhook's rules are always sent to it, whatever the operator watches.
+
+In namespace mode, install into the operator namespace with `--namespace`.
+`namespaceOverride` must be empty or match that release namespace; a different
+value is rejected because the watch and admission scopes use the release namespace.
+
+#### Turning off cross-version field protection
+
+Set the gate to `false`:
+
+```
+helm upgrade --set splunkOperator.featureGates.CrossVersionFieldProtection=false <RELEASE_NAME> splunk/splunk-operator -n <RELEASE_NAMESPACE>
+```
+
+On Helm this also removes the `<fullname>-cross-version-field-protection` `ValidatingWebhookConfiguration`, so writes through older API versions keep working without the check. No manual cleanup is needed. To set more than one gate, set each one under `splunkOperator.featureGates`, for example in a ```new_values.yaml``` file:
+
+```
+splunkOperator:
+  featureGates:
+    CrossVersionFieldProtection: false
+    ValidationWebhook: true
+```
+
+Then pass the file to Helm:
+
+```
+helm upgrade -f new_values.yaml <RELEASE_NAME> splunk/splunk-operator -n <RELEASE_NAMESPACE>
+```
+
+### PostgreSQL backend controllers
+
+CNPG and Barman dependencies are **disabled by default**. Enable them with the
+alpha PostgreSQL controller gate:
+
+```yaml
+splunkOperator:
+  featureGates:
+    PostgresController: true
+cloudnative-pg: {enabled: true}
+plugin-barman-cloud: {enabled: true}
+```
+
+Pinned subcharts supply their tested image tags/digests; SOK overrides only public
+repositories/registries, including CNPG's bootstrap and Barman's sidecar. See
+[public artifacts](../postgresql/public-artifacts.md) for versions and verification.
+Install SOK CRDs and cert-manager first when enabling the bundle; Barman requires
+cert-manager even when SOK uses another webhook certificate mechanism.
+
+PostgreSQL RBAC follows the gate in both access modes. Bundling creates no databases or
+backup policy by itself. Enable [the shared PostgreSQL cluster](../postgresql/shared-cluster.md)
+to provision release-owned PostgreSQL workloads and backups.
+Dedicated workloads remain covered by the [PostgreSQL quickstart](../postgresql/quickstart.md).
+PG17/PG18/PgBouncer runtime compatibility remains subject to installation validation.
+
+For existing compatible controllers, leave their dependencies disabled and enable
+only the PostgreSQL gate. Enterprise-only installs need no backend overrides.
+
+Avoid overlapping CNPG controllers; Helm cannot adopt another release's resources.
+Restart SOK if Barman is installed later, so its ObjectStore watch registers.
+
+For image mirrors, retain the pinned tags/digests and copy identical image bytes:
+
+```yaml
+cloudnative-pg:
+  image:
+    repository: mirror.example.com/postgresql/cnpg
+  imagePullSecrets: [{name: controller-registry-reader}]
+plugin-barman-cloud:
+  image:
+    registry: mirror.example.com
+    repository: postgresql/barman
+  sidecarImage:
+    registry: mirror.example.com
+    repository: postgresql/barman-sidecar
+  imagePullSecrets: [{name: controller-registry-reader}]
+```
+
+Override both Barman images. Controller pull Secrets belong in the release
+namespace; workload credentials use `PostgresCluster.spec.images.imagePullSecrets`
+in the workload namespace. SOK's own pull Secrets are separate. Packages contain
+both dependencies; image overrides do not redirect chart downloads. Private chart
+mirrors require build-time dependency configuration and `helm registry login`.
+Nest these values under `splunk-operator:` when using the Enterprise chart.
+`make helm-dependencies` verifies archive hashes against the release manifest.
+It requires jq and `sha256sum` (or `shasum`) and uses temporary repository
+configuration/cache. Helm tests check public image references; the live suite also
+needs yq v4.
+
+Helm updates templated backend CRDs on upgrade and retains them on disable/uninstall
+(`helm.sh/resource-policy: keep`). Removing a controller stops its management of
+existing databases. Coordinate ownership before reinstalling; do not delete CRDs
+to resolve conflicts. Dependency switches provide no data-retention/recovery policy.
 
 ### Configuring Splunk Operator deployments
 
@@ -110,6 +225,9 @@ release "splunk-operator-test" uninstalled
 ## Splunk Enterprise deployments
 
 The Splunk Enterprise chart allows you to install and configure Splunk Enterprise custom resources. The ```splunk/splunk-enterprise``` chart has the ```splunk/splunk-operator``` chart as a dependency by default.
+
+To configure KVService for supported Enterprise resources in a workload namespace, see
+[Connect a Splunk Enterprise release to KVService](../operate/KVServiceHelm.md#connect-a-splunk-enterprise-release-to-kvservice).
 
 If the operator is already installed then you will need to disable the dependency:
 ```

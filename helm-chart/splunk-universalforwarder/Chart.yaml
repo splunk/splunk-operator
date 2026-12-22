@@ -2,8 +2,6 @@ apiVersion: v2
 name: splunk-universalforwarder
 description: A Helm chart for the Splunk Universal Forwarder on Kubernetes
 maintainers:
-  - name: Vivek Reddy
-    email: vivekr@splunk.com
   - name: Raizel Lieberman
     email: rlieberman@splunk.com
   - name: Patryk Wasielewski
@@ -14,12 +12,18 @@ maintainers:
     email: kkoziol@splunk.com
   - name: Jakub Buczak
     email: jbuczak@splunk.com
-  - name: Minjie Qiu
-    email: mqiu@splunk.com
-  - name: Qing Wang
-    email: qingw@splunk.com
   - name: Gabriel Mendoza
     email: gabrielm@splunk.com
+  - name: Don Ross
+    email: donjanellr@splunk.com
+  - name: Anudeep Shetty
+    email: anudeeps@splunk.com
+  - name: Bao-Nhi Vu
+    email: baov@splunk.com
+  - name: Toby Vestal
+    email: tvestal@splunk.com
+  - name: Venkata Jayanth Duppalapudi
+    email: venkatad@splunk.com
 # A chart can be either an 'application' or a 'library' chart.
 #
 # Application charts are a collection of templates that can be packaged into versioned archives
@@ -33,7 +37,7 @@ type: application
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.
 # Versions are expected to follow Semantic Versioning (https://semver.org/)
-version: "3.2.0"
+version: "3.3.0"
 
 # This is the version number of the application being deployed. This version number reflects
 # the Splunk Universal Forwarder image version, not the chart version.
