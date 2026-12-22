@@ -20,8 +20,8 @@ import (
 	"errors"
 	"testing"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
 	sharedreconcile "github.com/splunk/splunk-operator/pkg/postgresql/shared/reconcile"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,12 +38,12 @@ import (
 func TestEnsureClusterSecret(t *testing.T) {
 	scheme := runtime.NewScheme()
 	corev1.AddToScheme(scheme)
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 
 	t.Run("creates secret with credentials and owner reference", func(t *testing.T) {
 		// Arrange
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		cluster := &enterprisev4.PostgresCluster{
+		cluster := &platformv1alpha1.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "my-cluster",
 				Namespace: "default",
@@ -52,13 +52,13 @@ func TestEnsureClusterSecret(t *testing.T) {
 		}
 
 		// Act
-		secret, err := ensureClusterSecret(context.Background(), c, scheme, cluster, "my-secret")
+		secret, err := ensureClusterSecret(t.Context(), c, scheme, cluster, "my-secret")
 
 		// Assert
 		require.NoError(t, err)
 		require.NotNil(t, secret)
 		fetched := &corev1.Secret{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-secret", Namespace: "default"}, fetched))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-secret", Namespace: "default"}, fetched))
 		assert.Equal(t, "my-secret", fetched.Name)
 		assert.Equal(t, "default", fetched.Namespace)
 		assert.Equal(t, corev1.SecretTypeOpaque, fetched.Type)
@@ -110,7 +110,7 @@ func TestClusterSecretExists(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
 			secret := &corev1.Secret{}
 
-			exists, err := clusterSecretExists(context.Background(), c, "default", tt.secretName, secret)
+			exists, err := clusterSecretExists(t.Context(), c, "default", tt.secretName, secret)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedExists, exists)
@@ -123,9 +123,9 @@ func TestSecretModelAdoptsOrphanedSecret(t *testing.T) {
 
 	// Arrange: secret exists but has no owner reference — secretModel must patch it.
 	scheme := newTestScheme()
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default", UID: "pg-uid"},
-		Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+		Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 	}
 	orphanedSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"},
@@ -137,14 +137,14 @@ func TestSecretModelAdoptsOrphanedSecret(t *testing.T) {
 	model := newSecretModel(c, scheme, events, nil, cluster, "pg1-secret", contracts)
 
 	// Act
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	// Assert
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	adopted := &corev1.Secret{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "pg1-secret", Namespace: "default"}, adopted))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "pg1-secret", Namespace: "default"}, adopted))
 	require.Len(t, adopted.OwnerReferences, 1)
 	assert.Equal(t, cluster.Name, adopted.OwnerReferences[0].Name)
 }
@@ -154,9 +154,9 @@ func TestSecretModelObserveFailsWhenPasswordKeyMissing(t *testing.T) {
 
 	// Arrange: secret exists but is missing the expected password key.
 	scheme := newTestScheme()
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+		Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 	}
 	secretWithoutPassword := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret", Namespace: "default"},
@@ -166,13 +166,13 @@ func TestSecretModelObserveFailsWhenPasswordKeyMissing(t *testing.T) {
 	model := newSecretModel(c, scheme, noopEventEmitter{}, nil, cluster, "pg1-secret", &reconcileContracts{})
 
 	// Act
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	// Assert
 	require.NoError(t, reconcileErr)
 	require.Error(t, err)
-	assert.Equal(t, pgcConstants.Failed, health.State)
+	assert.Equal(t, pgcconstants.Failed, health.State)
 	assert.Equal(t, reasonSuperUserSecretFailed, health.Reason)
 	assert.Contains(t, health.Message, secretKeyPassword)
 }
@@ -209,16 +209,16 @@ func (p *patchCountingClient) Patch(ctx context.Context, obj client.Object, patc
 
 // provideExternalSecretsPostgresCluster returns a cluster configured for the
 // external-secret path with an initially empty superuser ref.
-func provideExternalSecretsPostgresCluster() *enterprisev4.PostgresCluster {
-	return &enterprisev4.PostgresCluster{
+func provideExternalSecretsPostgresCluster() *platformv1alpha1.PostgresCluster {
+	return &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterSpec{
-			PasswordConfig: &enterprisev4.SuperuserPasswordConfig{
+		Spec: platformv1alpha1.PostgresClusterSpec{
+			PasswordConfig: &platformv1alpha1.SuperuserPasswordConfig{
 				SuperuserExternalSecretRef: corev1.LocalObjectReference{Name: ""},
 			},
 		},
-		Status: enterprisev4.PostgresClusterStatus{
-			Resources: &enterprisev4.PostgresClusterResources{},
+		Status: platformv1alpha1.PostgresClusterStatus{
+			Resources: &platformv1alpha1.PostgresClusterResources{},
 		},
 	}
 }
@@ -232,7 +232,7 @@ type capturedStatus struct {
 }
 
 func (cs *capturedStatus) updater() healthStatusUpdater {
-	return func(_ *enterprisev4.PostgresClusterStatus, h componentHealth) error {
+	return func(_ *platformv1alpha1.PostgresClusterStatus, h componentHealth) error {
 		cs.health = h
 		cs.count++
 		return nil
@@ -242,14 +242,14 @@ func (cs *capturedStatus) updater() healthStatusUpdater {
 // conflictUpdater simulates a status write that loses an optimistic-concurrency
 // race: it records the health like the real updater but reports a 409 Conflict.
 func (cs *capturedStatus) conflictUpdater() healthStatusUpdater {
-	return cs.failingUpdater(apierrors.NewConflict(schema.GroupResource{Group: "enterprise.splunk.com", Resource: "postgresclusters"}, "pg1", errors.New("the object has been modified")))
+	return cs.failingUpdater(apierrors.NewConflict(schema.GroupResource{Group: "platform.splunk.com", Resource: "postgresclusters"}, "pg1", errors.New("the object has been modified")))
 }
 
 // failingUpdater simulates a status write that records the health but fails with
 // the supplied error (e.g. a transient API error), so callers can exercise the
 // non-conflict status-write failure path.
 func (cs *capturedStatus) failingUpdater(err error) healthStatusUpdater {
-	return func(_ *enterprisev4.PostgresClusterStatus, h componentHealth) error {
+	return func(_ *platformv1alpha1.PostgresClusterStatus, h componentHealth) error {
 		cs.health = h
 		cs.count++
 		return err
@@ -277,7 +277,7 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 		require.ErrorAs(t, err, &invalidSecretErr,
 			"Observe must surface the empty-name guard set by reconcileExternalSecret")
 		assert.Equal(t, reasonExternalSecretInvalid, invalidSecretErr.reason)
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, secretsReady, health.Condition)
 		assert.Equal(t, reasonSuperUserSecretFailed, health.Reason)
 		assert.Equal(t, failedClusterPhase, health.Phase)
@@ -303,7 +303,7 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 			"a NotFound Get must produce secretReconcileError with reasonExternalSecretMissing")
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)),
 			"a missing external secret is not retry-recoverable and must be terminal")
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, secretsReady, health.Condition)
 		assert.Equal(t, reasonExternalSecretMissing, health.Reason)
 		assert.Equal(t, failedClusterPhase, health.Phase)
@@ -334,7 +334,7 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 			"a status-write conflict must not be terminalized — it must stay requeueable")
 		assert.True(t, sharedreconcile.IsPureConflict(err),
 			"the returned error must be a pure conflict so the controller requeues to persist status")
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, reasonExternalSecretMissing, health.Reason)
 
 		assert.Equal(t, 1, status.count, "Observe must still attempt the status write exactly once")
@@ -365,10 +365,10 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 			"a non-conflict status error is not a pure conflict")
 		assert.ErrorIs(t, err, transient,
 			"the returned error must carry the status-write failure so controller-runtime retries")
-		var missingSecretErr secretReconcileError
-		assert.True(t, errors.As(err, &missingSecretErr),
+		_, isSecretError := errors.AsType[secretReconcileError](err)
+		assert.True(t, isSecretError,
 			"the joined error must still carry the missing-secret cause")
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, reasonExternalSecretMissing, health.Reason)
 
 		assert.Equal(t, 1, status.count, "Observe must still attempt the status write exactly once")
@@ -399,7 +399,7 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 		health, err := s.Observe(t.Context(), reconcileErr)
 
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 		assert.Equal(t, secretsReady, health.Condition)
 		assert.Equal(t, reasonSuperUserSecretReady, health.Reason)
 		assert.Equal(t, 0, counter.count,
@@ -441,7 +441,7 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 		assert.Equal(t, reasonExternalSecretMissingLabel, secretReconcileErr.reason)
 		assert.True(t, errors.Is(err, reconcile.TerminalError(nil)),
 			"a missing reload label is deterministic — retrying cannot fix it, so it must be terminal")
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, reasonExternalSecretMissingLabel, health.Reason)
 		assert.Equal(t, 0, counter.count,
 			"operator must never add the label itself")
@@ -478,8 +478,8 @@ func TestSecretModel_ExternalSecretActuate(t *testing.T) {
 		health, err := s.Observe(t.Context(), reconcileErr)
 
 		require.Error(t, err)
-		var reconcileErrType secretReconcileError
-		assert.False(t, errors.As(err, &reconcileErrType),
+		_, isSecretError := errors.AsType[secretReconcileError](err)
+		assert.False(t, isSecretError,
 			"a non-NotFound/transient Get error must not be classified as secretReconcileError")
 		assert.False(t, errors.Is(err, reconcile.TerminalError(nil)),
 			"a transient API error must stay requeueable, never terminal")
@@ -667,7 +667,7 @@ func TestSecretModel_DeterministicValidationFailuresAreTerminal(t *testing.T) {
 			require.ErrorAs(t, err, &secretErr)
 			assert.Equal(t, tc.wantReason, secretErr.reason)
 
-			assert.Equal(t, pgcConstants.Failed, health.State)
+			assert.Equal(t, pgcconstants.Failed, health.State)
 			assert.Equal(t, secretsReady, health.Condition)
 			assert.Equal(t, failedClusterPhase, health.Phase)
 
@@ -717,7 +717,7 @@ func TestSecretModel_TerminalFailureRecoversOnSecretFix(t *testing.T) {
 
 	health, err = s.Observe(t.Context(), s.Reconcile(t.Context()))
 	require.NoError(t, err, "a corrected secret must reconcile cleanly, not stay stuck in the terminal state")
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	assert.Equal(t, secretsReady, health.Condition)
 	assert.Equal(t, reasonSuperUserSecretReady, health.Reason)
 	assert.NotNil(t, contracts.Secret, "a valid secret must be published on the contract")
@@ -759,7 +759,7 @@ func TestSecretModel_EmptyRefRecoversOnSpecFix(t *testing.T) {
 
 	health, err = s.Observe(t.Context(), s.Reconcile(t.Context()))
 	require.NoError(t, err, "a corrected spec ref must reconcile cleanly, not stay stuck")
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	assert.Equal(t, reasonSuperUserSecretReady, health.Reason)
 	assert.NotNil(t, contracts.Secret)
 }
@@ -789,14 +789,14 @@ func TestSecretModel_ActuateDispatch(t *testing.T) {
 	})
 
 	t.Run("Reconcile routes to internal path when PasswordConfig is nil", func(t *testing.T) {
-		cluster := &enterprisev4.PostgresCluster{
+		cluster := &platformv1alpha1.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-			Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+			Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 		}
 
 		c := fake.NewClientBuilder().
 			WithScheme(scheme).
-			WithStatusSubresource(&enterprisev4.PostgresCluster{}).
+			WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
 			Build()
 		contracts := &reconcileContracts{}
 		s := newSecretModel(c, scheme, noopEventEmitter{}, nil, cluster, "pg1-superuser", contracts)
@@ -825,7 +825,7 @@ func TestSecretModel_ActuateDispatch(t *testing.T) {
 
 		health, err := s.Observe(t.Context(), reconcileErr)
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State,
+		assert.Equal(t, pgcconstants.Ready, health.State,
 			"internal path must reach Ready once the Secret carries .data[\"password\"]")
 		assert.Equal(t, reasonSuperUserSecretReady, health.Reason)
 	})

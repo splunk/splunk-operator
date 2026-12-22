@@ -17,13 +17,14 @@ limitations under the License.
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 
 	password "github.com/sethvargo/go-password/password"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -41,16 +42,16 @@ type secretModel struct {
 	scheme       *runtime.Scheme
 	events       eventEmitter
 	updateStatus healthStatusUpdater
-	cluster      *enterprisev4.PostgresCluster
+	cluster      *platformv1alpha1.PostgresCluster
 	name         string
 	contracts    *reconcileContracts
 }
 
-func newSecretModel(c client.Client, scheme *runtime.Scheme, events eventEmitter, updateStatus healthStatusUpdater, cluster *enterprisev4.PostgresCluster, name string, contracts *reconcileContracts) *secretModel {
+func newSecretModel(c client.Client, scheme *runtime.Scheme, events eventEmitter, updateStatus healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, name string, contracts *reconcileContracts) *secretModel {
 	return &secretModel{client: c, scheme: scheme, events: events, updateStatus: updateStatus, cluster: cluster, name: name, contracts: contracts}
 }
 
-func (s *secretModel) Name() string            { return pgcConstants.ComponentSecret }
+func (s *secretModel) Name() string            { return pgcconstants.ComponentSecret }
 func (s *secretModel) Requires() []contractKey { return nil }
 func (s *secretModel) Provides() []contractKey { return []contractKey{contractSecret} }
 func (s *secretModel) CheckContracts() error   { return nil }
@@ -103,8 +104,7 @@ func (s *secretModel) Observe(_ context.Context, reconcileErr error) (componentH
 	// retrying cannot fix them: terminalize and let the external-Secret watch (or,
 	// for an empty ref, a spec edit) drive recovery. Transient Get failures are
 	// returned untyped and stay retryable.
-	var se secretReconcileError
-	if errors.As(reconcileErr, &se) {
+	if _, ok := errors.AsType[secretReconcileError](reconcileErr); ok {
 		switch {
 		case apierrors.IsConflict(statusErr):
 			return health, statusErr
@@ -124,9 +124,8 @@ func (s *secretModel) computeHealth(reconcileErr error) (componentHealth, error)
 
 		// One typed carrier for both "missing" and "present but invalid": the
 		// embedded reason drives the failed health directly, so a single
-		// errors.As replaces the former missing/invalid type split.
-		var secretErr secretReconcileError
-		if errors.As(reconcileErr, &secretErr) {
+		// errors.AsType replaces the former missing/invalid type split.
+		if secretErr, ok := errors.AsType[secretReconcileError](reconcileErr); ok {
 			reason := secretErr.reason
 			if reason == reasonExternalSecretInvalid {
 				reason = reasonSuperUserSecretFailed
@@ -154,10 +153,7 @@ func (s *secretModel) computeHealth(reconcileErr error) (componentHealth, error)
 		}
 	}
 
-	refKey := s.cluster.Status.Resources.SuperUserSecretRef.Key
-	if refKey == "" {
-		refKey = secretKeyPassword
-	}
+	refKey := cmp.Or(s.cluster.Status.Resources.SuperUserSecretRef.Key, secretKeyPassword)
 	if _, ok := secret.Data[refKey]; !ok {
 		return newFailedHealth(secretsReady, reasonSuperUserSecretFailed, fmt.Sprintf(msgFmtSecretMissingKey, refKey)),
 			fmt.Errorf("secret missing key %s", refKey)
@@ -224,7 +220,7 @@ func ValidateExternalSuperuserSecret(secret *corev1.Secret) error {
 }
 
 // ensureClusterSecret creates the superuser secret. Caller must verify it does not already exist.
-func ensureClusterSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *enterprisev4.PostgresCluster, secretName string) (*corev1.Secret, error) {
+func ensureClusterSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, cluster *platformv1alpha1.PostgresCluster, secretName string) (*corev1.Secret, error) {
 	pw, err := generatePassword()
 	if err != nil {
 		return nil, err

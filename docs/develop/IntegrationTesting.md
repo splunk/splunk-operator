@@ -27,6 +27,98 @@ Use the lowest level that can prove the behavior:
 `make test` is the combined package and controller test set. Do not use
 in-cluster E2E to prove behavior that unit or envtest coverage can establish.
 
+### Shared PostgreSQL Helm lifecycle
+
+Use `make helm-shared-postgresql-test` for the shared-cluster Helm lifecycle suite.
+The [runner](../../kuttl/tests/helm-shared-postgresql/run.sh) checks the authorized
+context, namespace and required CRDs before starting KUTTL; see the
+[shared-cluster guide](../postgresql/shared-cluster.md) for installation prerequisites.
+
+### KVService Helm readiness hook
+
+`make helm-kvservice-readiness-test` executes real Helm installs/upgrades and the
+production readiness Job on a fresh kind cluster. It uses status-controlled CRs
+instead of starting PostgreSQL, KVService or Splunk. It verifies readiness ordering,
+stale observed generations, named-resource RBAC, deadline failure, failed-hook
+replacement and successful-hook cleanup. This isolates Helm/Job behavior; it does
+not replace full shared-service acceptance testing.
+
+Use a private `KUBECONFIG` and explicitly authorize that fresh context:
+
+```bash
+export KUBECONFIG="$(mktemp)"
+kind create cluster --name kvs-readiness --image kindest/node:v1.37.0 --kubeconfig "$KUBECONFIG"
+HELM_KVS_READINESS_CONTEXT=kind-kvs-readiness make helm-kvservice-readiness-test
+kind delete cluster --name kvs-readiness
+rm "$KUBECONFIG"
+unset KUBECONFIG
+```
+
+The runner requires Helm, kubectl, Python 3 and a current context matching the
+explicit kind context. It refuses existing PostgreSQL/KVService CRDs, creates and
+removes only its own fixture CRDs/namespace, and prints Helm/Job diagnostics on
+failure. The cluster must be able to pull the chart's pinned readiness image.
+Use a Kubernetes minor compatible with that kubectl image (currently 1.37).
+With Helm 4.0.1, set `HELM_KVS_READINESS_WAIT_STRATEGY=legacy`; its default watcher
+does not promptly propagate failed hook Jobs. Helm 3 needs no strategy override.
+
+## PostgreSQL image inputs
+
+`test/postgrescontrollers` reads image inputs when a selected spec executes; compilation
+and Ginkgo dry-run do not need registry credentials. Set `TEST_PG17_IMAGE` for the
+default class, `TEST_PG18_IMAGE` for PG18 scenarios, and both for the PG17-to-PG18
+upgrade scenarios. Set `TEST_PGBOUNCER_IMAGE` for pooling scenarios. Each value is a
+complete approved `tag@sha256` reference. PostgreSQL tags must start with the mapped
+numeric major; no public default is supplied. Upgrade versions default to the API's
+supported 17/18 constants and can be selected through `TEST_PG_SOURCE_VERSION` and
+`TEST_PG_TARGET_VERSION` within that supported pair. The image helper returns
+configuration errors to the spec, which asserts before creating a PostgresCluster. Image syntax is
+validated by the CRD schema; Go checks class-dependent image requirements.
+
+`TEST_PG_IMAGE_PULL_SECRETS` is an optional comma-separated list of Secret names.
+Provision those registry Secrets in every workload namespace through the authorized
+test deployment setup; the test helper names them but never copies credentials from
+another namespace. The mapping propagates the same references to PostgreSQL and
+Pooler pods. Synthetic unit/envtest fixture images
+are intentionally not published and must never be used for live tests.
+
+EKS and Kraken PostgreSQL CI resolve these inputs from the checked-in
+[public release catalog](../postgresql/releases/postgresok-2026-11-06/release-manifest.json)
+before provisioning. `POSTGRES_RELEASE_MANIFEST` selects another reviewed catalog;
+explicit `TEST_PG*_IMAGE` variables override workload defaults. The shared CI
+helper verifies the public CNPG chart's archive checksum and installs it with the
+catalog's public controller/bootstrap image. Nodes pull backend images directly
+from Docker Hub; runtime context records the release and effective references.
+SOK still uses the pipeline's selected operator image. Use approved `tag@sha256`
+references for overrides; private registries need namespace-local credentials.
+Ordinary Go unit/envtest runs do not download backend artifacts.
+
+The PostgreSQL database happy path also checks generated admin/rw credentials
+with independent client Jobs over the published RW endpoint using `verify-full`
+TLS. Upgrade checks share this SQL transport; logs are read through the Kubernetes
+API from completed Pods owned by the client Job. Namespace teardown removes successful
+Jobs; failure preservation keeps them for diagnostics. Cluster/database Delete
+specs check published child resources and cluster PVC removal before teardown.
+
+`CLUSTER_PROVIDER` controls shell provider defaults; `TEST_CLUSTER_PLATFORM` selects cluster setup and Go test provider behavior. Kraken sets both to `kraken`.
+
+## Nightly artifact inputs in CI
+
+Scheduled nightly jobs on `develop` consume the protected
+`artifact-set-<CI_COMMIT_SHA>.json` produced by the matching branch pipeline;
+they do not rebuild the operator image, charts, or deployment archive. The
+resolver waits for publication after the producer's blocking image scan and
+validates the commit SHA, artifact lane, and required ECR metadata
+before handing the manifest to the EKS, Azure, GCP, and Helm runners. EKS and
+cloud suites pull the recorded ECR digest; Helm validation downloads and verifies
+the recorded chart archives. Test source stays in the GitLab checkout for the
+same commit, since the deployment archive is not a test-source archive.
+
+Manual nightly jobs in MR pipelines use the current pipeline's `generic-test`
+artifact set after `build-stage-charts` succeeds. See the
+[MR nightly instructions](../../gitlab-ci/README.md#merge-request-lane) for
+starting those optional jobs. Resolving artifacts alone does not run a suite.
+
 ## What E2E Tests Exist
 
 The Ginkgo suites live in `test/`. Most feature directories are one suite;
@@ -117,6 +209,7 @@ graph TD
 **TestEnv** (`test/testenv/testenv.go`)
 - Created once per suite in `BeforeSuite`
 - Builds a controller-runtime manager with a cached Kubernetes client
+- Blocks until the manager's informer cache has synced before returning, so a suite that reads immediately (e.g. one that attaches to an already-running environment instead of provisioning its own resources first) doesn't race the cache
 - Configures the client to work with Splunk CRD types (v3 and v4)
 - Does **not** create namespaces — that happens per-spec in `TestCaseEnv`
 
@@ -126,6 +219,9 @@ graph TD
   - Cloud provider index secrets (EKS/Azure/GCP), created from environment variables
   - License ConfigMap (only when `--license-file` is provided; without it, Splunk instances use trial license)
   - App download PVC wiring on the operator deployment; the helper retries update conflicts and skips duplicate `app-staging` volume and mount entries
+- With `--cluster-wide=false`, creates an operator per test namespace. Its
+  `POD_NAMESPACE` comes from the Downward API, as required for metrics startup;
+  `WATCH_NAMESPACE` separately selects the namespace it reconciles.
 - **Prerequisites validation (fail-fast):** `SetupTestCaseEnv` calls `ValidateTestPrerequisites` immediately after creating the namespace and deployment. This checks that (a) the test namespace exists and (b) the operator pod is `Running` and `Ready` in the correct namespace (`splunk-operator` for cluster-wide, or the test namespace otherwise). If either check fails, the test fails fast with a clear error before any long-running operations begin
 - Torn down via `testenv.TeardownTestCaseEnv(ctx, testcaseEnvInst, deployment)` — which handles failure detection, skip-teardown on failure, deployment cleanup, and namespace deletion in one call
 - **Cloud credential validation (fail-fast):** when `CLUSTER_PROVIDER` is `eks`, `azure`, or `gcp`, `TestCaseEnv` rejects missing provider credentials before creating an incomplete Kubernetes Secret. The setup error names the missing variable, so the spec stops before cloud API operations begin
@@ -221,16 +317,19 @@ copy of the same Go files here.
 
 Test selection is driven by Ginkgo `Label(...)` arguments on `It` blocks and filtered via `--label-filter`. Labels are orthogonal tokens — combine them instead of using compound names. All labels use a `key:value` form. The canonical order is **tier → sva → cloud → variant → feature → extra**.
 
-- A **tier** label: `tier:e2e-pr` (PR gate, fast subset) or `tier:e2e-full` (full validation).
+- A **tier** label: `tier:e2e-pr` (PR gate, fast subset), `tier:e2e-full` (full validation),
+  or `tier:noah-e2e` (attached Noah environment; selected only after its Kraken setup completes).
 - An **sva** (topology) label: `sva:s1`, `sva:c3`, `sva:m4`, `sva:m1`, `sva:shc`.
-- A **cloud** provider label: `cloud:aws`, `cloud:gcp`, `cloud:azure` (or `cloud:any` for cloud-agnostic tests).
-- A **variant** label (where a CR has V3/V4 variants): `variant:manager` (ClusterManager / V4) or `variant:master` (ClusterMaster / V3).
+- A **cloud** provider label: `cloud:aws`, `cloud:gcp`, `cloud:azure`, `cloud:kraken` (or `cloud:any` for cloud-agnostic tests).
+- A **variant** label: `variant:manager` (ClusterManager / V4), `variant:master` (ClusterMaster / V3), or `variant:noah` (Noah-backed V4 resources).
 - A **feature** label — exactly one, matching the test's directory:
   `feature:appframework` (under `test/appframework/`), `feature:smartstore`, `feature:monitoringconsole`,
-  `feature:secret`, `feature:crcrud`, `feature:deletecr`, `feature:licensemanager`, `feature:ingestsearch`, `feature:indingsep`, `feature:basic`, `feature:idxclustering`, `feature:detention` (under `test/shc_detention/`).
+  `feature:secret`, `feature:crcrud`, `feature:deletecr`, `feature:licensemanager`, `feature:ingestsearch`, `feature:indingsep`, `feature:basic`, `feature:idxclustering`, `feature:detention` (under `test/shc_detention/`), `feature:noah` (under `test/noah/`).
 - **Extra / scenario** labels when they carry meaning orthogonal to the above:
   `suite:mc1` / `suite:mc2` (CI parallelization groups),
-  `feature:scaling` (added in addition to the test's primary `feature:*` label on scale-up/scale-down scenarios so the `managerscaling` CI job can target them).
+  `feature:scaling` (added in addition to the test's primary `feature:*` label on scale-up/scale-down scenarios so the `managerscaling` CI job can target them),
+  `scenario:readiness`, `scenario:membership`, and
+  `scenario:scaling` (focused behaviors within the attached Noah integration environment).
 
 Example:
 
@@ -383,6 +482,10 @@ Expect(err).To(Succeed())
 | Data ingestion and search | `ingest_utils.go`, `search_utils.go` |
 | Secrets and credentials | `secretutil.go` |
 
+`TestEnv.GetAPIReader()` and `TestCaseEnv.GetAPIReader()` return an uncached reader against the kube-apiserver. `NewDefaultTestCaseEnv`, `NewTestCaseEnv`, and `AttachToExistingEnv` take it as their second argument. Attached suites should use it for reads that must stay within namespace-scoped RBAC, such as leader Leases; the cache-backed client can otherwise start a forbidden cluster-wide list/watch and hang. Writes continue through `GetKubeClient()`.
+
+The SCS sanity suite attaches to the existing operator; its health checks read operator resources, CRDs, and logs, while the optional canary creates, scales, and cleans up only its own Standalone resources in a pre-existing namespace. See the [SCS pipeline guide](../../gitlab-ci/README.md#scs-sanity-gate-testscs_sanity) for its execution contract. `make test-scs-sanity` runs the cluster-free unit tests and skips the live-cluster Ginkgo entry point.
+
 ### Shared Test Procedures
 
 Some suites extract multi-step test procedures into `*_shared.go` files to keep the Ginkgo spec files declarative. For example, the License Manager suite uses `test/licensemanager/lm_test_shared.go`:
@@ -424,8 +527,8 @@ Per-spec and suite-level timeouts are defined in `test/testenv/timeouts.go`. Use
 
 | Constant | Duration | Typical Suites |
 |----------|----------|----------------|
-| `ShortSuiteTimeout` | 30 min | SmartStore, index/ingestion separation |
-| `MediumSuiteTimeout` | 120 min | Smoke, S1 app framework |
+| `ShortSuiteTimeout` | 30 min | SmartStore |
+| `MediumSuiteTimeout` | 120 min | Smoke, S1 app framework, index/ingestion separation |
 | `MediumLongSuiteTimeout` | 150 min | MC, License Manager, secret |
 | `LongSuiteTimeout` | 225 min | CR CRUD, C3/M4 app framework |
 
@@ -436,6 +539,18 @@ Per-spec and suite-level timeouts are defined in `test/testenv/timeouts.go`. Use
 | `SetupTeardownTimeout` | 25 min | `BeforeEach`/`AfterEach` node timeout (0.8× = 20 min cleanup budget, 5 min grace) |
 | `DefaultTimeout` | 30 min | Infrastructure polls (namespace creation, operator readiness) |
 | `AppInstallTimeout` | 10 min | Waiting for apps to reach Install phase |
+| `SHCMemberJoinStallTimeout` | 10 min | Outer bound on the SHC member-join stall fingerprint (see below) |
+
+### Failing Fast on Stalls
+
+A poll that only waits for success can't tell "not yet" from "never," and on
+timeout reports only a generic node-timeout with no hint of what broke. Where a
+wait has a recognisable pathological state, detect it and fail fast with a
+diagnostic instead — see `isSHCMemberJoinStalled` /
+`WaitForSearchHeadClusterScaleComplete` for a worked example: require the full
+fingerprint (not one symptom), reset the timer on any real progress, and name
+the suspected component and a log string to grep for in the error. Put the
+threshold's measurement and CI job IDs in the constant's own doc comment.
 
 ---
 
@@ -636,7 +751,7 @@ ginkgo -v --focus="forced timeout recycles member" ./test/shc_detention -- \
 
 ### Run a Specific Test by Name or Label
 
-Use `--focus` with a regex on the `It` description, or `--label-filter` with a Ginkgo label expression. Always target a **specific suite directory** — using `-r ./test/` recurses into all suites, triggering their `BeforeSuite` blocks (including cloud setup) even when filters exclude their tests.
+Use `--focus` with a regex on the `It` description, or `--label-filter` with a Ginkgo label expression. Prefer a **specific suite directory**: `-r ./test/` compiles all discovered suites and runs setup for each suite with matching specs. Suites with no matching specs skip `BeforeSuite`.
 
 ```bash
 ginkgo -v \
@@ -690,13 +805,11 @@ Tests run automatically on:
 - **Weekly schedule:** Nightly integration suite
 - **Manual trigger:**
 
-For integration test workflows, CI provisions an EKS cluster, builds and pushes operator images to ECR, then runs `make int-test`. Smoke tests run on the existing CI infrastructure without provisioning a dedicated cluster.
+For integration test workflows, CI provisions or reuses a provider-specific cluster, builds and pushes operator images, then runs the selected suite. Smoke tests run on existing CI infrastructure or an ephemeral Kraken vCluster.
 
-The SHC detention suite runs in two pipeline jobs defined in `gitlab-ci/includes/runtime.yml`:
-- **`qualification-shc-detention-validation`** — runs on MR and push events
-- **`nightly-eks-integration-shc-detention-validation`** — runs on the nightly schedule against `develop`
-
-Both jobs set `JOB_INT_ENTERPRISE_IMAGE` and `JOB_SPLUNK_UPGRADE_IMAGE` to provide the two distinct Splunk images required by the suite.
+For integration workflows, cleanup failures are emitted as warnings and
+recorded in the job's cleanup log, while test and setup failures still control
+the job result.
 
 **JUnit report naming:**
 
@@ -888,10 +1001,9 @@ Credential validation runs whenever a `TestCaseEnv` is created with `CLUSTER_PRO
 | Variable | Description |
 |----------|-------------|
 | `ECR_REGISTRY` | ECR registry URL |
-| `TEST_S3_ACCESS_KEY_ID` | Required S3 access key for test buckets; `AWS_ACCESS_KEY_ID` is accepted as a fallback |
-| `TEST_S3_SECRET_ACCESS_KEY` | Required S3 secret key; `AWS_SECRET_ACCESS_KEY` is accepted as a fallback |
-| `AWS_INDEX_INGEST_SEP_ACCESS_KEY_ID` | Required S3 access key for the index/ingestion separation Secret |
-| `AWS_INDEX_INGEST_SEP_SECRET_ACCESS_KEY` | Required S3 secret key for the index/ingestion separation Secret |
+| `AWS_ACCESS_KEY_ID` | Required AWS access key for EKS test buckets, queues, and workload pods |
+| `AWS_SECRET_ACCESS_KEY` | Required AWS secret key for EKS test buckets, queues, and workload pods |
+| `AWS_SESSION_TOKEN` | Optional AWS session token; set this when using temporary AWS credentials |
 | `TEST_BUCKET` / `TEST_S3_BUCKET` | S3 bucket for test data |
 | `TEST_INDEXES_S3_BUCKET` | S3 bucket for index tests |
 | `S3_REGION` | AWS region (default: `us-west-2`) |

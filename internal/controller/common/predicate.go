@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	crdv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -23,6 +24,21 @@ func LabelChangedPredicate() predicate.Predicate {
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			// Evaluates to false if the object has been confirmed deleted.
 			return !e.DeleteStateUnknown
+		},
+	}
+}
+
+// KVServiceNamespaceChangedPredicate reacts to changes in KVService client labels
+// and the address annotation, including disabling or removing the enable label.
+func KVServiceNamespaceChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			for _, key := range []string{splcommon.LabelKVService, splcommon.LabelTenant} {
+				if e.ObjectOld.GetLabels()[key] != e.ObjectNew.GetLabels()[key] {
+					return true
+				}
+			}
+			return e.ObjectOld.GetAnnotations()[splcommon.AnnotationKVServiceAddr] != e.ObjectNew.GetAnnotations()[splcommon.AnnotationKVServiceAddr]
 		},
 	}
 }
@@ -49,6 +65,17 @@ func AnnotationChangedPredicate() predicate.Predicate {
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			// Evaluates to false if the object has been confirmed deleted.
 			return !e.DeleteStateUnknown
+		},
+	}
+}
+
+// DeletionTimestampChangedPredicate detects deletion requests, which do not change object generation.
+func DeletionTimestampChangedPredicate[T client.Object]() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldObject, oldOK := e.ObjectOld.(T)
+			newObject, newOK := e.ObjectNew.(T)
+			return oldOK && newOK && !reflect.DeepEqual(oldObject.GetDeletionTimestamp(), newObject.GetDeletionTimestamp())
 		},
 	}
 }
@@ -136,6 +163,37 @@ func StatefulsetChangedPredicate() predicate.Predicate {
 				return false
 			}
 			oldObj, ok := e.ObjectOld.DeepCopyObject().(*appsv1.StatefulSet)
+			if !ok {
+				return false
+			}
+			return !cmp.Equal(newObj.Status, oldObj.Status)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			// Evaluates to false if the object has been confirmed deleted.
+			return !e.DeleteStateUnknown
+		},
+	}
+}
+
+// DeploymentChangedPredicate .
+func DeploymentChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if _, ok := e.ObjectNew.(*appsv1.Deployment); !ok {
+				return false
+			}
+
+			// Reconcile updates that indicate deletion is in progress.
+			if e.ObjectNew.GetDeletionGracePeriodSeconds() != nil {
+				return true
+			}
+
+			// if old and new data is the same, don't reconcile
+			newObj, ok := e.ObjectNew.DeepCopyObject().(*appsv1.Deployment)
+			if !ok {
+				return false
+			}
+			oldObj, ok := e.ObjectOld.DeepCopyObject().(*appsv1.Deployment)
 			if !ok {
 				return false
 			}
@@ -307,6 +365,39 @@ func ClusterMasterChangedPredicate() predicate.Predicate {
 			return !e.DeleteStateUnknown
 		},
 	}
+}
+
+// NodeConditionChangedPredicate fires only when a Node's Ready condition
+// status changes or the Node is deleted. Prevents the ClusterManager
+// reconciler from waking on every Node heartbeat.
+func NodeConditionChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNode, ok := e.ObjectOld.(*corev1.Node)
+			if !ok {
+				return false
+			}
+			newNode, ok := e.ObjectNew.(*corev1.Node)
+			if !ok {
+				return false
+			}
+			return NodeReadyStatus(oldNode) != NodeReadyStatus(newNode)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return !e.DeleteStateUnknown
+		},
+	}
+}
+
+// NodeReadyStatus returns the status of the Node's Ready condition,
+// or ConditionUnknown if the condition is not present.
+func NodeReadyStatus(node *corev1.Node) corev1.ConditionStatus {
+	for _, c := range node.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status
+		}
+	}
+	return corev1.ConditionUnknown
 }
 
 func stringInSlice(a string, list []string) bool {

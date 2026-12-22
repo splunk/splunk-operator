@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,15 +41,11 @@ import (
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splstorage "github.com/splunk/splunk-operator/pkg/splunk/client/storage"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
+	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	"github.com/splunk/splunk-operator/pkg/splunk/resources"
-	splctrl "github.com/splunk/splunk-operator/pkg/splunk/splkcontroller"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	"github.com/splunk/splunk-operator/pkg/splunk/workflow/certs"
-)
-
-const (
-	splunkKVStoreDefaultTypeEnv = "SPLUNK_KVSTORE_DEFAULT_TYPE"
-	splunkKVStoreTypeLocal      = "local"
 )
 
 var defaultLivenessProbe corev1.Probe = corev1.Probe{
@@ -93,20 +88,6 @@ var defaultStartupProbe corev1.Probe = corev1.Probe{
 			},
 		},
 	},
-}
-
-// SplunkDefaultResources returns the default resource requests and limits for Splunk workloads.
-func SplunkDefaultResources() corev1.ResourceRequirements {
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(splcommon.DefaultRequestsCPU),
-			corev1.ResourceMemory: resource.MustParse(splcommon.DefaultRequestsMemory),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(splcommon.DefaultLimitsCPU),
-			corev1.ResourceMemory: resource.MustParse(splcommon.DefaultLimitsMemory),
-		},
-	}
 }
 
 // getSplunkLabels returns a map of labels to use for Splunk Enterprise components.
@@ -225,8 +206,12 @@ func getSplunkService(ctx context.Context, cr splcommon.MetaObject, spec *enterp
 	service.ObjectMeta.Namespace = cr.GetNamespace()
 	instanceIdentifier := cr.GetName()
 	var partOfIdentifier string
+	indexerCluster, isIndexerCluster := cr.(*enterpriseApi.IndexerCluster)
+	isNoahIndexerService := instanceType == SplunkIndexer && isIndexerCluster && indexerCluster.Spec.NoahEnabled()
 	if instanceType == SplunkIndexer {
-		if len(spec.ClusterManagerRef.Name) == 0 && len(spec.ClusterMasterRef.Name) == 0 {
+		if isNoahIndexerService {
+			partOfIdentifier = indexerCluster.Spec.NoahClusterRef.Name
+		} else if len(spec.ClusterManagerRef.Name) == 0 && len(spec.ClusterMasterRef.Name) == 0 {
 			// Do not specify the instance label in the selector of IndexerCluster services, so that the services of the main part
 			// of multisite / multipart IndexerCluster can be used to resolve (headless) or load balance traffic to the indexers of all parts
 			partOfIdentifier = instanceIdentifier
@@ -261,40 +246,17 @@ func getSplunkService(ctx context.Context, cr splcommon.MetaObject, spec *enterp
 	splcommon.AppendParentMeta(service.ObjectMeta.GetObjectMeta(), cr.GetObjectMeta())
 
 	if instanceType == SplunkDeployer || (instanceType == SplunkSearchHead && isHeadless) {
-		// required for SHC bootstrap process; use services with heads when readiness is desired
+		// Required for SHC bootstrap; use services with endpoints when readiness is desired.
+		service.Spec.PublishNotReadyAddresses = true
+	}
+	if isNoahIndexerService && isHeadless {
+		// Noah needs the stable pod DNS name before Splunk starts and the pod becomes ready.
 		service.Spec.PublishNotReadyAddresses = true
 	}
 
 	service.SetOwnerReferences(append(service.GetOwnerReferences(), splcommon.AsOwner(cr, true)))
 
 	return service
-}
-
-// setVolumeDefaults set properties in Volumes to default values
-func setVolumeDefaults(spec *enterpriseApi.CommonSplunkSpec) {
-
-	// work-around openapi validation error by ensuring it is not nil
-	if spec.Volumes == nil {
-		spec.Volumes = []corev1.Volume{}
-	}
-
-	for _, v := range spec.Volumes {
-		if v.Secret != nil {
-			if v.Secret.DefaultMode == nil {
-				perm := corev1.SecretVolumeSourceDefaultMode
-				v.Secret.DefaultMode = &perm
-			}
-			continue
-		}
-
-		if v.ConfigMap != nil {
-			if v.ConfigMap.DefaultMode == nil {
-				perm := corev1.ConfigMapVolumeSourceDefaultMode
-				v.ConfigMap.DefaultMode = &perm
-			}
-			continue
-		}
-	}
 }
 
 // ValidateImagePullPolicy checks validity of the ImagePullPolicy spec parameter, and returns error if it is invalid.
@@ -316,51 +278,6 @@ func ValidateImagePullPolicy(imagePullPolicy *string) error {
 	return nil
 }
 
-// SetDefaultResources checks resource requests and limits and sets defaults if not provided
-func SetDefaultResources(resources *corev1.ResourceRequirements, defaults corev1.ResourceRequirements) {
-	// check for nil maps
-	if resources.Requests == nil {
-		resources.Requests = make(corev1.ResourceList)
-	}
-	if resources.Limits == nil {
-		resources.Limits = make(corev1.ResourceList)
-	}
-
-	// if not given, use default cpu requests
-	_, ok := resources.Requests[corev1.ResourceCPU]
-	if !ok {
-		resources.Requests[corev1.ResourceCPU] = defaults.Requests[corev1.ResourceCPU]
-	}
-
-	// if not given, use default memory requests
-	_, ok = resources.Requests[corev1.ResourceMemory]
-	if !ok {
-		resources.Requests[corev1.ResourceMemory] = defaults.Requests[corev1.ResourceMemory]
-	}
-
-	// if not given, use default cpu limits
-	_, ok = resources.Limits[corev1.ResourceCPU]
-	if !ok {
-		resources.Limits[corev1.ResourceCPU] = defaults.Limits[corev1.ResourceCPU]
-	}
-
-	// if not given, use default memory limits
-	_, ok = resources.Limits[corev1.ResourceMemory]
-	if !ok {
-		resources.Limits[corev1.ResourceMemory] = defaults.Limits[corev1.ResourceMemory]
-	}
-}
-
-// EffectiveResources returns the resources the operator will apply for a spec.
-func EffectiveResources(spec enterpriseApi.Spec, defaults corev1.ResourceRequirements) corev1.ResourceRequirements {
-	resources := *spec.Resources.DeepCopy()
-	// Preserve legacy per-key defaults unless the user explicitly opts out.
-	if !spec.DisableResourceDefaults {
-		SetDefaultResources(&resources, defaults)
-	}
-	return resources
-}
-
 // ValidateSpec checks validity and makes default updates to a Spec, and returns error if something is wrong.
 func ValidateSpec(spec *enterpriseApi.Spec, defaultResources corev1.ResourceRequirements) error {
 	// make sure SchedulerName is not empty
@@ -371,7 +288,7 @@ func ValidateSpec(spec *enterpriseApi.Spec, defaultResources corev1.ResourceRequ
 	// set default values for service template
 	setServiceTemplateDefaults(spec)
 
-	spec.Resources = EffectiveResources(*spec, defaultResources)
+	spec.Resources = splutil.EffectiveResources(spec.Resources, spec.DisableResourceDefaults, defaultResources)
 
 	return ValidateImagePullPolicy(&spec.ImagePullPolicy)
 }
@@ -392,8 +309,8 @@ func setServiceTemplateDefaults(spec *enterpriseApi.Spec) {
 	}
 }
 
-// validateCommonSplunkSpec checks validity and makes default updates to a CommonSplunkSpec, and returns error if something is wrong.
-func validateCommonSplunkSpec(ctx context.Context, c splcommon.ControllerClient, spec *enterpriseApi.CommonSplunkSpec, cr splcommon.MetaObject) error {
+// ValidateCommonSplunkSpec checks validity and makes default updates to a CommonSplunkSpec, and returns error if something is wrong.
+func ValidateCommonSplunkSpec(ctx context.Context, c splcommon.ControllerClient, spec *enterpriseApi.CommonSplunkSpec, cr splcommon.MetaObject) error {
 	// if not specified via spec or env, image defaults to splunk/splunk
 	spec.Image = GetSplunkImage(spec.Image)
 
@@ -431,25 +348,9 @@ func validateCommonSplunkSpec(ctx context.Context, c splcommon.ControllerClient,
 		return err
 	}
 
-	if err = validateKVStoreDefaultTypeExtraEnv(spec.ExtraEnv); err != nil {
-		return err
-	}
+	resources.SetVolumeDefaults(spec)
 
-	setVolumeDefaults(spec)
-
-	return ValidateSpec(&spec.Spec, SplunkDefaultResources())
-}
-
-func validateKVStoreDefaultTypeExtraEnv(extraEnv []corev1.EnvVar) error {
-	for _, env := range extraEnv {
-		if env.Name != splunkKVStoreDefaultTypeEnv {
-			continue
-		}
-		if env.Value != splunkKVStoreTypeLocal {
-			return fmt.Errorf("%s must be %q", splunkKVStoreDefaultTypeEnv, splunkKVStoreTypeLocal)
-		}
-	}
-	return nil
+	return ValidateSpec(&spec.Spec, splutil.SplunkDefaultResources())
 }
 
 // ValidateImagePullSecrets sets default values for imagePullSecrets if not provided
@@ -696,7 +597,7 @@ func getProbeConfigMap(ctx context.Context, client splcommon.ControllerClient, c
 	configMap.Data[GetStartupScriptName()] = data
 
 	// Apply the configured config map
-	_, err = splctrl.ApplyConfigMap(ctx, client, &configMap)
+	_, err = k8sops.ApplyConfigMap(ctx, client, &configMap)
 	if err != nil {
 		return &configMap, err
 	}
@@ -724,6 +625,9 @@ func getSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient
 	selectLabels := getSplunkLabels(cr.GetName(), instanceType, spec.ClusterMasterRef.Name)
 	if len(spec.ClusterManagerRef.Name) > 0 && len(spec.ClusterMasterRef.Name) == 0 {
 		selectLabels = getSplunkLabels(cr.GetName(), instanceType, spec.ClusterManagerRef.Name)
+	}
+	if indexerCluster, ok := cr.(*enterpriseApi.IndexerCluster); instanceType == SplunkIndexer && ok && indexerCluster.Spec.NoahEnabled() {
+		selectLabels = getSplunkLabels(cr.GetName(), instanceType, indexerCluster.Spec.NoahClusterRef.Name)
 	}
 	affinity := splcommon.AppendPodAntiAffinity(&spec.Affinity, cr.GetName(), instanceType.ToString())
 
@@ -800,7 +704,7 @@ func getSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient
 	// add serviceaccount if configured
 	if spec.ServiceAccount != "" {
 		namespacedName := types.NamespacedName{Namespace: statefulSet.GetNamespace(), Name: spec.ServiceAccount}
-		_, err := splctrl.GetServiceAccount(ctx, client, namespacedName)
+		_, err := k8sops.GetServiceAccount(ctx, client, namespacedName)
 		if err == nil {
 			// serviceAccount exists
 			statefulSet.Spec.Template.Spec.ServiceAccountName = spec.ServiceAccount
@@ -834,6 +738,7 @@ func getSplunkStatefulSet(ctx context.Context, client splcommon.ControllerClient
 
 	certs.InjectCertMounts(&statefulSet.Spec.Template, certMounts)
 
+	resources.WithLegacyKVStoreDefault(instanceType)(statefulSet)
 	resources.ApplyStatefulSetOptions(statefulSet, opts...)
 
 	return statefulSet, nil
@@ -846,16 +751,10 @@ func getSmartstoreConfigMap(ctx context.Context, client splcommon.ControllerClie
 	if instanceType == SplunkStandalone || isCMDeployed(instanceType) {
 		smartStoreConfigMapName := GetSplunkSmartstoreConfigMapName(cr.GetName(), cr.GetObjectKind().GroupVersionKind().Kind)
 		namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: smartStoreConfigMapName}
-		configMap, _ = splctrl.GetConfigMap(ctx, client, namespacedName)
+		configMap, _ = k8sops.GetConfigMap(ctx, client, namespacedName)
 	}
 
 	return configMap
-}
-
-// TODO(SPL-307034): Move this check to `splunk-provision` - it should know which roles it support
-// This does not account for unsupported common features - like IPv6, multisite etc.
-func splunkProvisionSupportsRole(instanceType InstanceType) bool {
-	return instanceType == SplunkSearchHead || instanceType == SplunkDeployer
 }
 
 // injectSplunkProvision adds the init container, shared volume, and mounts needed
@@ -894,7 +793,7 @@ func injectSplunkProvision(splunkProvisionImage string, podTemplateSpec *corev1.
 			},
 		)
 	}
-	*extraEnv = append([]corev1.EnvVar{{Name: "SPLUNK_NO_ANSIBLE", Value: "true"}}, *extraEnv...)
+	*extraEnv = append([]corev1.EnvVar{{Name: "SPLUNK_USE_PROVISIONER", Value: "true"}}, *extraEnv...)
 }
 
 // updateSplunkPodTemplateWithConfig modifies the podTemplateSpec object based on configuration of the Splunk Enterprise resource.
@@ -931,8 +830,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 	// TODO(SPL-306631): remove once the `splunk-provision` is available in the Splunk docker image
 	// TODO(SPL-306655): and once the `entrypoint.sh` has been modified in the Splunk docker image
 	crAnnotations := cr.GetAnnotations()
-	if strings.ToLower(crAnnotations[enterpriseApi.SplunkProvisionAnnotation]) == "true" &&
-		splunkProvisionSupportsRole(instanceType) {
+	if strings.ToLower(crAnnotations[enterpriseApi.SplunkProvisionAnnotation]) == "true" {
 		splunkProvisionImage := os.Getenv("SPLUNK_PROVISION_IMAGE")
 		if splunkProvisionImage == "" || splunkProvisionImage == "SPLUNK_PROVISION_IMAGE_VALUE" {
 			logger.WarnContext(ctx, "skipping splunk-provision injection", "reason", "SPLUNK_PROVISION_IMAGE not set or unresolved placeholder")
@@ -970,7 +868,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 
 		// We stamp a content hash of configMap.Data (not ResourceVersion) so that
 		// owner-reference-only writes during bootstrap do not trigger pod restarts.
-		configMapObj, err := splctrl.GetConfigMap(ctx, client, namespacedName)
+		configMapObj, err := k8sops.GetConfigMap(ctx, client, namespacedName)
 		if err == nil {
 			podTemplateSpec.ObjectMeta.Annotations["defaultConfigRev"] = configDataHash(configMapObj.Data)
 		} else {
@@ -989,7 +887,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 		switch {
 		case vol.ConfigMap != nil:
 			cmNS := types.NamespacedName{Namespace: cr.GetNamespace(), Name: vol.ConfigMap.Name}
-			cm, err := splctrl.GetConfigMap(ctx, client, cmNS)
+			cm, err := k8sops.GetConfigMap(ctx, client, cmNS)
 			if err != nil {
 				logger.ErrorContext(ctx, "Failed to fetch ConfigMap for restart annotation", "volume", vol.Name, "error", err)
 				break
@@ -998,7 +896,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 				// Consumer handles dynamic reload; skip the restart-triggering annotation.
 				break
 			}
-			hash, err := splctrl.GetConfigMapDataHash(ctx, client, cmNS, vol.ConfigMap.Items)
+			hash, err := k8sops.GetConfigMapDataHash(ctx, client, cmNS, vol.ConfigMap.Items)
 			if err == nil {
 				podTemplateSpec.ObjectMeta.Annotations[splcommon.ConfigMapRevAnnotationPrefix+vol.Name] = hash
 			} else {
@@ -1010,7 +908,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 					continue
 				}
 				cmNS := types.NamespacedName{Namespace: cr.GetNamespace(), Name: src.ConfigMap.Name}
-				cm, err := splctrl.GetConfigMap(ctx, client, cmNS)
+				cm, err := k8sops.GetConfigMap(ctx, client, cmNS)
 				if err != nil {
 					logger.ErrorContext(ctx, "Failed to fetch projected ConfigMap for restart annotation", "volume", vol.Name, "configMap", src.ConfigMap.Name, "error", err)
 					continue
@@ -1018,7 +916,7 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 				if cm.Annotations[splcommon.ConfigMapRestartOptOutAnnotation] == "false" {
 					continue
 				}
-				hash, err := splctrl.GetConfigMapDataHash(ctx, client, cmNS, src.ConfigMap.Items)
+				hash, err := k8sops.GetConfigMapDataHash(ctx, client, cmNS, src.ConfigMap.Items)
 				if err == nil {
 					// Build a collision-free annotation key suffix ≤63 chars.
 					// vol.Name is a DNS label (≤63 chars); appending ".<n>" can push past the
@@ -1115,9 +1013,6 @@ func updateSplunkPodTemplateWithConfig(ctx context.Context, client splcommon.Con
 		{Name: "SPLUNK_GENERAL_TERMS", Value: os.Getenv("SPLUNK_GENERAL_TERMS")},
 		{Name: "SPLUNK_SKIP_CLUSTER_BUNDLE_PUSH", Value: "true"},
 		{Name: "SPLUNK_NODE_SIDECAR_POSTGRES_DISABLED", Value: "true"},
-	}
-	if instanceType != SplunkIngestor {
-		env = append(env, corev1.EnvVar{Name: splunkKVStoreDefaultTypeEnv, Value: splunkKVStoreTypeLocal})
 	}
 
 	// update variables for licensing, if configured
@@ -1476,52 +1371,12 @@ func AreRemoteVolumeKeysChanged(ctx context.Context, client splcommon.Controller
 	return false
 }
 
-// ApplyManualAppUpdateConfigMap applies the manual app update config map
-func ApplyManualAppUpdateConfigMap(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, crKindMap map[string]string) (*corev1.ConfigMap, error) {
-
-	logger := logging.FromContext(ctx).With("func", "ApplyManualAppUpdateConfigMap")
-
-	configMapName := GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace())
-	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: configMapName}
-
-	var configMap *corev1.ConfigMap
-	var err error
-	var newConfigMap bool
-	configMap, err = splctrl.GetConfigMap(ctx, client, namespacedName)
-	if err != nil {
-		configMap = splctrl.PrepareConfigMap(configMapName, cr.GetNamespace(), crKindMap)
-		newConfigMap = true
-	}
-
-	configMap.Data = crKindMap
-
-	// set this CR as owner reference for the configMap
-	configMap.SetOwnerReferences(append(configMap.GetOwnerReferences(), splcommon.AsOwner(cr, false)))
-
-	if newConfigMap {
-		logger.InfoContext(ctx, "creating manual app update configMap")
-		err = splutil.CreateResource(ctx, client, configMap)
-		if err != nil {
-			logger.ErrorContext(ctx, "unable to create the configMap", "name", configMapName, "error", err)
-			return configMap, err
-		}
-	} else {
-		logger.InfoContext(ctx, "updating manual app update configMap")
-		err = splutil.UpdateResource(ctx, client, configMap)
-		if err != nil {
-			logger.ErrorContext(ctx, "unable to update the configMap", "name", configMapName, "error", err)
-			return configMap, err
-		}
-	}
-	return configMap, nil
-}
-
 // getManualUpdateStatus extracts the status field from the configMap data
 func getManualUpdateStatus(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, configMapName string) string {
 	logger := logging.FromContext(ctx).With("func", "getManualUpdateStatus")
 
 	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: configMapName}
-	configMap, err := splctrl.GetConfigMap(ctx, client, namespacedName)
+	configMap, err := k8sops.GetConfigMap(ctx, client, namespacedName)
 	result := ""
 	if err == nil {
 		statusRegex := ".*status: (?P<status>.*).*"
@@ -1543,7 +1398,7 @@ func getManualUpdatePerCrStatus(ctx context.Context, client splcommon.Controller
 	logger := logging.FromContext(ctx).With("func", "getManualUpdatePerCrStatus")
 
 	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: fmt.Sprintf(perCrConfigMapNameStr, KindToInstanceString(cr.GroupVersionKind().Kind), cr.GetName())}
-	crconfigMap, err := splctrl.GetConfigMap(ctx, client, namespacedName)
+	crconfigMap, err := k8sops.GetConfigMap(ctx, client, namespacedName)
 	if err == nil {
 		logger.InfoContext(ctx, "custom configMap value is set to", "name", configMapName, "data", crconfigMap.Data)
 		data := crconfigMap.Data["manualUpdate"]
@@ -1560,7 +1415,7 @@ func getManualUpdateRefCount(ctx context.Context, client splcommon.ControllerCli
 	logger := logging.FromContext(ctx).With("func", "getManualUpdateRefCount")
 	var refCount int
 	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: configMapName}
-	configMap, err := splctrl.GetConfigMap(ctx, client, namespacedName)
+	configMap, err := k8sops.GetConfigMap(ctx, client, namespacedName)
 	if err != nil {
 		logger.ErrorContext(ctx, "unable to get the configMap", "name", configMapName, "error", err)
 		return refCount
@@ -1591,7 +1446,7 @@ func createOrUpdateAppUpdateConfigMap(ctx context.Context, client splcommon.Cont
 	mux := getResourceMutex(configMapName)
 	mux.Lock()
 	defer mux.Unlock()
-	configMap, err = splctrl.GetConfigMap(ctx, client, namespacedName)
+	configMap, err = k8sops.GetConfigMap(ctx, client, namespacedName)
 	if err == nil {
 		// If this CR is already an owner reference, then do nothing.
 		// This can happen if we have already set this CR as ownerRef in the first time,
@@ -1627,7 +1482,7 @@ refCount: %d`, status, numOfObjects+1)
 	crKindMap[kind] = configMapData
 
 	// Create/update the configMap to store the values of manual trigger per CR kind.
-	configMap, err = ApplyManualAppUpdateConfigMap(ctx, client, cr, crKindMap)
+	configMap, err = appframework.ApplyManualAppUpdateConfigMap(ctx, client, cr, crKindMap)
 	if err != nil {
 		logger.ErrorContext(ctx, "create/update configMap for app update failed", "error", err)
 		return configMap, err
@@ -1687,201 +1542,6 @@ func getAppSrcSpec(appSources []enterpriseApi.AppSourceSpec, appSrcName string) 
 
 	err = fmt.Errorf("unable to find app source spec for app source: %s", appSrcName)
 	return nil, err
-}
-
-// CheckIfAppSrcExistsInConfig returns if the given appSource is available in the configuration or not
-func CheckIfAppSrcExistsInConfig(appFrameworkConf *enterpriseApi.AppFrameworkSpec, appSrcName string) bool {
-	for _, appSrc := range appFrameworkConf.AppSources {
-		if appSrc.Name == appSrcName {
-			return true
-		}
-	}
-	return false
-}
-
-// isAppSourceScopeValid checks for valid app source
-func isAppSourceScopeValid(scope string) bool {
-	return scope == enterpriseApi.ScopeLocal || scope == enterpriseApi.ScopeCluster || scope == enterpriseApi.ScopePremiumApps || scope == enterpriseApi.ScopeClusterWithPreConfig
-}
-
-// validateSplunkAppSources validates the App source config in App Framework spec
-func validateSplunkAppSources(appFramework *enterpriseApi.AppFrameworkSpec, localOrPremScope bool, crKind string) error {
-
-	duplicateAppSourceStorageChecker := make(map[string]map[string]bool)
-	duplicateAppSourceStorageChecker[enterpriseApi.ScopeLocal] = make(map[string]bool)
-	duplicateAppSourceStorageChecker[enterpriseApi.ScopePremiumApps] = make(map[string]bool)
-
-	// CSPL-2574 - Assign just in case invalid scope is passed through!
-	duplicateAppSourceStorageChecker[enterpriseApi.ScopeCluster] = make(map[string]bool)
-	duplicateAppSourceStorageChecker[enterpriseApi.ScopeClusterWithPreConfig] = make(map[string]bool)
-
-	duplicateAppSourceNameChecker := make(map[string]bool)
-
-	var vol string
-
-	// Make sure that all the App Sources are provided with the mandatory config values.
-	for i, appSrc := range appFramework.AppSources {
-		if appSrc.Name == "" {
-			return fmt.Errorf("app Source name is missing for AppSource at: %d", i)
-		}
-
-		if _, ok := duplicateAppSourceNameChecker[appSrc.Name]; ok {
-			return fmt.Errorf("multiple app sources with the name %s is not allowed", appSrc.Name)
-		}
-		duplicateAppSourceNameChecker[appSrc.Name] = true
-
-		if appSrc.Location == "" {
-			return fmt.Errorf("app Source location is missing for AppSource: %s", appSrc.Name)
-		}
-
-		if appSrc.VolName != "" {
-			_, err := splutil.CheckIfVolumeExists(appFramework.VolList, appSrc.VolName)
-			if err != nil {
-				return fmt.Errorf("invalid Volume Name for App Source: %s. %s", appSrc.Name, err)
-			}
-			vol = appSrc.VolName
-		} else {
-			if appFramework.Defaults.VolName == "" {
-				return fmt.Errorf("volumeName is missing for App Source: %s", appSrc.Name)
-			}
-			vol = appFramework.Defaults.VolName
-		}
-
-		var scope string
-		if appSrc.Scope != "" {
-			if localOrPremScope && !(appSrc.Scope == enterpriseApi.ScopeLocal || appSrc.Scope == enterpriseApi.ScopePremiumApps) {
-				return fmt.Errorf("invalid scope for App Source: %s. Valid scopes are %s or %s for this kind of CR", appSrc.Name, enterpriseApi.ScopeLocal, enterpriseApi.ScopePremiumApps)
-			}
-
-			if !isAppSourceScopeValid(appSrc.Scope) {
-				return fmt.Errorf("scope for App Source: %s should be either %s or %s or %s", appSrc.Name, enterpriseApi.ScopeLocal, enterpriseApi.ScopeCluster, enterpriseApi.ScopePremiumApps)
-			}
-
-			// Check for premium apps properties
-			if appSrc.Scope == enterpriseApi.ScopePremiumApps || appFramework.Defaults.Scope == enterpriseApi.ScopePremiumApps {
-				err := validatePremiumAppsInputs(appSrc, crKind)
-				if err != nil {
-					return err
-				}
-			}
-			scope = appSrc.Scope
-		} else {
-			if appFramework.Defaults.Scope == "" {
-				return fmt.Errorf("app Source scope is missing for: %s", appSrc.Name)
-			}
-
-			scope = appFramework.Defaults.Scope
-		}
-
-		if _, ok := duplicateAppSourceStorageChecker[scope][vol+appSrc.Location]; ok {
-			return fmt.Errorf("duplicate App Source configured for Volume: %s, and Location: %s combo. Remove the duplicate entry and reapply the configuration", vol, appSrc.Location)
-		}
-		duplicateAppSourceStorageChecker[scope][vol+appSrc.Location] = true
-	}
-
-	if localOrPremScope && appFramework.Defaults.Scope != "" &&
-		(appFramework.Defaults.Scope != enterpriseApi.ScopeLocal && appFramework.Defaults.Scope != enterpriseApi.ScopePremiumApps) {
-		return fmt.Errorf("invalid scope for defaults config. Only local scope is supported for this kind of CR")
-	}
-
-	if appFramework.Defaults.Scope != "" && !isAppSourceScopeValid(appFramework.Defaults.Scope) {
-		return fmt.Errorf("scope for defaults should be either local Or cluster, but configured as: %s", appFramework.Defaults.Scope)
-	}
-
-	if appFramework.Defaults.VolName != "" {
-		_, err := splutil.CheckIfVolumeExists(appFramework.VolList, appFramework.Defaults.VolName)
-		if err != nil {
-			return fmt.Errorf("invalid Volume Name for Defaults. Error: %s", err)
-		}
-	}
-
-	return nil
-}
-
-// validatePremiumAppsInputs validates premium app source spec
-func validatePremiumAppsInputs(appSrc enterpriseApi.AppSourceSpec, crKind string) error {
-
-	if appSrc.AppSourceDefaultSpec.PremiumAppsProps.Type != enterpriseApi.PremiumAppsTypeEs {
-		return fmt.Errorf("invalid PremiumAppsProps. Valid value is %s", enterpriseApi.PremiumAppsTypeEs)
-	}
-
-	// Check sslEnablement in ES defaults
-	sslEnablementValue := appSrc.AppSourceDefaultSpec.PremiumAppsProps.EsDefaults.SslEnablement
-	if sslEnablementValue != "" && !(sslEnablementValue == enterpriseApi.SslEnablementAuto ||
-		sslEnablementValue == enterpriseApi.SslEnablementIgnore ||
-		sslEnablementValue == enterpriseApi.SslEnablementStrict) {
-		return fmt.Errorf("invalid sslEnablement. Valid values are %s or %s or %s", enterpriseApi.SslEnablementAuto,
-			enterpriseApi.SslEnablementIgnore, enterpriseApi.SslEnablementStrict)
-	}
-
-	// SHC ES app cannot use ssl_enablement auto, product doesn't support it
-	if crKind == "SearchHeadCluster" {
-		if appSrc.PremiumAppsProps.Type == enterpriseApi.PremiumAppsTypeEs {
-			if appSrc.AppSourceDefaultSpec.PremiumAppsProps.EsDefaults.SslEnablement == enterpriseApi.SslEnablementAuto {
-				return fmt.Errorf("scope for app source: %s search head cluster cannot have an ES app installed with ssl_enablement auto", appSrc.Name)
-			}
-		}
-	}
-	return nil
-}
-
-// isAppFrameworkConfigured checks and returns true if App Framework is configured
-// App Repo config without any App sources will not cause any App Framework activity
-func isAppFrameworkConfigured(appFramework *enterpriseApi.AppFrameworkSpec) bool {
-	return !(appFramework == nil || appFramework.AppSources == nil)
-}
-
-// ValidateAppFrameworkSpec checks and validates the Apps Frame Work config
-func ValidateAppFrameworkSpec(ctx context.Context, appFramework *enterpriseApi.AppFrameworkSpec, appContext *enterpriseApi.AppDeploymentContext, localScope bool, crKind string) error {
-	var err error
-	if !isAppFrameworkConfigured(appFramework) {
-		return nil
-	}
-
-	logger := logging.FromContext(ctx).With("func", "ValidateAppFrameworkSpec")
-
-	logger.InfoContext(ctx, "configCheck", "scope", localScope)
-
-	// Set the value in status field to be same as that in spec.
-	appContext.AppsRepoStatusPollInterval = appFramework.AppsRepoPollInterval
-	appContext.AppsStatusMaxConcurrentAppDownloads = appFramework.MaxConcurrentAppDownloads
-
-	if appContext.AppsRepoStatusPollInterval <= 0 {
-		logger.ErrorContext(ctx, "appsRepoPollIntervalSeconds is not configured. Disabling polling of apps repo changes, defaulting to manual updates", "error", err)
-		appContext.AppsRepoStatusPollInterval = 0
-	} else if appFramework.AppsRepoPollInterval < splcommon.MinAppsRepoPollInterval {
-		logger.ErrorContext(ctx, "configured appsRepoPollIntervalSeconds is too small", "error", err, "configuredValue", appFramework.AppsRepoPollInterval, "defaultMinSeconds", splcommon.MinAppsRepoPollInterval)
-		appContext.AppsRepoStatusPollInterval = splcommon.MinAppsRepoPollInterval
-	} else if appFramework.AppsRepoPollInterval > splcommon.MaxAppsRepoPollInterval {
-		logger.ErrorContext(ctx, "configured appsRepoPollIntervalSeconds is too large", "error", err, "configuredValue", appFramework.AppsRepoPollInterval, "defaultMaxSeconds", splcommon.MaxAppsRepoPollInterval)
-		appContext.AppsRepoStatusPollInterval = splcommon.MaxAppsRepoPollInterval
-	}
-
-	if appContext.AppsStatusMaxConcurrentAppDownloads <= 0 {
-		logger.InfoContext(ctx, "invalid value of maxConcurrentAppDownloads", "configuredValue", appContext.AppsStatusMaxConcurrentAppDownloads, "defaultValue", splcommon.DefaultMaxConcurrentAppDownloads)
-		appContext.AppsStatusMaxConcurrentAppDownloads = splcommon.DefaultMaxConcurrentAppDownloads
-	}
-
-	// check whether the temporary volume to download apps is mounted or not on the operator pod;
-	// use the resolved path (which may have fallen back to TmpAppDownloadDir) rather than the
-	// configured const, since a missing mount is expected to fall back, not fail validation.
-	appDownloadVolume := getResolvedAppDownloadVolume()
-	if _, err := os.Stat(appDownloadVolume); errors.Is(err, os.ErrNotExist) {
-		logger.ErrorContext(ctx, "volume needs to be mounted on operator pod to download apps. Please mount it as a separate volume on operator pod", "error", err, "volumePath", appDownloadVolume)
-		return err
-	}
-
-	err = validateRemoteVolumeSpec(ctx, appFramework.VolList, true)
-	if err != nil {
-		return err
-	}
-
-	err = validateSplunkAppSources(appFramework, localScope, crKind)
-	if err == nil {
-		logger.InfoContext(ctx, "app framework configuration is valid")
-	}
-
-	return err
 }
 
 // validateRemoteVolumeSpec validates the Remote storage volume spec
@@ -2193,10 +1853,7 @@ maxGlobalRawDataSizeMB = %d`, indexDefaults, defaults.MaxGlobalRawDataSizeMB)
 
 // validateProbe validates a generic probe values
 func validateProbe(probe *enterpriseApi.Probe) error {
-	if probe.InitialDelaySeconds < 0 || probe.TimeoutSeconds < 0 || probe.PeriodSeconds < 0 || probe.FailureThreshold < 0 {
-		return fmt.Errorf("negative values are not allowed. Configured values InitialDelaySeconds = %d, TimeoutSeconds = %d, PeriodSeconds = %d, FailureThreshold = %d", probe.InitialDelaySeconds, probe.TimeoutSeconds, probe.PeriodSeconds, probe.FailureThreshold)
-	}
-	return nil
+	return splcommon.ValidateProbeValues(probe.InitialDelaySeconds, probe.TimeoutSeconds, probe.PeriodSeconds, probe.FailureThreshold)
 }
 
 // validateLivenessProbe validates the liveness probe config

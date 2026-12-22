@@ -34,3 +34,13 @@ const ConfigMapRevAnnotationPrefix = "revision.configmap.enterprise.splunk.com/"
 // The domain matches the operator's own annotation prefix (revision.configmap.enterprise.splunk.com/)
 // to keep all operator-managed annotation keys under a single, consistent namespace.
 const ConfigMapRestartOptOutAnnotation = "enterprise.splunk.com/configmap-restart"
+
+// PostgresDatabaseBindingAnnotation identifies the requested producer bindings
+// for which the stored pod projection was resolved. It contains no credentials.
+const PostgresDatabaseBindingAnnotation = "enterprise.splunk.com/postgres-database-bindings"
+
+// AnnotationKVServiceAddr supplies the KVService address as provided by the namespace owner.
+const AnnotationKVServiceAddr = "platform.splunk.com/kvservice-addr"
+
+// KVServiceTenantDatabaseOwnerAnnotation records the KVService managing a retained database.
+const KVServiceTenantDatabaseOwnerAnnotation = "enterprise.splunk.com/kvservice-owner"

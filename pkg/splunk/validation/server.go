@@ -18,126 +18,47 @@ package validation
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
-	"net/http"
-	"time"
-
 	"log/slog"
+	"net/http"
 
-	"github.com/splunk/splunk-operator/pkg/logging"
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/splunk/splunk-operator/pkg/config"
+	"github.com/splunk/splunk-operator/pkg/logging"
 )
 
 var serverLog = slog.Default().With("component", "webhook-server")
 
 // WebhookServerOptions contains configuration for the webhook server
 type WebhookServerOptions struct {
-	// TLSCertFile is the path to the TLS certificate file
-	TLSCertFile string
-
-	// TLSKeyFile is the path to the TLS key file
-	TLSKeyFile string
-
-	// Port is the port to listen on
-	Port int
-
 	// Validators is the map of validators by GVR
 	Validators map[schema.GroupVersionResource]Validator
 
-	// CertDir is the directory containing tls.crt and tls.key
-	CertDir string
-
-	// ReadTimeout is the maximum duration for reading the entire request (default: 10s)
-	ReadTimeout time.Duration
-
-	// WriteTimeout is the maximum duration before timing out writes of the response (default: 10s)
-	WriteTimeout time.Duration
-
 	// Client is the Kubernetes client for resource lookups (optional)
 	Client client.Client
+
+	// CrossVersionGuard checks for fields which can't be converted safely to another version.
+	// Required when the CrossVersionFieldProtection feature gate is enabled.
+	CrossVersionGuard *CrossVersionFieldGuard
 }
 
-// WebhookServer is the HTTP server for validation webhooks
+// WebhookServer validates admission requests. Register HandleValidate on a
+// webhook server, such as the manager's, to serve it.
 type WebhookServer struct {
-	options    WebhookServerOptions
-	httpServer *http.Server
+	options WebhookServerOptions
 }
 
 // NewWebhookServer creates a new webhook server
 func NewWebhookServer(options WebhookServerOptions) *WebhookServer {
 	return &WebhookServer{
 		options: options,
-	}
-}
-
-// Start starts the webhook server
-func (s *WebhookServer) Start(ctx context.Context) error {
-	mux := http.NewServeMux()
-
-	// Register validation endpoint
-	mux.HandleFunc("/validate", s.HandleValidate)
-
-	// Register health check endpoint
-	mux.HandleFunc("/readyz", s.handleReadyz)
-
-	// Determine cert and key paths
-	certFile := s.options.TLSCertFile
-	keyFile := s.options.TLSKeyFile
-	if certFile == "" && s.options.CertDir != "" {
-		certFile = s.options.CertDir + "/tls.crt"
-		keyFile = s.options.CertDir + "/tls.key"
-	}
-
-	// Configure TLS
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-	}
-
-	// Use configured timeouts or defaults
-	readTimeout := s.options.ReadTimeout
-	if readTimeout == 0 {
-		readTimeout = 10 * time.Second
-	}
-	writeTimeout := s.options.WriteTimeout
-	if writeTimeout == 0 {
-		writeTimeout = 10 * time.Second
-	}
-
-	s.httpServer = &http.Server{
-		Addr:         fmt.Sprintf(":%d", s.options.Port),
-		Handler:      mux,
-		TLSConfig:    tlsConfig,
-		ReadTimeout:  readTimeout,
-		WriteTimeout: writeTimeout,
-	}
-
-	serverLog.InfoContext(ctx, "starting webhook server", "port", s.options.Port)
-
-	// Start server in goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		if certFile != "" && keyFile != "" {
-			errChan <- s.httpServer.ListenAndServeTLS(certFile, keyFile)
-		} else {
-			errChan <- s.httpServer.ListenAndServe()
-		}
-	}()
-
-	// Wait for context cancellation or server error
-	select {
-	case <-ctx.Done():
-		serverLog.InfoContext(ctx, "shutting down webhook server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return s.httpServer.Shutdown(shutdownCtx)
-	case err := <-errChan:
-		return err
 	}
 }
 
@@ -175,7 +96,7 @@ func (s *WebhookServer) HandleValidate(w http.ResponseWriter, r *http.Request) {
 			"user", admissionReview.Request.UserInfo.Username)
 	}
 
-	warnings, validationErr := ValidateWithClient(&admissionReview, s.options.Validators, s.options.Client)
+	warnings, validationErr := s.validate(r.Context(), &admissionReview)
 
 	response := &admissionv1.AdmissionResponse{
 		UID: admissionReview.Request.UID,
@@ -187,11 +108,15 @@ func (s *WebhookServer) HandleValidate(w http.ResponseWriter, r *http.Request) {
 			"name", admissionReview.Request.Name,
 			"error", validationErr.Error())
 		response.Allowed = false
-		response.Result = &metav1.Status{
-			Status:  metav1.StatusFailure,
-			Message: validationErr.Error(),
-			Reason:  metav1.StatusReasonInvalid,
-			Code:    http.StatusUnprocessableEntity,
+		if se, ok := errors.AsType[*apierrors.StatusError](validationErr); ok {
+			response.Result = new(se.Status())
+		} else {
+			response.Result = &metav1.Status{
+				Status:  metav1.StatusFailure,
+				Message: validationErr.Error(),
+				Reason:  metav1.StatusReasonInvalid,
+				Code:    http.StatusUnprocessableEntity,
+			}
 		}
 	} else {
 		response.Allowed = true
@@ -221,8 +146,24 @@ func (s *WebhookServer) HandleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleReadyz handles readiness probe requests
-func (s *WebhookServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("ok"))
+// validate runs the cross-version guard ahead of typed validation, so that a
+// write relabelled from an older version is denied with the guard's message
+// rather than whatever the stripped object fails in the typed validator.
+func (s *WebhookServer) validate(ctx context.Context, ar *admissionv1.AdmissionReview) ([]string, error) {
+	if req := ar.Request; req != nil {
+		if config.DefaultMutableFeatureGate.Enabled(config.CrossVersionFieldProtection) {
+			if err := s.options.CrossVersionGuard.Validate(ctx, req); err != nil {
+				return nil, err
+			}
+		}
+		// Version guarded requests get sent for versions where there are no validators in ValidateWithClient
+		// so return early to avoid 'no validator registered' errors
+		if isCrossVersionGuarded(schema.GroupVersionResource{Group: req.Resource.Group, Version: req.Resource.Version, Resource: req.Resource.Resource}) {
+			return nil, nil
+		}
+	}
+	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) {
+		return ValidateWithClient(ar, s.options.Validators, s.options.Client)
+	}
+	return nil, nil
 }

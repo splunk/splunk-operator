@@ -2,8 +2,6 @@ apiVersion: v2
 name: splunk-operator
 description: A Helm chart for the Splunk Operator for Kubernetes
 maintainers:
-  - name: Vivek Reddy
-    email: vivekr@splunk.com
   - name: Raizel Lieberman
     email: rlieberman@splunk.com
   - name: Patryk Wasielewski
@@ -14,12 +12,18 @@ maintainers:
     email: kkoziol@splunk.com
   - name: Jakub Buczak
     email: jbuczak@splunk.com
-  - name: Minjie Qiu
-    email: mqiu@splunk.com
-  - name: Qing Wang
-    email: qingw@splunk.com
   - name: Gabriel Mendoza
     email: gabrielm@splunk.com
+  - name: Don Ross
+    email: donjanellr@splunk.com
+  - name: Anudeep Shetty
+    email: anudeeps@splunk.com
+  - name: Bao-Nhi Vu
+    email: baov@splunk.com
+  - name: Toby Vestal
+    email: tvestal@splunk.com
+  - name: Venkata Jayanth Duppalapudi
+    email: venkatad@splunk.com
 # A chart can be either an 'application' or a 'library' chart.
 #
 # Application charts are a collection of templates that can be packaged into versioned archives
@@ -33,20 +37,32 @@ type: application
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.
 # Versions are expected to follow Semantic Versioning (https://semver.org/)
-version: "3.2.0"
+version: "3.3.0"
 
 # This is the version number of the application being deployed. This version number should be
 # incremented each time you make changes to the application. Versions are not expected to
 # follow Semantic Versioning. They should reflect the version the application is using.
 # It is recommended to use it with quotes.
-appVersion: "3.2.0"
+appVersion: "3.3.0"
 
-# cert-manager is an optional dependency used to auto-generate TLS certificates for
-# Splunk components (see splunkOperator's CertManagement feature gate). Disabled by
-# default via cert-manager.enabled — enable it only if the cluster does not already
-# have cert-manager installed.
+# cert-manager is required unless splunkOperator.webhook.useCertManager is false: it
+# issues the operator's webhook serving certificate.
+#
+# Installing the subchart stays conditional and defaults off, because most clusters
+# already run cert-manager and a second copy conflicts. Set cert-manager.enabled=true
+# only when the cluster does not already have it.
 dependencies:
   - name: cert-manager
-    version: "v1.21.1"
+    version: "v1.21.3"
     repository: "https://charts.jetstack.io"
     condition: cert-manager.enabled
+  - name: postgresok-helm-cloudnative-pg
+    alias: cloudnative-pg
+    version: "0.29.1-splunk.1.p43368666.ga1b7ebc9e8ad"
+    repository: "oci://registry-1.docker.io/splunk"
+    condition: cloudnative-pg.enabled
+  - name: postgresok-helm-plugin-barman-cloud
+    alias: plugin-barman-cloud
+    version: "0.8.1-splunk.1.p43368666.ga1b7ebc9e8ad"
+    repository: "oci://registry-1.docker.io/splunk"
+    condition: plugin-barman-cloud.enabled

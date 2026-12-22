@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package custom_metrics parses, validates, collides, and aggregates query packages.
-package custom_metrics
+// Package custommetrics parses, validates, collides, and aggregates query packages.
+package custommetrics
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	mtypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
@@ -57,11 +58,7 @@ func (Parser) Parse(raw []byte, source mtypes.QuerySource, targetDB *string) ([]
 			mtypes.ErrInvalidQueryDefinition, source.Namespace, source.ConfigMapName, source.ConfigMapKey)
 	}
 
-	names := make([]string, 0, len(entries))
-	for name := range entries {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(entries))
 
 	resolved := make([]mtypes.ResolvedQuery, 0, len(entries))
 	var validationIssues []string

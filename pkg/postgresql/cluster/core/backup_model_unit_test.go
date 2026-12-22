@@ -21,9 +21,11 @@ import (
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
 	backuptypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/backup"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -33,7 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -63,14 +65,14 @@ func (c *captureBackupEmitter) emitBackupReadyTransition(_ client.Object, _ []me
 
 func newTestScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 	cnpgv1.AddToScheme(scheme)
 	corev1.AddToScheme(scheme)
 	return scheme
 }
 
-func newTestCluster(name, ns string) *enterprisev4.PostgresCluster {
-	return &enterprisev4.PostgresCluster{
+func newTestCluster(name, ns string) *platformv1alpha1.PostgresCluster {
+	return &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: ns,
@@ -84,7 +86,7 @@ func newTestMergedConfig(backupEnabled bool, schedule string) *MergedConfig {
 	version := "18"
 	storage := resource.MustParse("50Gi")
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storage,
@@ -92,30 +94,32 @@ func newTestMergedConfig(backupEnabled bool, schedule string) *MergedConfig {
 			PgHBA:            []string{},
 			Resources:        &corev1.ResourceRequirements{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{
-			PrimaryUpdateMethod: ptr.To("restart"),
-			Backup: &enterprisev4.CNPGBackupConfig{
-				VolumeSnapshot: &enterprisev4.CNPGVolumeSnapshotConfig{
-					ClassName: ptr.To("csi-snapclass"),
-					Online:    ptr.To(true),
+		CNPG: &platformv1alpha1.CNPGConfig{
+			PrimaryUpdateMethod: new("restart"),
+			Backup: &platformv1alpha1.CNPGBackupConfig{
+				VolumeSnapshot: &platformv1alpha1.CNPGVolumeSnapshotConfig{
+					ClassName: new("csi-snapclass"),
+					Online:    new(true),
 				},
-				Target: ptr.To("prefer-standby"),
+				Target: new("prefer-standby"),
 			},
 		},
 	}
 	if backupEnabled {
-		cfg.Spec.Backup = &enterprisev4.BackupConfig{
-			Enabled:  ptr.To(true),
-			Schedule: ptr.To(schedule),
+		cfg.Spec.Backup = &platformv1alpha1.BackupConfig{
+			Enabled:  new(true),
+			Schedule: new(schedule),
 		}
 	}
 	return cfg
 }
 
-func noopHealthUpdater(_ *enterprisev4.PostgresClusterStatus, _ componentHealth) error { return nil }
+func noopHealthUpdater(_ *platformv1alpha1.PostgresClusterStatus, _ componentHealth) error {
+	return nil
+}
 
 // newTestBackupModel creates a backupModel with contracts.CNPGCluster set to cnpg (may be nil to test contracts-not-ready path).
-func newTestBackupModel(c client.Client, scheme *runtime.Scheme, events backupEmitter, updater healthStatusUpdater, cluster *enterprisev4.PostgresCluster, cfg *MergedConfig, cnpg ...*cnpgv1.Cluster) *backupModel {
+func newTestBackupModel(_ client.Client, _ *runtime.Scheme, events backupEmitter, updater healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, cfg *MergedConfig, cnpg ...*cnpgv1.Cluster) *backupModel {
 	return newTestBackupModelWithBackend(noopBackupBackend{}, events, updater, cluster, cfg, cnpg...)
 }
 
@@ -124,8 +128,8 @@ func newTestBackupModel(c client.Client, scheme *runtime.Scheme, events backupEm
 // ownership guards live in the infrastructure/cnpg adapter and are tested there; here we
 // verify that the model drives the port with the correct engine-agnostic spec/requests and
 // maps the observed ScheduleResult back into cluster status.
-func newTestBackupModelWithBackend(backend BackupBackend, events backupEmitter, updater healthStatusUpdater, cluster *enterprisev4.PostgresCluster, cfg *MergedConfig, cnpg ...*cnpgv1.Cluster) *backupModel {
-	contracts := &reconcileContracts{}
+func newTestBackupModelWithBackend(backend BackupBackend, events backupEmitter, updater healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, cfg *MergedConfig, cnpg ...*cnpgv1.Cluster) *backupModel {
+	contracts := &reconcileContracts{Authority: conventionalClusterCard(cluster), EnvironmentNamer: testEnvironmentNamer}
 	if len(cnpg) > 0 {
 		contracts.CNPGCluster = cnpg[0]
 	}
@@ -219,16 +223,16 @@ func TestBackupModel_Reconcile_Disabled(t *testing.T) {
 	t.Run("clears BackupStatus when previously set and backup is disabled", func(t *testing.T) {
 		// Arrange
 		cluster := newTestCluster("c1", "ns1")
-		cluster.Status.BackupStatus = &enterprisev4.BackupStatus{
-			VolumeSnapshot: &enterprisev4.VolumeSnapshotBackupStatus{Enabled: true},
+		cluster.Status.BackupStatus = &platformv1alpha1.BackupStatus{
+			VolumeSnapshot: &platformv1alpha1.VolumeSnapshotBackupStatus{Enabled: true},
 		}
 		cfg := newTestMergedConfig(false, "")
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
 		model := newTestBackupModel(c, scheme, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act — status is cleared in Observe, not Reconcile
-		reconcileErr := model.Reconcile(context.Background())
-		_, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		_, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.NoError(t, err)
@@ -243,7 +247,7 @@ func TestBackupModel_Reconcile_Disabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		err := model.Reconcile(context.Background())
+		err := model.Reconcile(t.Context())
 
 		// Assert — model asks the backend to delete both deterministic names; the ownership
 		// guard that keeps foreign objects safe lives in (and is tested by) the adapter.
@@ -260,7 +264,7 @@ func TestBackupModel_Reconcile_Disabled(t *testing.T) {
 		model := newTestBackupModel(c, scheme, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		err := model.Reconcile(context.Background())
+		err := model.Reconcile(t.Context())
 
 		// Assert
 		require.NoError(t, err)
@@ -282,7 +286,7 @@ func TestBackupModel_Reconcile_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		err := model.Reconcile(context.Background())
+		err := model.Reconcile(t.Context())
 
 		// Assert — model passes the engine-agnostic spec; cron six-field conversion, CNPG method
 		// mapping and object creation are the adapter's job (tested in infrastructure/cnpg).
@@ -304,7 +308,7 @@ func TestBackupModel_Reconcile_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		err := model.Reconcile(context.Background())
+		err := model.Reconcile(t.Context())
 
 		// Assert — the model always drives EnsureScheduled with the desired schedule; whether the
 		// adapter creates or updates the underlying object is the adapter's concern.
@@ -318,12 +322,12 @@ func TestBackupModel_Reconcile_Enabled(t *testing.T) {
 		// Arrange
 		cluster := newTestCluster("c1", "ns1")
 		cfg := newTestMergedConfig(true, "0 2 * * *")
-		cfg.CNPG.Backup.Target = ptr.To("primary")
+		cfg.CNPG.Backup.Target = new("primary")
 		backend := &spyBackupBackend{}
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		err := model.Reconcile(context.Background())
+		err := model.Reconcile(t.Context())
 
 		// Assert
 		require.NoError(t, err)
@@ -341,12 +345,12 @@ func TestBackupModel_Reconcile_Enabled(t *testing.T) {
 		model := newTestBackupModel(c, scheme, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 		// Act
-		reconcileErr := model.Reconcile(context.Background())
-		health, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.Error(t, err)
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 		assert.Equal(t, reasonBackupProviderMissing, health.Reason)
 	})
 }
@@ -360,12 +364,12 @@ func TestBackupModel_Reconcile_CreateError(t *testing.T) {
 	model := newTestBackupModelWithBackend(backend, emitter, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 	// Act
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	// Assert — the model turns a backend ensure error into a failed health + warning event.
 	require.Error(t, err)
-	assert.Equal(t, pgcConstants.Failed, health.State)
+	assert.Equal(t, pgcconstants.Failed, health.State)
 	assert.Len(t, emitter.warnings, 1)
 }
 
@@ -377,12 +381,12 @@ func TestBackupModel_Reconcile_DeleteError(t *testing.T) {
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 	// Act
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	// Assert
 	require.Error(t, err)
-	assert.Equal(t, pgcConstants.Failed, health.State)
+	assert.Equal(t, pgcconstants.Failed, health.State)
 }
 
 // --- Observe ---
@@ -396,11 +400,11 @@ func TestBackupModel_Observe_Disabled(t *testing.T) {
 	model := newTestBackupModel(c, scheme, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg)
 
 	// Act
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 
 	// Assert
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	assert.Equal(t, reasonBackupDisabled, health.Reason)
 }
 
@@ -418,11 +422,11 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, emitter, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 		// Act
-		health, err := model.Observe(context.Background(), nil)
+		health, err := model.Observe(t.Context(), nil)
 
 		// Assert
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 		assert.Equal(t, reasonBackupConfigured, health.Reason)
 		require.NotNil(t, cluster.Status.BackupStatus)
 		require.NotNil(t, cluster.Status.BackupStatus.VolumeSnapshot)
@@ -438,11 +442,11 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 		// Act
-		health, err := model.Observe(context.Background(), nil)
+		health, err := model.Observe(t.Context(), nil)
 
 		// Assert
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Pending, health.State)
+		assert.Equal(t, pgcconstants.Pending, health.State)
 		assert.Equal(t, reasonScheduledBackupCreated, health.Reason)
 	})
 
@@ -454,11 +458,11 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 		// Act
-		health, err := model.Observe(context.Background(), nil)
+		health, err := model.Observe(t.Context(), nil)
 
 		// Assert
 		require.Error(t, err)
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 	})
 
 	t.Run("populates schedule times from ScheduleResult", func(t *testing.T) {
@@ -473,11 +477,11 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 		// Act
-		health, err := model.Observe(context.Background(), nil)
+		health, err := model.Observe(t.Context(), nil)
 
 		// Assert — schedule times are copied into in-memory cluster status; writeComponentStatus persists them
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 		require.NotNil(t, cluster.Status.BackupStatus)
 		require.NotNil(t, cluster.Status.BackupStatus.VolumeSnapshot)
 		assert.WithinDuration(t, now.Time, cluster.Status.BackupStatus.VolumeSnapshot.LastScheduleTime.Time, time.Second)
@@ -491,7 +495,7 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		// guard and silently dropped when condition/generation are unchanged.
 		cluster := newTestCluster("c1", "ns1")
 		cfg := newTestMergedConfig(true, "0 2 * * *")
-		ctx := context.Background()
+		ctx := t.Context()
 
 		// Pre-populate the condition as already Ready so it won't change this cycle.
 		now1 := metav1.NewTime(metav1.Now().Add(-time.Hour))
@@ -501,8 +505,8 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 			Status: metav1.ConditionTrue,
 			Reason: string(reasonBackupConfigured),
 		}}
-		cluster.Status.BackupStatus = &enterprisev4.BackupStatus{
-			VolumeSnapshot: &enterprisev4.VolumeSnapshotBackupStatus{
+		cluster.Status.BackupStatus = &platformv1alpha1.BackupStatus{
+			VolumeSnapshot: &platformv1alpha1.VolumeSnapshotBackupStatus{
 				Enabled: true, LastScheduleTime: &now1, NextScheduleTime: &next1,
 			},
 		}
@@ -517,7 +521,7 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 			"c1-backup": {Exists: true, LastScheduleTime: &now2, NextScheduleTime: &next2},
 		}}
 
-		updater := func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+		updater := func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 			return setStatusFromHealth(ctx, c, nil, cluster, before, health)
 		}
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, updater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
@@ -526,8 +530,8 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 
 		// Assert — schedule times are copied into in-memory cluster status; writeComponentStatus persists them
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
-		persisted := &enterprisev4.PostgresCluster{}
+		assert.Equal(t, pgcconstants.Ready, health.State)
+		persisted := &platformv1alpha1.PostgresCluster{}
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "c1", Namespace: "ns1"}, persisted))
 		require.NotNil(t, persisted.Status.BackupStatus)
 		require.NotNil(t, persisted.Status.BackupStatus.VolumeSnapshot)
@@ -544,13 +548,13 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 		cfg := newTestMergedConfig(true, "0 2 * * *")
 		now := metav1.Now()
 		next := metav1.NewTime(now.Add(24 * time.Hour))
-		ctx := context.Background()
+		ctx := t.Context()
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).WithStatusSubresource(cluster).Build()
 		backend := &spyBackupBackend{schedules: map[string]backuptypes.ScheduleResult{
 			"c1-backup": {Exists: true, LastScheduleTime: &now, NextScheduleTime: &next},
 		}}
 
-		updater := func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+		updater := func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 			return setStatusFromHealth(ctx, c, nil, cluster, before, health)
 		}
 		model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, updater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
@@ -560,8 +564,8 @@ func TestBackupModel_Observe_Enabled(t *testing.T) {
 
 		// Assert — BackupStatus must be readable from the API server after Observe
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Ready, health.State)
-		persisted := &enterprisev4.PostgresCluster{}
+		assert.Equal(t, pgcconstants.Ready, health.State)
+		persisted := &platformv1alpha1.PostgresCluster{}
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "c1", Namespace: "ns1"}, persisted))
 		require.NotNil(t, persisted.Status.BackupStatus)
 		require.NotNil(t, persisted.Status.BackupStatus.VolumeSnapshot)
@@ -580,21 +584,21 @@ func TestGetMergedConfig_BackupMerge(t *testing.T) {
 
 	t.Run("cluster inherits class backup when cluster has no backup", func(t *testing.T) {
 		// Arrange
-		class := &enterprisev4.PostgresClusterClass{
+		class := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
-					Backup: &enterprisev4.BackupConfig{
-						Enabled:  ptr.To(true),
-						Schedule: ptr.To("0 2 * * *"),
+					Backup: &platformv1alpha1.BackupConfig{
+						Enabled:  new(true),
+						Schedule: new("0 2 * * *"),
 					},
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{}}
+		cluster := &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}
 
 		// Act
 		cfg := GetMergedConfig(class, cluster)
@@ -608,23 +612,23 @@ func TestGetMergedConfig_BackupMerge(t *testing.T) {
 
 	t.Run("cluster overrides schedule but inherits enabled from class", func(t *testing.T) {
 		// Arrange
-		class := &enterprisev4.PostgresClusterClass{
+		class := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
-					Backup: &enterprisev4.BackupConfig{
-						Enabled:  ptr.To(true),
-						Schedule: ptr.To("0 2 * * *"),
+					Backup: &platformv1alpha1.BackupConfig{
+						Enabled:  new(true),
+						Schedule: new("0 2 * * *"),
 					},
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Backup: &enterprisev4.BackupConfig{Schedule: ptr.To("30 3 * * *")},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Backup: &platformv1alpha1.BackupConfig{Schedule: new("30 3 * * *")},
 			},
 		}
 
@@ -640,23 +644,23 @@ func TestGetMergedConfig_BackupMerge(t *testing.T) {
 
 	t.Run("cluster overrides enabled but inherits schedule from class", func(t *testing.T) {
 		// Arrange
-		class := &enterprisev4.PostgresClusterClass{
+		class := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
-					Backup: &enterprisev4.BackupConfig{
-						Enabled:  ptr.To(true),
-						Schedule: ptr.To("0 2 * * *"),
+					Backup: &platformv1alpha1.BackupConfig{
+						Enabled:  new(true),
+						Schedule: new("0 2 * * *"),
 					},
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Backup: &enterprisev4.BackupConfig{Enabled: ptr.To(false)},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Backup: &platformv1alpha1.BackupConfig{Enabled: new(false)},
 			},
 		}
 
@@ -672,19 +676,19 @@ func TestGetMergedConfig_BackupMerge(t *testing.T) {
 
 	t.Run("error when enabled true but no schedule after merge", func(t *testing.T) {
 		// Arrange
-		class := &enterprisev4.PostgresClusterClass{
+		class := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{
-			Spec: enterprisev4.PostgresClusterSpec{
-				Backup: &enterprisev4.BackupConfig{Enabled: ptr.To(true)},
+		cluster := &platformv1alpha1.PostgresCluster{
+			Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+				Backup: &platformv1alpha1.BackupConfig{Enabled: new(true)},
 			},
 		}
 
@@ -699,17 +703,17 @@ func TestGetMergedConfig_BackupMerge(t *testing.T) {
 
 	t.Run("no error when backup nil on both", func(t *testing.T) {
 		// Arrange
-		class := &enterprisev4.PostgresClusterClass{
+		class := &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
-				Config: &enterprisev4.PostgresClusterClassConfig{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
+				Config: &platformv1alpha1.PostgresClusterClassConfig{
 					Instances:       &classInstances,
 					PostgresVersion: &classVersion,
 					Storage:         &classStorage,
 				},
 			},
 		}
-		cluster := &enterprisev4.PostgresCluster{Spec: enterprisev4.PostgresClusterSpec{}}
+		cluster := &platformv1alpha1.PostgresCluster{Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}
 
 		// Act
 		cfg := GetMergedConfig(class, cluster)
@@ -745,7 +749,7 @@ func TestNormalizeCNPGClusterSpec_Backup(t *testing.T) {
 					ClassName:              "csi-snapclass",
 					WalClassName:           "csi-wal-snapclass",
 					SnapshotOwnerReference: cnpgv1.SnapshotOwnerReference("cluster"),
-					Online:                 ptr.To(true),
+					Online:                 new(true),
 					Labels:                 map[string]string{"env": "prod"},
 					Annotations:            map[string]string{"backup.io/tier": "gold"},
 				},
@@ -761,7 +765,7 @@ func TestNormalizeCNPGClusterSpec_Backup(t *testing.T) {
 		assert.Equal(t, "csi-snapclass", normalized.Backup.VolumeSnapshotClass)
 		assert.Equal(t, "csi-wal-snapclass", normalized.Backup.WalClassName)
 		assert.Equal(t, "cluster", normalized.Backup.SnapshotOwnerReference)
-		assert.Equal(t, ptr.To(true), normalized.Backup.Online)
+		assert.Equal(t, new(true), normalized.Backup.Online)
 		assert.Equal(t, map[string]string{"env": "prod"}, normalized.Backup.Labels)
 		assert.Equal(t, map[string]string{"backup.io/tier": "gold"}, normalized.Backup.Annotations)
 	})
@@ -790,14 +794,14 @@ func TestBuildCNPGBackupConfiguration(t *testing.T) {
 	t.Run("builds complete config", func(t *testing.T) {
 		// Arrange
 		cfg := &MergedConfig{
-			CNPG: &enterprisev4.CNPGConfig{
-				Backup: &enterprisev4.CNPGBackupConfig{
-					Target: ptr.To("prefer-standby"),
-					VolumeSnapshot: &enterprisev4.CNPGVolumeSnapshotConfig{
-						ClassName:              ptr.To("csi-snap"),
-						WalClassName:           ptr.To("csi-wal"),
-						SnapshotOwnerReference: ptr.To("cluster"),
-						Online:                 ptr.To(true),
+			CNPG: &platformv1alpha1.CNPGConfig{
+				Backup: &platformv1alpha1.CNPGBackupConfig{
+					Target: new("prefer-standby"),
+					VolumeSnapshot: &platformv1alpha1.CNPGVolumeSnapshotConfig{
+						ClassName:              new("csi-snap"),
+						WalClassName:           new("csi-wal"),
+						SnapshotOwnerReference: new("cluster"),
+						Online:                 new(true),
 						Labels:                 map[string]string{"team": "platform"},
 						Annotations:            map[string]string{"cost-center": "infra"},
 					},
@@ -815,7 +819,7 @@ func TestBuildCNPGBackupConfiguration(t *testing.T) {
 		assert.Equal(t, "csi-snap", result.VolumeSnapshot.ClassName)
 		assert.Equal(t, "csi-wal", result.VolumeSnapshot.WalClassName)
 		assert.Equal(t, cnpgv1.SnapshotOwnerReference("cluster"), result.VolumeSnapshot.SnapshotOwnerReference)
-		assert.Equal(t, ptr.To(true), result.VolumeSnapshot.Online)
+		assert.Equal(t, new(true), result.VolumeSnapshot.Online)
 		assert.Equal(t, map[string]string{"team": "platform"}, result.VolumeSnapshot.Labels)
 		assert.Equal(t, map[string]string{"cost-center": "infra"}, result.VolumeSnapshot.Annotations)
 	})
@@ -823,9 +827,9 @@ func TestBuildCNPGBackupConfiguration(t *testing.T) {
 	t.Run("nil target omits target", func(t *testing.T) {
 		// Arrange
 		cfg := &MergedConfig{
-			CNPG: &enterprisev4.CNPGConfig{
-				Backup: &enterprisev4.CNPGBackupConfig{
-					VolumeSnapshot: &enterprisev4.CNPGVolumeSnapshotConfig{ClassName: ptr.To("snap")},
+			CNPG: &platformv1alpha1.CNPGConfig{
+				Backup: &platformv1alpha1.CNPGBackupConfig{
+					VolumeSnapshot: &platformv1alpha1.CNPGVolumeSnapshotConfig{ClassName: new("snap")},
 				},
 			},
 		}
@@ -871,7 +875,7 @@ func TestBuildCNPGClusterSpec_Backup(t *testing.T) {
 		cfg := newTestMergedConfig(true, "0 2 * * *")
 
 		// Act
-		spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
 
 		// Assert
 		require.NotNil(t, spec.Backup)
@@ -885,7 +889,7 @@ func TestBuildCNPGClusterSpec_Backup(t *testing.T) {
 		cfg := newTestMergedConfig(false, "")
 
 		// Act
-		spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
 
 		// Assert
 		assert.Nil(t, spec.Backup)
@@ -897,7 +901,7 @@ func TestBuildCNPGClusterSpec_Backup(t *testing.T) {
 		cfg.CNPG.Backup = nil
 
 		// Act
-		spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
 
 		// Assert
 		assert.Nil(t, spec.Backup)
@@ -916,7 +920,7 @@ func TestBackupModel_Reconcile_EnsurePassesOwner(t *testing.T) {
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
 	// Act
-	err := model.Reconcile(context.Background())
+	err := model.Reconcile(t.Context())
 
 	// Assert
 	require.NoError(t, err)
@@ -952,11 +956,11 @@ func TestBackupModel_ContractsNotReady(t *testing.T) {
 
 		// Act — simulate runComponents: CheckContracts error is passed as reconcileErr, Reconcile is skipped
 		contractErr := model.CheckContracts()
-		health, err := model.Observe(context.Background(), contractErr)
+		health, err := model.Observe(t.Context(), contractErr)
 
 		// Assert
 		require.NoError(t, err)
-		assert.Equal(t, pgcConstants.Pending, health.State)
+		assert.Equal(t, pgcconstants.Pending, health.State)
 		assert.Equal(t, reasonUpstreamNotReady, health.Reason)
 	})
 }
@@ -973,11 +977,11 @@ func newTestMergedConfigBarman(schedule string) *MergedConfig {
 	return cfg
 }
 
-func newTestBarmanObjectStoreConfig() *enterprisev4.CNPGBarmanObjectStoreConfig {
-	return &enterprisev4.CNPGBarmanObjectStoreConfig{
+func newTestBarmanObjectStoreConfig() *platformv1alpha1.CNPGBarmanObjectStoreConfig {
+	return &platformv1alpha1.CNPGBarmanObjectStoreConfig{
 		DestinationPath: "s3://test-bucket/clusters/",
-		S3Credentials: enterprisev4.CNPGBarmanS3Credentials{
-			AccessKeyId:     corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s3-creds"}, Key: "accessKeyId"},
+		S3Credentials: platformv1alpha1.CNPGBarmanS3Credentials{
+			AccessKeyID:     corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s3-creds"}, Key: "accessKeyId"},
 			SecretAccessKey: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s3-creds"}, Key: "secretAccessKey"},
 		},
 	}
@@ -1023,7 +1027,7 @@ func TestEffectiveBackupProvider(t *testing.T) {
 			name: "disabled",
 			cfg: func() *MergedConfig {
 				cfg := newTestMergedConfig(true, "0 2 * * *")
-				cfg.Spec.Backup.Enabled = ptr.To(false)
+				cfg.Spec.Backup.Enabled = new(false)
 				return cfg
 			}(),
 			wantOK: false,
@@ -1056,7 +1060,7 @@ func TestBackupModel_Barman_EnsuresPluginScheduledBackup(t *testing.T) {
 	backend := &spyBackupBackend{}
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	// Barman-only config ensures the object-store ScheduledBackup with the plugin method...
 	spec, ok := backend.ensuredByName("c1-backup-objectstore")
@@ -1079,10 +1083,10 @@ func TestBackupModel_Barman_PopulatesObjectStoreStatus(t *testing.T) {
 	}}
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	require.NotNil(t, cluster.Status.BackupStatus)
 	require.NotNil(t, cluster.Status.BackupStatus.ObjectStore)
 	assert.True(t, cluster.Status.BackupStatus.ObjectStore.Enabled)
@@ -1098,7 +1102,7 @@ func TestBackupModel_DualProvider_EnsuresBothScheduledBackups(t *testing.T) {
 	backend := &spyBackupBackend{}
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	vs, ok := backend.ensuredByName("c1-backup")
 	require.True(t, ok)
@@ -1120,10 +1124,10 @@ func TestBackupModel_DualProvider_PopulatesBothStatuses(t *testing.T) {
 	}}
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Ready, health.State)
+	assert.Equal(t, pgcconstants.Ready, health.State)
 	require.NotNil(t, cluster.Status.BackupStatus)
 	require.NotNil(t, cluster.Status.BackupStatus.VolumeSnapshot)
 	assert.True(t, cluster.Status.BackupStatus.VolumeSnapshot.Enabled)
@@ -1140,10 +1144,10 @@ func TestBackupModel_DualProvider_PendingUntilBothScheduledBackupsExist(t *testi
 	}}
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, newTestCNPGCluster("c1", "ns1"))
 
-	health, err := model.Observe(context.Background(), nil)
+	health, err := model.Observe(t.Context(), nil)
 
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Pending, health.State)
+	assert.Equal(t, pgcconstants.Pending, health.State)
 }
 
 func TestBackupModel_DualProvider_GCsObjectStoreBackupWhenProviderRemoved(t *testing.T) {
@@ -1155,7 +1159,7 @@ func TestBackupModel_DualProvider_GCsObjectStoreBackupWhenProviderRemoved(t *tes
 	cfg := newTestMergedConfig(true, "0 2 * * *")
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	// The volume-snapshot provider is ensured; the stale object-store name is asked to be deleted.
 	// The adapter's ownership guard (tested there) protects foreign objects with the same name.
@@ -1178,17 +1182,43 @@ func TestBackupModel_Reconcile_DeletesAllNamesWhenDisabled(t *testing.T) {
 	cfg := newTestMergedConfig(false, "")
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	assert.Empty(t, backend.ensured)
 	assert.ElementsMatch(t, []string{"c1-backup", "c1-backup-objectstore"}, backend.deletedNames())
 }
 
+func TestBackupModel_Reconcile_DeletesPriorEnvironmentNamesWhenDisabled(t *testing.T) {
+	cluster := newTestCluster("c1", "ns1")
+	cluster.Status.ProvisionerRef = &corev1.ObjectReference{Name: "c1-green", Namespace: cluster.Namespace}
+	cluster.Status.PostgresMajorUpgradeStatus = []platformv1alpha1.PostgresMajorUpgradeStatus{{
+		BlueGreen: &platformv1alpha1.PostgresBlueGreenUpgradeStatus{
+			Blue:  &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: "c1-blue"}},
+			Green: &platformv1alpha1.BlueGreenEnvironmentStatus{Ref: corev1.ObjectReference{Name: "c1-green"}},
+		},
+	}}
+	backend := &spyBackupBackend{}
+	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, newTestMergedConfig(false, ""), newTestCNPGCluster("c1-green", "ns1"))
+	model.contracts.Authority = testClusterCard(cluster, "c1-green", "")
+	model.contracts.Authority.Managed = append(model.contracts.Authority.Managed,
+		testEnvironment(cluster, "c1", "", identitytypes.EnvironmentRoleRetained),
+		testEnvironment(cluster, "c1-blue", "", identitytypes.EnvironmentRoleRetained),
+	)
+
+	require.NoError(t, model.Reconcile(t.Context()))
+
+	assert.ElementsMatch(t, []string{
+		"c1-backup", "c1-backup-objectstore",
+		"c1-blue-backup", "c1-blue-backup-objectstore",
+		"c1-green-backup", "c1-green-backup-objectstore",
+	}, backend.deletedNames())
+}
+
 func TestBuildCNPGClusterSpec_BarmanDisabledOmitsPlugin(t *testing.T) {
 	cfg := newTestMergedConfigBarman("0 2 * * *")
-	cfg.Spec.Backup.Enabled = ptr.To(false)
+	cfg.Spec.Backup.Enabled = new(false)
 
-	spec := buildCNPGClusterSpec(cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
+	spec := mustBuildCNPGClusterSpec(t, cnpgv1.ClusterSpec{}, cfg, "c1", "secret", false)
 
 	assert.Nil(t, spec.Backup)
 	assert.Empty(t, spec.Plugins)
@@ -1203,7 +1233,7 @@ func TestBuildCNPGClusterSpec_PreservesForeignPlugins(t *testing.T) {
 			},
 		}
 
-		spec := buildCNPGClusterSpec(live, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, live, cfg, "c1", "secret", false)
 
 		names := make([]string, 0, len(spec.Plugins))
 		for _, p := range spec.Plugins {
@@ -1223,7 +1253,7 @@ func TestBuildCNPGClusterSpec_PreservesForeignPlugins(t *testing.T) {
 			},
 		}
 
-		spec := buildCNPGClusterSpec(live, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, live, cfg, "c1", "secret", false)
 
 		var barmanCount int
 		for _, p := range spec.Plugins {
@@ -1238,7 +1268,7 @@ func TestBuildCNPGClusterSpec_PreservesForeignPlugins(t *testing.T) {
 
 	t.Run("drops stale barman plugin when backups disabled", func(t *testing.T) {
 		cfg := newTestMergedConfigBarman("0 2 * * *")
-		cfg.Spec.Backup.Enabled = ptr.To(false)
+		cfg.Spec.Backup.Enabled = new(false)
 		live := cnpgv1.ClusterSpec{
 			Plugins: []cnpgv1.PluginConfiguration{
 				{Name: "some-other.plugin.io"},
@@ -1246,7 +1276,7 @@ func TestBuildCNPGClusterSpec_PreservesForeignPlugins(t *testing.T) {
 			},
 		}
 
-		spec := buildCNPGClusterSpec(live, cfg, "c1", "secret", false)
+		spec := mustBuildCNPGClusterSpec(t, live, cfg, "c1", "secret", false)
 
 		require.Len(t, spec.Plugins, 1)
 		assert.Equal(t, "some-other.plugin.io", spec.Plugins[0].Name)
@@ -1263,9 +1293,9 @@ func TestBackupModel_NilTarget_UsesDefault(t *testing.T) {
 	model := newTestBackupModelWithBackend(backend, noopBackupEmitter{}, noopHealthUpdater, cluster, cfg, cnpg)
 
 	require.NotPanics(t, func() {
-		_ = model.Reconcile(context.Background())
+		_ = model.Reconcile(t.Context())
 	})
-	require.NoError(t, model.Reconcile(context.Background()))
+	require.NoError(t, model.Reconcile(t.Context()))
 
 	spec, ok := backend.ensuredByName("c1-backup")
 	require.True(t, ok)

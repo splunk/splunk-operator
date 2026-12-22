@@ -16,15 +16,16 @@ package postgrescontrollers
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	pgtesthelpers "github.com/splunk/splunk-operator/test/postgrescontrollers/helpers"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/test/testenv"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -51,11 +52,13 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 			kubeClient := testcaseEnvInst.GetKubeClient()
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "storage-resize", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -64,7 +67,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -78,7 +81,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for PostgresCluster to return to Ready with updated storage")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -101,11 +104,13 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 			kubeClient := testcaseEnvInst.GetKubeClient()
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "resources-change", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
+					ClusterDeletionPolicy: new("Delete"),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -114,7 +119,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -133,7 +138,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for PostgresCluster to return to Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -157,12 +162,14 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 			kubeClient := testcaseEnvInst.GetKubeClient()
 
 			pgClass := createPGClass(ctx, kubeClient, ns)
-			pgCluster := &enterprisev4.PostgresCluster{
+			pgClusterImages, imageErr := pgtesthelpers.PostgresImages()
+			Expect(imageErr).To(Succeed())
+			pgCluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "horiz-scale", Namespace: ns},
-				Spec: enterprisev4.PostgresClusterSpec{
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgClusterImages,
 					Class:                 pgClass.Name,
-					ClusterDeletionPolicy: ptr.To("Delete"),
-					Instances:             ptr.To(int32(1)),
+					ClusterDeletionPolicy: new("Delete"),
+					Instances:             new(int32(1)),
 				},
 			}
 			Expect(kubeClient.Create(ctx, pgCluster)).To(Succeed())
@@ -171,7 +178,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for single-instance PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -179,7 +186,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("scaling instances to 3")
 			patch := client.MergeFrom(pgCluster.DeepCopy())
-			pgCluster.Spec.Instances = ptr.To(int32(3))
+			pgCluster.Spec.Instances = new(int32(3))
 			Expect(kubeClient.Patch(ctx, pgCluster, patch)).To(Succeed())
 
 			// Phase should hold Provisioning while replicas are being created. Asserting
@@ -188,7 +195,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 			// count — the two together can't both be satisfied by a stale read.
 			By("observing Provisioning phase with ReadyInstances below target during scale-out")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Provisioning"))
@@ -198,7 +205,7 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("waiting for 3-instance PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))
@@ -215,12 +222,12 @@ var _ = Describe("postgrescontrollers, integration, postgres-scaling", Label("ti
 
 			By("scaling instances back to 1")
 			patch = client.MergeFrom(pgCluster.DeepCopy())
-			pgCluster.Spec.Instances = ptr.To(int32(1))
+			pgCluster.Spec.Instances = new(int32(1))
 			Expect(kubeClient.Patch(ctx, pgCluster, patch)).To(Succeed())
 
 			By("waiting for 1-instance PostgresCluster to reach Ready")
 			Eventually(func(g Gomega) {
-				pc := &enterprisev4.PostgresCluster{}
+				pc := &platformv1alpha1.PostgresCluster{}
 				g.Expect(kubeClient.Get(ctx, clusterKey, pc)).To(Succeed())
 				g.Expect(pc.Status.Phase).NotTo(BeNil())
 				g.Expect(*pc.Status.Phase).To(Equal("Ready"))

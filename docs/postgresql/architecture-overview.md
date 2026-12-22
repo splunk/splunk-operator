@@ -8,14 +8,9 @@ nav_order: 1
 
 This page is the map of how the Splunk Operator manages PostgreSQL. It shows the
 components involved, how each controller reconciles, and the lifecycle phases a
-`PostgresCluster` and `PostgresDatabase` move through. For the *why* behind each
-decision, follow the linked [Architecture Decision Records](adr/README.md);
-for the condensed problem/alternatives/chosen-approach narrative, see the
-[RFC summary](rfc-summary.md).
+`PostgresCluster` and `PostgresDatabase` move through.
 
-> Diagrams below are authored as Mermaid, embedded directly in this page —
-> GitLab renders `` ```mermaid `` fences inline, so no separate build step or
-> PNG is needed.
+> Diagrams below are authored in Mermaid and embedded directly in this page.
 
 ## The big picture
 
@@ -25,8 +20,7 @@ resources into CNPG objects, credentials, and connection metadata:
 
 - **`PostgresClusterClass`** — a cluster-scoped, immutable template + platform
   policy (provisioner, sizing defaults, backup and pooler policy). Owned by the
-  platform team. See [ADR-0001](adr/0001-crd-structure-and-api-group.md) and
-  [ADR-0005](adr/0005-postgresclusterclass-abstraction.md).
+  platform team.
 - **`PostgresCluster`** — one PostgreSQL cluster. References a class by name and
   applies guard-railed overrides. Owns a CNPG `Cluster`, optional PgBouncer
   `Pooler`s, backup objects, the superuser `Secret`, and a connection-info
@@ -43,7 +37,7 @@ C4Container
 
     System_Boundary(operator_boundary, "Splunk Operator") {
         Container(pcc_ctrl, "PostgresClusterClass", "CRD (cluster-scoped)", "Immutable template + platform policy")
-        Container(pc_ctrl, "PostgresCluster controller", "controller-runtime", "Component pipeline: secret, objectStore, cluster, roles, pooler, backup, configMap")
+        Container(pc_ctrl, "PostgresCluster controller", "controller-runtime", "Component pipeline: secret, objectStore, server TLS, cluster, roles, pooler, backup, configMap")
         Container(pdb_ctrl, "PostgresDatabase controller", "controller-runtime", "Linear pipeline: cluster to secrets to configMaps to roles to databases to privileges")
     }
 
@@ -90,7 +84,7 @@ C4Container
     UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
 ```
 
-Key relationships (see [ADR-0003](adr/0003-cnpg-integration-and-drift-reconciliation.md)):
+Key relationships:
 
 - One `PostgresCluster` owns exactly one CNPG `Cluster` via a controller owner
   reference; `Owns()` watches heal out-of-band edits and deletions for most
@@ -105,17 +99,14 @@ Key relationships (see [ADR-0003](adr/0003-cnpg-integration-and-drift-reconcilia
   declaratively, and a one-time post-restore credential sweep that disables
   recovered roles' stale login credentials on snapshot/object-storage restores.
 - Pooling is a class-defined capability with per-cluster enablement; RW and RO
-  poolers are separate CNPG `Pooler` CRs, RO gated on effective instances ≥ 2
-  (see [ADR-0004](adr/0004-pgbouncer-integration-model.md)).
+  poolers are separate CNPG `Pooler` CRs, RO gated on effective instances ≥ 2.
 - Consumers connect using the connection-info `ConfigMap` (endpoints) and the
   per-database role `Secret` (credentials). The superuser secret may be supplied
   externally via the External Secrets Operator.
 
 ## Reconcile flows
 
-The two controllers use **deliberately different** reconcile shapes (see
-[ADR-0002](adr/0002-actuate-converge-reconcile-pattern.md), which extends
-CPI-1961):
+The two controllers use different reconcile flows:
 
 - **`PostgresCluster`** runs an ordered **component pipeline**. Each component
   implements a two-phase *Reconcile (actuate) → Observe (converge)* contract
@@ -129,6 +120,17 @@ CPI-1961):
 - **`PostgresDatabase`** runs a **linear pipeline** that accumulates conditions:
   `ClusterValidation → CredentialProvisioning → ConnectionMetadata → Roles →
   DatabaseProvisioning → RWRolePrivileges`, persisting status between steps.
+
+Both statuses additionally expose an aggregate `Ready` condition, derived purely
+from `Phase` at the same choke point(s) that write it (`applyStatus` for
+`PostgresDatabase`; `setStatus`/`setPhaseStatus` for `PostgresCluster`). `Ready`
+is `True` only when `Phase` is `Ready`; otherwise it is `False`, carrying either
+the triggering sub-condition's reason/message (when that sub-condition is itself
+`False`) or a phase-derived reason/message (when a sub-condition reports `True`/
+`Unknown` while the phase is still non-ready, which would otherwise look
+self-contradictory). This lets external tooling (e.g. `kubectl wait
+--for=condition=Ready`, ArgoCD health checks) key off one condition instead of
+reasoning about the whole sub-condition pipeline described below.
 
 **PostgresCluster controller**
 
@@ -174,7 +176,7 @@ flowchart TD
     J -->|"conflict/failed"| K["RolesReady=False, phase Failed"] --> Z2[stop]
     J -->|"waiting for CNPG (pending)"| L["RolesReady=False, phase Provisioning"] --> M[requeue] --> Z3[stop]
     J -->|ok| N["Phase DatabaseProvisioning\n- reconcile CNPG Database CRs (DatabasesReady)"]
-    N --> O["Phase RWRolePrivileges\n- SQL grants for _rw role (PrivilegesReady)"]
+    N --> O["Phase RWRolePrivileges\n- SQL grants for configured RW role (PrivilegesReady)"]
     O --> P[set phase = Ready]
     P --> Z4[stop]
 ```
@@ -217,7 +219,10 @@ stateDiagram-v2
     note right of Ready
         Phase is projected from the CNPG Cluster phase; only the
         top-level reconciler declares Ready, and only once every
-        component observes Ready.
+        component observes Ready. The aggregate Ready *condition*
+        mirrors this phase: it is set True only via setPhaseStatus
+        (the only place Phase=Ready is written), and False via
+        setStatus for every other phase transition.
     end note
 ```
 
@@ -251,13 +256,14 @@ stateDiagram-v2
         at the DatabasesReady step, one step before PrivilegesReady
         - a superuser secret fetch failure in that last step can
         leave phase ReadyDB with PrivilegesReady still False.
+        The aggregate Ready condition mirrors Phase directly, so it
+        flips True at the same PrivilegesReady step where Phase
+        becomes ReadyDB.
     end note
 ```
 
 ## Where to go next
 
-- [Architecture Decision Records](adr/README.md) — the decisions behind this design.
-- [RFC summary](rfc-summary.md) — problem, alternatives, chosen approach.
 - Operational guides: [scaling up](scaling-up.md), [scaling out](scaling-out.md),
   [minor version upgrades](minor-version-upgrade.md),
   [backup to object storage](backup-object-storage.md),

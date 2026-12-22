@@ -17,21 +17,34 @@ package core
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	custommetrics "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/custom_metrics"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
+	monitoring "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/monitoring"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/ptr"
+
+	ctrl "sigs.k8s.io/controller-runtime"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func TestReconcileErrorPassdownToObserve(t *testing.T) {
@@ -40,10 +53,10 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	mergedConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -51,12 +64,12 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}},
 		},
 	}
 
@@ -71,10 +84,10 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			expectedCondition: clusterReady,
 			expectedReason:    reasonClusterGetFailed,
 			build: func(updateStatus healthStatusUpdater) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status: enterprisev4.PostgresClusterStatus{
-						Resources: &enterprisev4.PostgresClusterResources{
+					Status: platformv1alpha1.PostgresClusterStatus{
+						Resources: &platformv1alpha1.PostgresClusterResources{
 							SuperUserSecretRef: &corev1.SecretKeySelector{
 								LocalObjectReference: corev1.LocalObjectReference{Name: "pg1-secret"},
 								Key:                  "password",
@@ -99,11 +112,12 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			expectedCondition: managedRolesReady,
 			expectedReason:    reasonManagedRolesFailed,
 			build: func(updateStatus healthStatusUpdater) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: "default"},
 				}
 				postgresDB := postgresDatabaseWithManagedRoles("app-db", []managedRole{{Name: "app_user", Exists: true}})
 				contracts := &reconcileContracts{
+					EnvironmentNamer: testEnvironmentNamer,
 					CNPGCluster: &cnpgv1.Cluster{
 						ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 						Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
@@ -122,22 +136,23 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			expectedReason:    reasonPoolerReconciliationFailed,
 			build: func(updateStatus healthStatusUpdater) component {
 				poolerInstances := int32(2)
-				poolerMode := enterprisev4.ConnectionPoolerModeTransaction
-				cluster := &enterprisev4.PostgresCluster{
+				poolerMode := platformv1alpha1.ConnectionPoolerModeTransaction
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 				}
 				contracts := &reconcileContracts{
+					EnvironmentNamer: testEnvironmentNamer,
 					CNPGCluster: &cnpgv1.Cluster{
 						ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 						Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
 					},
 				}
 				poolerSpec := mergedConfig.Spec.DeepCopy()
-				poolerSpec.ConnectionPooler = &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}
+				poolerSpec.ConnectionPooler = &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}
 				poolerCfg := &MergedConfig{
 					Spec: poolerSpec,
-					CNPG: &enterprisev4.CNPGConfig{
-						ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{
+					CNPG: &platformv1alpha1.CNPGConfig{
+						ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{
 							Instances: &poolerInstances,
 							Mode:      &poolerMode,
 							Config:    map[string]string{},
@@ -160,11 +175,12 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			expectedCondition: configMapsReady,
 			expectedReason:    reasonConfigMapFailed,
 			build: func(updateStatus healthStatusUpdater) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+					Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 				}
 				contracts := &reconcileContracts{
+					EnvironmentNamer: testEnvironmentNamer,
 					CNPGCluster: &cnpgv1.Cluster{
 						ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 						Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
@@ -187,9 +203,9 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			expectedCondition: secretsReady,
 			expectedReason:    reasonSuperUserSecretFailed,
 			build: func(updateStatus healthStatusUpdater) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+					Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 				}
 				errClient := getErrorClient{
 					Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
@@ -212,7 +228,7 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			// Arrange
 			var written componentHealth
 			var writes int
-			updateStatus := func(_ *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+			updateStatus := func(_ *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 				written = health
 				writes++
 				return nil
@@ -220,14 +236,14 @@ func TestReconcileErrorPassdownToObserve(t *testing.T) {
 			model := tt.build(updateStatus)
 
 			// Act
-			reconcileErr := model.Reconcile(context.Background())
-			health, err := model.Observe(context.Background(), reconcileErr)
+			reconcileErr := model.Reconcile(t.Context())
+			health, err := model.Observe(t.Context(), reconcileErr)
 
 			// Assert
 			require.Error(t, err)
 			require.ErrorIs(t, err, assert.AnError)
 			assert.Equal(t, tt.expectedCondition, health.Condition)
-			assert.Equal(t, pgcConstants.Failed, health.State)
+			assert.Equal(t, pgcconstants.Failed, health.State)
 			assert.Equal(t, tt.expectedReason, health.Reason)
 			assert.Equal(t, failedClusterPhase, health.Phase)
 			assert.NotEmpty(t, health.Message)
@@ -243,10 +259,10 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 	scheme := newTestScheme()
 
 	instances := int32(1)
-	version := "16"
+	version := platformv1alpha1.PostgresMajorVersion17
 	storageSize := resource.MustParse("10Gi")
 	mergedConfig := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -254,12 +270,12 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}},
 		},
 	}
 
@@ -270,10 +286,10 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 		{
 			name: "cluster component emits warning from Observe",
 			build: func(events *captureEventEmitter) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status: enterprisev4.PostgresClusterStatus{
-						Resources: &enterprisev4.PostgresClusterResources{
+					Status: platformv1alpha1.PostgresClusterStatus{
+						Resources: &platformv1alpha1.PostgresClusterResources{
 							SuperUserSecretRef: &corev1.SecretKeySelector{
 								LocalObjectReference: corev1.LocalObjectReference{Name: "pg1-secret"},
 								Key:                  "password",
@@ -296,9 +312,9 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 		{
 			name: "secret component emits warning from Observe",
 			build: func(events *captureEventEmitter) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+					Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 				}
 				errClient := getErrorClient{
 					Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
@@ -314,11 +330,12 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 		{
 			name: "configmap component emits warning from Observe",
 			build: func(events *captureEventEmitter) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-					Status:     enterprisev4.PostgresClusterStatus{Resources: &enterprisev4.PostgresClusterResources{}},
+					Status:     platformv1alpha1.PostgresClusterStatus{Resources: &platformv1alpha1.PostgresClusterResources{}},
 				}
 				contracts := &reconcileContracts{
+					EnvironmentNamer: testEnvironmentNamer,
 					CNPGCluster: &cnpgv1.Cluster{
 						ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 						Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
@@ -339,7 +356,7 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 		{
 			name: "managed roles component emits warning from Observe",
 			build: func(events *captureEventEmitter) component {
-				cluster := &enterprisev4.PostgresCluster{
+				cluster := &platformv1alpha1.PostgresCluster{
 					ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: "default"},
 				}
 				postgresDB := postgresDatabaseWithManagedRoles("app-db", []managedRole{{Name: "app_user", Exists: true}})
@@ -361,11 +378,11 @@ func TestReconcileFailureEmitsWarningFromObserveNotReconcile(t *testing.T) {
 			model := tt.build(events)
 
 			// Reconcile must not emit any warning
-			reconcileErr := model.Reconcile(context.Background())
+			reconcileErr := model.Reconcile(t.Context())
 			assert.Empty(t, events.warnings, "Reconcile must not emit warnings — boundary violation")
 
 			// Observe must emit the warning
-			_, _ = model.Observe(context.Background(), reconcileErr)
+			_, _ = model.Observe(t.Context(), reconcileErr)
 			assert.NotEmpty(t, events.warnings, "Observe must emit warning on reconcile failure")
 		})
 	}
@@ -375,15 +392,15 @@ func TestClusterModelStorageResizeInProgress(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	instances := int32(3)
-	version := "15.13"
+	version := platformv1alpha1.PostgresMajorVersion17 + ".13"
 	storageSize := resource.MustParse("10Gi")
 	cfg := &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			Instances:        &instances,
 			PostgresVersion:  &version,
 			Storage:          &storageSize,
@@ -391,7 +408,7 @@ func TestClusterModelStorageResizeInProgress(t *testing.T) {
 			PostgreSQLConfig: map[string]string{},
 			PgHBA:            []string{},
 		},
-		CNPG: &enterprisev4.CNPGConfig{PrimaryUpdateMethod: ptr.To("restart")},
+		CNPG: &platformv1alpha1.CNPGConfig{PrimaryUpdateMethod: new("restart")},
 	}
 
 	cases := []struct {
@@ -438,10 +455,10 @@ func TestClusterModelStorageResizeInProgress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cluster := &enterprisev4.PostgresCluster{
+			cluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-				Status: enterprisev4.PostgresClusterStatus{
-					Resources: &enterprisev4.PostgresClusterResources{
+				Status: platformv1alpha1.PostgresClusterStatus{
+					Resources: &platformv1alpha1.PostgresClusterResources{
 						SuperUserSecretRef: &corev1.SecretKeySelector{
 							LocalObjectReference: corev1.LocalObjectReference{Name: "pg1-secret"},
 							Key:                  "password",
@@ -452,7 +469,7 @@ func TestClusterModelStorageResizeInProgress(t *testing.T) {
 			model := newClusterModel(
 				fake.NewClientBuilder().WithScheme(scheme).Build(),
 				scheme, noopEventEmitter{}, nil, cluster,
-				&enterprisev4.PostgresClusterClass{},
+				&platformv1alpha1.PostgresClusterClass{},
 				cfg, &reconcileContracts{Secret: &corev1.Secret{}},
 			)
 			model.cnpgCluster = &cnpgv1.Cluster{
@@ -533,12 +550,12 @@ func TestPhaseWaitingForInstancesToBeActive(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := context.Background()
+			ctx := t.Context()
 			scheme := newTestScheme()
-			cluster := &enterprisev4.PostgresCluster{
+			cluster := &platformv1alpha1.PostgresCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-				Spec:       enterprisev4.PostgresClusterSpec{},
-				Status: enterprisev4.PostgresClusterStatus{
+				Spec:       platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()},
+				Status: platformv1alpha1.PostgresClusterStatus{
 					Phase: tt.clusterPhase,
 					Conditions: []metav1.Condition{{
 						Type:    string(clusterReady),
@@ -558,12 +575,12 @@ func TestPhaseWaitingForInstancesToBeActive(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithStatusSubresource(&enterprisev4.PostgresCluster{}).
+				WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
 				WithObjects(cluster).
 				Build()
 			recorder := record.NewFakeRecorder(10)
-			rc := &ReconcileContext{Client: c, Scheme: scheme, Recorder: recorder}
-			updateStatus := func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+			rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+			updateStatus := func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 				oldPhase := ""
 				if cluster.Status.Phase != nil {
 					oldPhase = *cluster.Status.Phase
@@ -585,8 +602,8 @@ func TestPhaseWaitingForInstancesToBeActive(t *testing.T) {
 				rc,
 				updateStatus,
 				cluster,
-				&enterprisev4.PostgresClusterClass{},
-				&MergedConfig{Spec: &enterprisev4.PostgresClusterSpec{Instances: &instances}},
+				&platformv1alpha1.PostgresClusterClass{},
+				&MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: &instances}},
 				&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret"}}},
 			)
 			model.cnpgCluster = cnpg
@@ -599,6 +616,11 @@ func TestPhaseWaitingForInstancesToBeActive(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPhase, health.Phase)
 			assert.Equal(t, tt.wantReason, health.Reason)
+			readyCond := meta.FindStatusCondition(cluster.Status.Conditions, string(readyCondition))
+			require.NotNil(t, readyCond)
+			assert.Equal(t, metav1.ConditionFalse, readyCond.Status)
+			assert.Equal(t, string(tt.wantReason), readyCond.Reason,
+				"non-ready-phase setStatus calls always pair with ConditionFalse, so Ready forwards the failing component's reason verbatim")
 			if tt.wantEvent != "" {
 				assert.NotEmpty(t, health.Message)
 				select {
@@ -622,12 +644,12 @@ func TestPhaseWaitingForInstancesToBeActive(t *testing.T) {
 func TestPhaseFailOverEmitsClusterDegraded(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	scheme := newTestScheme()
 	readyPhase := string(readyClusterPhase)
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-		Status: enterprisev4.PostgresClusterStatus{
+		Status: platformv1alpha1.PostgresClusterStatus{
 			Phase: &readyPhase,
 			Conditions: []metav1.Condition{{
 				Type:    string(clusterReady),
@@ -643,12 +665,12 @@ func TestPhaseFailOverEmitsClusterDegraded(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&enterprisev4.PostgresCluster{}).
+		WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
 		WithObjects(cluster).
 		Build()
 	recorder := record.NewFakeRecorder(10)
-	rc := &ReconcileContext{Client: c, Scheme: scheme, Recorder: recorder}
-	updateStatus := func(before *enterprisev4.PostgresClusterStatus, health componentHealth) error {
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: recorder}
+	updateStatus := func(before *platformv1alpha1.PostgresClusterStatus, health componentHealth) error {
 		oldPhase := ""
 		if cluster.Status.Phase != nil {
 			oldPhase = *cluster.Status.Phase
@@ -665,7 +687,7 @@ func TestPhaseFailOverEmitsClusterDegraded(t *testing.T) {
 	}
 	model := newClusterModel(
 		c, scheme, rc, updateStatus, cluster,
-		&enterprisev4.PostgresClusterClass{},
+		&platformv1alpha1.PostgresClusterClass{},
 		&MergedConfig{},
 		&reconcileContracts{Secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pg1-secret"}}},
 	)
@@ -677,6 +699,10 @@ func TestPhaseFailOverEmitsClusterDegraded(t *testing.T) {
 	assert.Equal(t, pendingClusterPhase, health.Phase)
 	assert.Equal(t, reasonCNPGFailingOver, health.Reason)
 	assert.NotEmpty(t, health.Message)
+	readyCond := meta.FindStatusCondition(cluster.Status.Conditions, string(readyCondition))
+	require.NotNil(t, readyCond)
+	assert.Equal(t, metav1.ConditionFalse, readyCond.Status)
+	assert.Equal(t, string(reasonCNPGFailingOver), readyCond.Reason)
 	select {
 	case event := <-recorder.Events:
 		assert.Contains(t, event, corev1.EventTypeWarning)
@@ -692,33 +718,236 @@ func TestPhaseFailOverEmitsClusterDegraded(t *testing.T) {
 	}
 }
 
+func TestPostgresClusterServiceInitialPhase(t *testing.T) {
+	ready := string(readyClusterPhase)
+	tests := []struct {
+		name            string
+		phase           *string
+		finalizers      []string
+		wantPhase       string
+		wantResult      ctrl.Result
+		wantInitialized bool
+		wantFinalizer   bool
+	}{
+		{
+			name:            "initializes Pending while adding the finalizer",
+			wantPhase:       string(pendingClusterPhase),
+			wantResult:      ctrl.Result{Requeue: true},
+			wantInitialized: true,
+			wantFinalizer:   true,
+		},
+		{
+			name:            "initializes Pending when the finalizer already exists",
+			finalizers:      []string{PostgresClusterFinalizerName},
+			wantPhase:       string(pendingClusterPhase),
+			wantResult:      ctrl.Result{Requeue: true},
+			wantInitialized: true,
+			wantFinalizer:   true,
+		},
+		{
+			name:          "preserves a nonnil phase while adding the finalizer",
+			phase:         &ready,
+			wantPhase:     ready,
+			wantFinalizer: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			scheme := newTestScheme()
+			cluster := newTestCluster("primary", "dbs")
+			cluster.CreationTimestamp = metav1.Now()
+			cluster.Status.Phase = tt.phase
+			cluster.Finalizers = tt.finalizers
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
+				WithObjects(cluster).
+				Build()
+
+			result, err := PostgresClusterService(ctx, &ReconcileContext{
+				Client:    c,
+				APIReader: c,
+				Scheme:    scheme,
+				Recorder:  record.NewFakeRecorder(1),
+			}, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}, nil, nil, nil, nil)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantResult, result)
+			stored := &platformv1alpha1.PostgresCluster{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(cluster), stored))
+			assert.Equal(t, tt.wantFinalizer, controllerutil.ContainsFinalizer(stored, PostgresClusterFinalizerName))
+			require.NotNil(t, stored.Status.Phase)
+			assert.Equal(t, tt.wantPhase, *stored.Status.Phase)
+			if tt.wantInitialized {
+				// Initialization writes the aggregate Ready condition and nothing else, so
+				// external tooling can key off Ready as soon as the phase is observable.
+				require.Len(t, stored.Status.Conditions, 1)
+				readyCond := meta.FindStatusCondition(stored.Status.Conditions, string(readyCondition))
+				require.NotNil(t, readyCond)
+				assert.Equal(t, metav1.ConditionFalse, readyCond.Status)
+				assert.Equal(t, string(pendingClusterPhase), readyCond.Reason)
+				assert.Nil(t, stored.Status.ObservedGeneration)
+				assert.Nil(t, stored.Status.Resources)
+				require.NotNil(t, stored.Status.LastTransitionTime)
+				assert.Equal(t, stored.CreationTimestamp, *stored.Status.LastTransitionTime)
+
+				readinessDuration, completed, err := setPhaseStatus(ctx, c, stored, readyClusterPhase)
+				require.NoError(t, err)
+				assert.True(t, completed)
+				assert.Positive(t, readinessDuration)
+				assert.Nil(t, stored.Status.LastTransitionTime)
+			}
+		})
+	}
+}
+
+func TestPostgresClusterServiceTargetsCustomMetricsAtAuthoritativeEnvironment(t *testing.T) {
+	ctx := t.Context()
+	scheme := newTestScheme()
+	ready := string(readyClusterPhase)
+	cluster := newTestCluster("primary", "dbs")
+	cluster.Spec.Class = "primary-class"
+	cluster.Finalizers = []string{PostgresClusterFinalizerName}
+	cluster.Status.Phase = &ready
+	cluster.Status.ProvisionerRef = &corev1.ObjectReference{
+		APIVersion: cnpgv1.SchemeGroupVersion.String(),
+		Kind:       "Cluster",
+		Name:       "primary-green",
+		Namespace:  cluster.Namespace,
+	}
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster.Spec.Class},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
+		WithObjects(cluster, clusterClass).
+		Build()
+
+	var target monitoring.Target
+	_, err := PostgresClusterService(ctx, &ReconcileContext{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		ClusterCardResolver: identityadapter.NewIdentityResolver(),
+		EnvironmentNamer:    identityadapter.NewIdentityResolver(),
+		ClusterInputFactory: identityadapter.ClusterInputFromPostgresCluster,
+	}, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}, nil, nil,
+		func(_ string, got monitoring.Target) (*custommetrics.Model, error) {
+			target = got
+			return nil, errors.New("stop after target capture")
+		}, nil)
+
+	require.ErrorContains(t, err, "stop after target capture")
+	assert.Equal(t, "primary-green", target.ProviderName)
+}
+
+func TestPostgresClusterServiceReturnsInitialPhaseConflict(t *testing.T) {
+	ctx := t.Context()
+	scheme := newTestScheme()
+	cluster := newTestCluster("primary", "dbs")
+	conflict := apierrors.NewConflict(
+		schema.GroupResource{Group: platformv1alpha1.GroupVersion.Group, Resource: "postgresclusters"},
+		cluster.Name,
+		errors.New("resource version conflict"),
+	)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
+		WithObjects(cluster).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(_ context.Context, _ client.Client, subresource string, _ client.Object, _ ...client.SubResourceUpdateOption) error {
+				if subresource == "status" {
+					return conflict
+				}
+				return nil
+			},
+		}).
+		Build()
+
+	result, err := PostgresClusterService(ctx, &ReconcileContext{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  record.NewFakeRecorder(1),
+	}, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}, nil, nil, nil, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{Requeue: true}, result)
+	stored := &platformv1alpha1.PostgresCluster{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(cluster), stored))
+	assert.True(t, controllerutil.ContainsFinalizer(stored, PostgresClusterFinalizerName))
+	assert.Nil(t, stored.Status.Phase)
+}
+
+func TestPostgresClusterServiceSkipsPendingPhaseDuringDeletion(t *testing.T) {
+	ctx := t.Context()
+	scheme := newTestScheme()
+	deletionTimestamp := metav1.Now()
+	cluster := newTestCluster("primary", "dbs")
+	cluster.DeletionTimestamp = &deletionTimestamp
+	cluster.Finalizers = []string{PostgresClusterFinalizerName}
+	deletePolicy := clusterDeletionPolicyDelete
+	cluster.Spec.ClusterDeletionPolicy = &deletePolicy
+	statusUpdates := 0
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PostgresCluster{}).
+		WithObjects(cluster).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if subresource == "status" {
+					statusUpdates++
+				}
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	result, err := PostgresClusterService(ctx, &ReconcileContext{
+		Client:           c,
+		APIReader:        c,
+		Scheme:           scheme,
+		Recorder:         record.NewFakeRecorder(1),
+		EnvironmentNamer: testEnvironmentNamer,
+	}, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}, nil, noopBackupBackend{}, nil, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+	assert.Zero(t, statusUpdates)
+}
+
 func TestHandleFinalizerUnknownDeletionPolicy(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 
 	now := metav1.Now()
 	unknownPolicy := "delete" // typo — lowercase, not a valid constant
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "pg1",
 			Namespace:         "default",
 			DeletionTimestamp: &now,
 			Finalizers:        []string{PostgresClusterFinalizerName},
 		},
-		Spec: enterprisev4.PostgresClusterSpec{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			ClusterDeletionPolicy: &unknownPolicy,
 		},
 	}
 
 	rc := &ReconcileContext{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build(),
-		Scheme: scheme,
+		Client:           fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build(),
+		Scheme:           scheme,
+		EnvironmentNamer: testEnvironmentNamer,
 	}
 
-	err := handleFinalizer(context.Background(), rc, cluster)
+	err := finalizeManagedEnvironments(t.Context(), rc, cluster, conventionalClusterCard(cluster), noopBackupBackend{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), unknownPolicy)
@@ -766,7 +995,7 @@ func TestRemoveBarmanWALArchiverPlugin(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cnpg := &cnpgv1.Cluster{Spec: cnpgv1.ClusterSpec{Plugins: tt.plugins}}
 
-			removed := removeBarmanWALArchiverPlugin(cnpg)
+			removed := RemoveBarmanWALArchiverPlugin(cnpg)
 
 			assert.Equal(t, tt.expectedRemoved, removed)
 			gotNames := make([]string, 0, len(cnpg.Spec.Plugins))
@@ -782,13 +1011,13 @@ func TestHandleFinalizerRetainStripsBarmanPlugin(t *testing.T) {
 	t.Parallel()
 
 	scheme := runtime.NewScheme()
-	require.NoError(t, enterprisev4.AddToScheme(scheme))
+	require.NoError(t, platformv1alpha1.AddToScheme(scheme))
 	require.NoError(t, cnpgv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	now := metav1.Now()
 	retain := clusterDeletionPolicyRetain
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "pg1",
 			Namespace:         "default",
@@ -796,7 +1025,7 @@ func TestHandleFinalizerRetainStripsBarmanPlugin(t *testing.T) {
 			DeletionTimestamp: &now,
 			Finalizers:        []string{PostgresClusterFinalizerName},
 		},
-		Spec: enterprisev4.PostgresClusterSpec{
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
 			ClusterDeletionPolicy: &retain,
 		},
 	}
@@ -806,28 +1035,28 @@ func TestHandleFinalizerRetainStripsBarmanPlugin(t *testing.T) {
 			Name:      "pg1",
 			Namespace: "default",
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "enterprise.splunk.com/v4",
+				APIVersion: "platform.splunk.com/v1alpha1",
 				Kind:       "PostgresCluster",
 				Name:       "pg1",
 				UID:        "owner-uid",
-				Controller: ptr.To(true),
+				Controller: new(true),
 			}},
 		},
 		Spec: cnpgv1.ClusterSpec{
 			Plugins: []cnpgv1.PluginConfiguration{
 				{Name: "keep-me.plugin.io"},
-				{Name: barmanCloudPluginName, IsWALArchiver: ptr.To(true)},
+				{Name: barmanCloudPluginName, IsWALArchiver: new(true)},
 			},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, cnpg).Build()
-	rc := &ReconcileContext{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
 
-	require.NoError(t, handleFinalizer(context.Background(), rc, cluster))
+	require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, conventionalClusterCard(cluster), noopBackupBackend{}))
 
 	got := &cnpgv1.Cluster{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "pg1", Namespace: "default"}, got))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "pg1", Namespace: "default"}, got))
 
 	gotNames := make([]string, 0, len(got.Spec.Plugins))
 	for _, p := range got.Spec.Plugins {
@@ -837,12 +1066,255 @@ func TestHandleFinalizerRetainStripsBarmanPlugin(t *testing.T) {
 	assert.Empty(t, got.OwnerReferences, "owner reference removed so retained cluster is orphaned")
 }
 
+func TestHandleFinalizerDeletesConventionalPoolersOnce(t *testing.T) {
+	scheme := newTestScheme()
+	now := metav1.Now()
+	retain := clusterDeletionPolicyRetain
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "primary",
+			Namespace:         "default",
+			UID:               "owner-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{PostgresClusterFinalizerName},
+		},
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ClusterDeletionPolicy: &retain},
+		Status: platformv1alpha1.PostgresClusterStatus{
+			ProvisionerRef: &corev1.ObjectReference{Name: "primary-green", Namespace: "default"},
+		},
+	}
+	ownerRef := metav1.OwnerReference{APIVersion: platformv1alpha1.GroupVersion.String(), Kind: "PostgresCluster", Name: cluster.Name, UID: cluster.UID, Controller: new(true)}
+	cnpgCluster := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	poolers := []client.Object{
+		&cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: "primary-pooler-rw", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}},
+		&cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: "primary-pooler-ro", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}},
+	}
+	poolerGets := 0
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(cluster, cnpgCluster, poolers[0], poolers[1]).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+				if _, ok := object.(*cnpgv1.Pooler); ok &&
+					(key.Name == "primary-pooler-rw" || key.Name == "primary-pooler-ro") {
+					poolerGets++
+				}
+				return c.Get(ctx, key, object, options...)
+			},
+		}).
+		Build()
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
+
+	card := testClusterCard(cluster, "primary-green", "")
+	card.Managed = append(card.Managed, testEnvironment(cluster, cluster.Name, "", identitytypes.EnvironmentRoleRetained))
+	require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, card, noopBackupBackend{}))
+	assert.Equal(t, 4, poolerGets, "each conventional pooler is checked and fetched once")
+	for _, name := range []string{"primary-pooler-rw", "primary-pooler-ro"} {
+		err := c.Get(t.Context(), client.ObjectKey{Name: name, Namespace: cluster.Namespace}, &cnpgv1.Pooler{})
+		assert.True(t, apierrors.IsNotFound(err), "%s must be deleted", name)
+	}
+}
+
+func TestHandleFinalizerCleansScheduledBackupsForEveryManagedEnvironment(t *testing.T) {
+	scheme := newTestScheme()
+	now := metav1.Now()
+	retain := clusterDeletionPolicyRetain
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "primary",
+			Namespace:         "default",
+			UID:               "owner-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{PostgresClusterFinalizerName},
+		},
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ClusterDeletionPolicy: &retain},
+	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: platformv1alpha1.GroupVersion.String(),
+		Kind:       "PostgresCluster",
+		Name:       cluster.Name,
+		UID:        cluster.UID,
+		Controller: new(true),
+	}
+	conventional := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	green := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, conventional, green).Build()
+	backend := &spyBackupBackend{}
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
+	card := testClusterCard(cluster, green.Name, green.UID)
+	card.Managed = append(card.Managed, testEnvironment(cluster, conventional.Name, conventional.UID, identitytypes.EnvironmentRoleRetained))
+
+	require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, card, backend))
+	assert.ElementsMatch(t, []string{
+		"primary-backup", "primary-backup-objectstore",
+		"primary-green-backup", "primary-green-backup-objectstore",
+	}, backend.deletedNames())
+}
+
+func TestHandleFinalizerLeavesUnvalidatedCNPGClusters(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		policy     string
+		clusterUID types.UID
+		ownerUID   types.UID
+	}{
+		{
+			name:       "delete skips a reused environment name",
+			policy:     clusterDeletionPolicyDelete,
+			clusterUID: "reused-uid",
+			ownerUID:   "owner-uid",
+		},
+		{
+			name:       "retain skips a foreign environment",
+			policy:     clusterDeletionPolicyRetain,
+			clusterUID: "expected-uid",
+			ownerUID:   "other-owner-uid",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			now := metav1.Now()
+			cluster := &platformv1alpha1.PostgresCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "primary",
+					Namespace:         "default",
+					UID:               "owner-uid",
+					DeletionTimestamp: &now,
+					Finalizers:        []string{PostgresClusterFinalizerName},
+				},
+				Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ClusterDeletionPolicy: &tt.policy},
+			}
+			green := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{
+				Name:      "primary-green",
+				Namespace: cluster.Namespace,
+				UID:       tt.clusterUID,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: platformv1alpha1.GroupVersion.String(),
+					Kind:       "PostgresCluster",
+					Name:       "primary",
+					UID:        tt.ownerUID,
+					Controller: new(true),
+				}},
+			}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, green).Build()
+			rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
+
+			require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, testClusterCard(cluster, green.Name, "expected-uid"), noopBackupBackend{}))
+			stored := &cnpgv1.Cluster{}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(green), stored))
+			assert.Equal(t, green.UID, stored.UID)
+			assert.Equal(t, green.OwnerReferences, stored.OwnerReferences)
+		})
+	}
+}
+
+func TestManagedCNPGClustersSkipsForeignAndStaleReferences(t *testing.T) {
+	scheme := newTestScheme()
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "primary", Namespace: "default", UID: "owner-uid"},
+	}
+	ownerRef := metav1.OwnerReference{APIVersion: platformv1alpha1.GroupVersion.String(), Kind: "PostgresCluster", Name: cluster.Name, UID: cluster.UID, Controller: new(true)}
+	foreignRef := metav1.OwnerReference{APIVersion: platformv1alpha1.GroupVersion.String(), Kind: "PostgresCluster", Name: "other", UID: "other-uid", Controller: new(true)}
+	conventional := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	stale := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: cluster.Namespace, UID: "stale-uid", OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	foreign := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-blue", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{foreignRef}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(conventional, stale, foreign).Build()
+
+	card := testClusterCard(cluster, "primary-green", "expected-uid")
+	card.Managed = append(card.Managed,
+		testEnvironment(cluster, cluster.Name, "", identitytypes.EnvironmentRoleRetained),
+		testEnvironment(cluster, "primary-blue", "", identitytypes.EnvironmentRoleRetained),
+	)
+	managed, err := managedCNPGClusters(t.Context(), c, cluster, card)
+
+	require.NoError(t, err)
+	require.Len(t, managed, 1)
+	assert.Equal(t, cluster.Name, managed[0].Name)
+}
+
+func TestHandleFinalizerRetainsConventionalAndCurrentEnvironments(t *testing.T) {
+	scheme := newTestScheme()
+	now := metav1.Now()
+	retain := clusterDeletionPolicyRetain
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "primary",
+			Namespace:         "default",
+			UID:               "owner-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{PostgresClusterFinalizerName},
+		},
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ClusterDeletionPolicy: &retain},
+		Status: platformv1alpha1.PostgresClusterStatus{
+			ProvisionerRef: &corev1.ObjectReference{Name: "primary-green", Namespace: "default"},
+		},
+	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: "platform.splunk.com/v1alpha1",
+		Kind:       "PostgresCluster",
+		Name:       cluster.Name,
+		UID:        cluster.UID,
+		Controller: new(true),
+	}
+	conventional := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	current := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, conventional, current).Build()
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
+
+	card := testClusterCard(cluster, "primary-green", "")
+	card.Managed = append(card.Managed, testEnvironment(cluster, cluster.Name, "", identitytypes.EnvironmentRoleRetained))
+	require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, card, noopBackupBackend{}))
+	for _, name := range []string{conventional.Name, current.Name} {
+		retained := &cnpgv1.Cluster{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name, Namespace: cluster.Namespace}, retained))
+		assert.Empty(t, retained.OwnerReferences, "%s must be orphaned by the Retain finalizer", name)
+	}
+}
+
+func TestHandleFinalizerDeletesConventionalAndCurrentEnvironments(t *testing.T) {
+	scheme := newTestScheme()
+	now := metav1.Now()
+	deletePolicy := clusterDeletionPolicyDelete
+	cluster := &platformv1alpha1.PostgresCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "primary",
+			Namespace:         "default",
+			UID:               "owner-uid",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{PostgresClusterFinalizerName},
+		},
+		Spec: platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ClusterDeletionPolicy: &deletePolicy},
+		Status: platformv1alpha1.PostgresClusterStatus{
+			ProvisionerRef: &corev1.ObjectReference{Name: "primary-green", Namespace: "default"},
+		},
+	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion: "platform.splunk.com/v1alpha1",
+		Kind:       "PostgresCluster",
+		Name:       cluster.Name,
+		UID:        cluster.UID,
+		Controller: new(true),
+	}
+	conventional := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	current := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "primary-green", Namespace: cluster.Namespace, OwnerReferences: []metav1.OwnerReference{ownerRef}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, conventional, current).Build()
+	rc := &ReconcileContext{Client: c, APIReader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10), EnvironmentNamer: testEnvironmentNamer}
+
+	card := testClusterCard(cluster, "primary-green", "")
+	card.Managed = append(card.Managed, testEnvironment(cluster, cluster.Name, "", identitytypes.EnvironmentRoleRetained))
+	require.NoError(t, finalizeManagedEnvironments(t.Context(), rc, cluster, card, noopBackupBackend{}))
+	for _, name := range []string{conventional.Name, current.Name} {
+		err := c.Get(t.Context(), client.ObjectKey{Name: name, Namespace: cluster.Namespace}, &cnpgv1.Cluster{})
+		assert.True(t, apierrors.IsNotFound(err), "%s must be deleted by the Delete finalizer", name)
+	}
+}
+
 func TestRemoveOwnerRef(t *testing.T) {
 	scheme := runtime.NewScheme()
 	corev1.AddToScheme(scheme)
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 
-	owner := &enterprisev4.PostgresCluster{
+	owner := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "default",
@@ -857,7 +1329,7 @@ func TestRemoveOwnerRef(t *testing.T) {
 		UID:        "other-uid",
 	}
 	ourOwnerRef := metav1.OwnerReference{
-		APIVersion: "enterprise.splunk.com/v4",
+		APIVersion: "platform.splunk.com/v1alpha1",
 		Kind:       "PostgresCluster",
 		Name:       "my-cluster",
 		UID:        "owner-uid",
@@ -924,11 +1396,11 @@ func TestPatchObject(t *testing.T) {
 		original := existing.DeepCopy()
 		existing.Data["key"] = []byte("new-value")
 
-		err := patchObject(context.Background(), c, original, existing, "Secret")
+		err := patchObject(t.Context(), c, original, existing, "Secret")
 
 		require.NoError(t, err)
 		patched := &corev1.Secret{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(existing), patched))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existing), patched))
 		assert.Equal(t, "new-value", string(patched.Data["key"]))
 	})
 
@@ -943,7 +1415,7 @@ func TestPatchObject(t *testing.T) {
 		modified := original.DeepCopy()
 		modified.Data = map[string][]byte{"key": []byte("value")}
 
-		err := patchObject(context.Background(), c, original, modified, "Secret")
+		err := patchObject(t.Context(), c, original, modified, "Secret")
 
 		assert.NoError(t, err)
 	})
@@ -990,7 +1462,7 @@ func TestDeleteCNPGCluster(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
 
-			err := deleteCNPGCluster(context.Background(), c, tt.cluster)
+			err := deleteCNPGCluster(t.Context(), c, tt.cluster)
 
 			require.NoError(t, err)
 		})
@@ -1012,19 +1484,19 @@ func TestGeneratePassword(t *testing.T) {
 }
 
 func TestValidateCrossResource_VersionFloor(t *testing.T) {
-	makeClass := func(floor string) *enterprisev4.PostgresClusterClass {
-		return &enterprisev4.PostgresClusterClass{
+	makeClass := func(floor string) *platformv1alpha1.PostgresClusterClass {
+		return &platformv1alpha1.PostgresClusterClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "cls"},
-			Spec: enterprisev4.PostgresClusterClassSpec{
+			Spec: platformv1alpha1.PostgresClusterClassSpec{
 				Provisioner: "postgresql.cnpg.io",
-				Config:      &enterprisev4.PostgresClusterClassConfig{PostgresVersion: ptr.To(floor)},
+				Config:      &platformv1alpha1.PostgresClusterClassConfig{PostgresVersion: new(floor)},
 			},
 		}
 	}
-	makeCluster := func(version string) *enterprisev4.PostgresCluster {
-		return &enterprisev4.PostgresCluster{
+	makeCluster := func(version string) *platformv1alpha1.PostgresCluster {
+		return &platformv1alpha1.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg"},
-			Spec:       enterprisev4.PostgresClusterSpec{PostgresVersion: ptr.To(version)},
+			Spec:       platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), PostgresVersion: new(version)},
 		}
 	}
 

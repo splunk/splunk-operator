@@ -20,10 +20,10 @@ import (
 	"context"
 	"errors"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	majorversionupgradetypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
-	reconciliationTypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 	mvupredicate "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/use_cases/major_version_upgrade/predicate"
 )
 
@@ -36,13 +36,13 @@ type UseCase interface {
 	Prerequisites(context.Context) error
 	Schedule(context.Context) (bool, error)
 	BlocksComponents() []string
-	Act(context.Context) (reconciliationTypes.Report, error)
+	Act(context.Context) (reconciliationtypes.Report, error)
 }
 
-type Factory func() UseCase
+type Factory func() (UseCase, error)
 
 // Predicate checks whether a usecase has been triggered by the user, no i/o, pure.
-type Predicate func(spec *enterprisev4.PostgresClusterSpec) bool
+type Predicate func(spec *platformv1alpha1.PostgresClusterSpec) bool
 
 type Reconciler struct {
 	// building blocks
@@ -52,9 +52,10 @@ type Reconciler struct {
 	// runtime
 	order     []string
 	scheduled map[string]UseCase
+	deferred  bool
 
 	// misc
-	spec *enterprisev4.PostgresClusterSpec
+	spec *platformv1alpha1.PostgresClusterSpec
 	// cache of produced usecases to have uniform
 	// data across Schedule/Reconcile.
 	cache map[string]UseCase
@@ -68,7 +69,7 @@ var defaultUseCases = []struct {
 	{majorversionupgradetypes.UseCaseName, mvupredicate.Predicate},
 }
 
-func NewUseCaseReconciler(spec *enterprisev4.PostgresClusterSpec, factory map[string]Factory) *Reconciler {
+func NewUseCaseReconciler(spec *platformv1alpha1.PostgresClusterSpec, factory map[string]Factory) *Reconciler {
 	order := make([]string, 0, len(defaultUseCases))
 	predicate := make(map[string]Predicate, len(defaultUseCases))
 	for _, uc := range defaultUseCases {
@@ -81,33 +82,37 @@ func NewUseCaseReconciler(spec *enterprisev4.PostgresClusterSpec, factory map[st
 // checks cache for previous entries, if not
 // check the minimum construction condition for usecase(predicate)
 // constructs the usecase using the provided factory method and stores
-func (r *Reconciler) get(name string) UseCase {
+func (r *Reconciler) get(name string) (UseCase, error) {
 	if uc, ok := r.cache[name]; ok {
-		return uc
+		return uc, nil
 	}
 	if p, ok := r.predicate[name]; ok && !p(r.spec) {
-		return nil
+		return nil, nil
 	}
 	factory, ok := r.factory[name]
 	if !ok || factory == nil {
-		return nil
+		return nil, nil
 	}
-	uc := factory()
-	if uc == nil {
-		return nil
+	uc, err := factory()
+	if err != nil || uc == nil {
+		return nil, err
 	}
 	if r.cache == nil {
 		r.cache = make(map[string]UseCase, len(r.factory))
 	}
 	r.cache[name] = uc
-	return uc
+	return uc, nil
 }
 
 func (r *Reconciler) Schedule(ctx context.Context) error {
 	r.scheduled = make(map[string]UseCase, len(r.factory))
+	r.deferred = false
 
 	for _, name := range r.order {
-		useCase := r.get(name)
+		useCase, err := r.get(name)
+		if err != nil {
+			return err
+		}
 		if useCase == nil {
 			continue
 		}
@@ -115,6 +120,7 @@ func (r *Reconciler) Schedule(ctx context.Context) error {
 		// failures must escape so controller-runtime can requeue the resource.
 		if err := useCase.Prerequisites(ctx); err != nil {
 			if errors.Is(err, ErrPrerequisiteNotReady) {
+				r.deferred = true
 				continue
 			}
 			return err
@@ -131,6 +137,11 @@ func (r *Reconciler) Schedule(ctx context.Context) error {
 	return nil
 }
 
+// HasDeferredPrerequisites reports expected waits that ordinary component
+// reconciliation may satisfy. The caller must schedule another pass because
+// status-only convergence does not necessarily produce a controller event.
+func (r *Reconciler) HasDeferredPrerequisites() bool { return r != nil && r.deferred }
+
 func (r *Reconciler) BlocksComponents() map[string]struct{} {
 	blocked := map[string]struct{}{}
 	for _, useCase := range r.scheduled {
@@ -143,7 +154,10 @@ func (r *Reconciler) BlocksComponents() map[string]struct{} {
 
 func (r *Reconciler) CheckPrerequisites(ctx context.Context) error {
 	for _, name := range r.order {
-		useCase := r.get(name)
+		useCase, err := r.get(name)
+		if err != nil {
+			return err
+		}
 		if useCase == nil {
 			continue
 		}
@@ -154,7 +168,7 @@ func (r *Reconciler) CheckPrerequisites(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reconciler) Reconcile(ctx context.Context) (*reconciliationTypes.Report, error) {
+func (r *Reconciler) Reconcile(ctx context.Context) (*reconciliationtypes.Report, error) {
 	logger := logging.FromContext(ctx)
 	if r.scheduled == nil {
 		if err := r.Schedule(ctx); err != nil {

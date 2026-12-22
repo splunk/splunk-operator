@@ -12,12 +12,17 @@ metadata:
       administrative workflows using Kubernetes best practices.
     olm.properties: '[{"type": "olm.maxOpenShiftVersion", "value": "4.22"}]'
     repository: https://github.com/splunk/splunk-operator
-  name: splunk-operator.v3.2.0
+  name: splunk-operator.v3.3.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
   customresourcedefinitions:
     owned:
+    - description: KVService is the Schema for the kvservices API
+      displayName: KV Service
+      kind: KVService
+      name: kvservices.enterprise.splunk.com
+      version: v4
     - description: ClusterManager is the Schema for the cluster manager API
       displayName: Cluster Manager
       kind: ClusterManager
@@ -65,6 +70,15 @@ spec:
       kind: MonitoringConsole
       name: monitoringconsoles.enterprise.splunk.com
       version: v3
+    - description: |-
+        NoahCluster is shared, configuration-only connection detail for Splunk
+        workloads that use Noah. Because several resources (e.g. IndexerClusters and SearchHeadClusters)
+        can reference the same NoahCluster with differing health, no single controller can maintain a status
+        consistently for all of them. Operational state is reported on each referencing workload instead.
+      displayName: Noah Cluster
+      kind: NoahCluster
+      name: noahclusters.enterprise.splunk.com
+      version: v4
     - description: 'ObjectStorage is the Schema for the objectstorages API. NOTE:
         ObjectStorage is part of the index and ingestion separation feature, which
         is currently in Preview and not recommended for production use.'
@@ -77,18 +91,18 @@ spec:
         PostgresClusterClass defines a reusable template and policy for postgres cluster provisioning.
       displayName: Postgres Cluster Class
       kind: PostgresClusterClass
-      name: postgresclusterclasses.enterprise.splunk.com
-      version: v4
+      name: postgresclusterclasses.platform.splunk.com
+      version: v1alpha1
     - description: PostgresCluster is the Schema for the postgresclusters API.
       displayName: Postgres Cluster
       kind: PostgresCluster
-      name: postgresclusters.enterprise.splunk.com
-      version: v4
+      name: postgresclusters.platform.splunk.com
+      version: v1alpha1
     - description: PostgresDatabase is the Schema for the postgresdatabases API.
       displayName: Postgres Database
       kind: PostgresDatabase
-      name: postgresdatabases.enterprise.splunk.com
-      version: v4
+      name: postgresdatabases.platform.splunk.com
+      version: v1alpha1
     - description: 'Queue is the Schema for the queues API. NOTE: Queue is part of
         the index and ingestion separation feature, which is currently in Preview
         and not recommended for production use.'
@@ -157,5 +171,5 @@ spec:
   provider:
     name: Splunk Inc.
     url: www.splunk.com
-  replaces: splunk-operator.v3.1.0
-  version: 3.2.0
+  replaces: splunk-operator.v3.2.0
+  version: 3.3.0

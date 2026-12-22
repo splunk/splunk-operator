@@ -167,6 +167,9 @@ const PhaseTransitionTimeout = 10 * time.Minute
 // observed on a 4-member SHC scale-down, CI job 242227286, 2026-07-13).
 const SHCScalingTransitionTimeout = 20 * time.Minute
 
+// SHCMemberJoinStallTimeout is the outer bound on the SHC member-join stall state; ~10x the widest benign window observed.
+const SHCMemberJoinStallTimeout = 10 * time.Minute
+
 // KubectlExecTimeout bounds longer `kubectl exec` and `kubectl logs` calls
 // (cat config files, dump pod logs). Still below the 30s Ginkgo grace period.
 const KubectlExecTimeout = 25 * time.Second
@@ -189,7 +192,7 @@ const (
 	ShortSuiteTimeout = 30 * time.Minute
 
 	// MediumSuiteTimeout for moderate suites:
-	// smoke, s1appfw, indingsep.
+	// smoke, s1appfw, indingsep, scs_sanity.
 	MediumSuiteTimeout = 120 * time.Minute
 
 	// MediumLongSuiteTimeout for mid-heavy suites:
@@ -197,6 +200,6 @@ const (
 	MediumLongSuiteTimeout = 150 * time.Minute
 
 	// LongSuiteTimeout for heavy suites:
-	// crcrud, c3appfw, m4appfw.
+	// crcrud, c3appfw, m4appfw, postgrescontrollers.
 	LongSuiteTimeout = 225 * time.Minute
 )

@@ -17,12 +17,12 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"crypto/fips140"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -30,36 +30,36 @@ import (
 	"github.com/spf13/pflag"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/splunk/splunk-operator/internal/controller/debug"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	"github.com/splunk/splunk-operator/pkg/splunk/validation"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
-	_ "k8s.io/client-go/plugin/pkg/client/auth/azure"
-	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
-	_ "k8s.io/client-go/plugin/pkg/client/auth/oidc"
-
+	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"go.uber.org/zap/zapcore"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
+	_ "k8s.io/client-go/plugin/pkg/client/auth/azure"
+	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
+	_ "k8s.io/client-go/plugin/pkg/client/auth/oidc"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	enterpriseController "github.com/splunk/splunk-operator/internal/controller/enterprise"
-
-	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
-	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	platformController "github.com/splunk/splunk-operator/internal/controller/platform"
+	identityadapter "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/identity"
 	pgprometheus "github.com/splunk/splunk-operator/pkg/postgresql/shared/adapter/prometheus"
 	//+kubebuilder:scaffold:imports
 	//extapi "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -70,11 +70,21 @@ var (
 	setupLog = ctrl.Log.WithName("setup")
 )
 
+const (
+	defaultPprofBindAddress  = "127.0.0.1:6060"
+	disabledPprofBindAddress = "0"
+)
+
+// webhookCertDir is where the webhook server expects tls.crt and tls.key.
+const webhookCertDir = "/tmp/k8s-webhook-server/serving-certs"
+
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApi.AddToScheme(scheme))
 	utilruntime.Must(enterpriseApiV3.AddToScheme(scheme))
+	utilruntime.Must(platformApi.AddToScheme(scheme))
 	utilruntime.Must(cnpgv1.AddToScheme(scheme))
+	utilruntime.Must(snapshotv1.AddToScheme(scheme))
 	utilruntime.Must(cmapi.AddToScheme(scheme))
 	//+kubebuilder:scaffold:scheme
 	//utilruntime.Must(extapi.AddToScheme(scheme))
@@ -86,6 +96,7 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var pprofActive bool
+	var pprofAddr string
 
 	// Structured logging flags
 	var logLevel string
@@ -106,7 +117,9 @@ func main() {
 	pflag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
-	pflag.BoolVar(&pprofActive, "pprof", true, "Enable pprof endpoint")
+	pflag.BoolVar(&pprofActive, "pprof", false, "Enable the pprof endpoint on a dedicated listener.")
+	pflag.StringVar(&pprofAddr, "pprof-bind-address", defaultPprofBindAddress,
+		"The address the pprof endpoint binds to when --pprof is enabled. Defaults to loopback; a non-loopback address overrides the secure default and requires access controls.")
 
 	// Structured logging flags (can also be set via LOG_LEVEL, LOG_FORMAT, LOG_ADD_SOURCE env vars)
 	pflag.StringVar(&logLevel, "log-level", "", "log level: debug, info, warn, error (overrides LOG_LEVEL env var)")
@@ -125,6 +138,10 @@ func main() {
 	pflag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 
 	config.DefaultMutableFeatureGate.AddFlag(pflag.CommandLine)
+	if err := config.ApplyFeatureGatesEnv(config.DefaultMutableFeatureGate); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	opts := zap.Options{
 		Development: true,
@@ -144,10 +161,9 @@ func main() {
 		setupLog.Info("Feature gates initialized", "gates", effectiveStates)
 	}
 
-	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
-	// More info:
-	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.18.4/pkg/metrics/server
-	// - https://book.kubebuilder.io/reference/metrics.html
+	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'.
+	// Use resource-based auth to support namespaced reader grants without also granting access
+	// to the API server's /metrics endpoint.
 	metricsServerOptions := metricsserver.Options{
 		BindAddress:   metricsAddr,
 		SecureServing: secureMetrics,
@@ -158,17 +174,8 @@ func main() {
 		// unauthorized access to sensitive metrics data. Consider replacing with CertDir, CertName, and KeyName
 		// to provide certificates, ensuring the server communicates using trusted and secure certificates.
 		TLSOpts:        tlsOpts,
-		FilterProvider: filters.WithAuthenticationAndAuthorization,
+		FilterProvider: config.MetricsAuthFilterProvider,
 	}
-
-	// TODO: enable https for /metrics endpoint by default
-	// if secureMetrics {
-	// 	// FilterProvider is used to protect the metrics endpoint with authn/authz.
-	// 	// These configurations ensure that only authorized users and service accounts
-	// 	// can access the metrics endpoint. The RBAC are configured in 'config/rbac/kustomization.yaml'. More info:
-	// 	// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.18.4/pkg/metrics/filters#WithAuthenticationAndAuthorization
-	// 	metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
-	// }
 
 	// see https://github.com/operator-framework/operator-sdk/issues/1813
 	if leaseDurationSecond < 30 {
@@ -218,25 +225,35 @@ func main() {
 		slog.String("log_level", logging.LevelToString(logCfg.Level)),
 		slog.String("log_format", logCfg.Format),
 		slog.Bool("log_add_source", logCfg.AddSource))
+	// Report the Go FIPS 140-3 Cryptographic Module status. When the binary is
+	// built with GOFIPS140=v1.0.0, fips140.Enabled() is true and the module
+	// performs its integrity and known-answer self-tests at init. Logging it here
+	// provides runtime evidence that the FIPS-validated crypto path is active.
 	slog.Info("Go Cryptographic Module FIPS 140-3 status",
 		slog.Bool("fips140_enabled", fips140.Enabled()),
+		slog.Bool("fips140_enforced", fips140.Enforced()),
 		slog.String("fips140_module_version", fips140.Version()))
 
 	baseOptions := ctrl.Options{
 		Metrics:                metricsServerOptions,
 		Scheme:                 scheme,
 		HealthProbeBindAddress: probeAddr,
+		PprofBindAddress:       resolvePprofBindAddress(pprofActive, pprofAddr),
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "270bec8c.splunk.com",
 		LeaseDuration:          &leaseDuration,
 		RenewDeadline:          &renewDeadline,
+		// Only started if mgr.GetWebhookServer() is called. The port and cert dir must match the manifests.
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Port:    9443,
+			CertDir: webhookCertDir,
+		}),
 	}
 
 	// Apply namespace-specific configuration
 	managerOptions := config.ManagerOptionsWithNamespaces(setupLog, baseOptions)
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions)
-
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
@@ -308,6 +325,16 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Standalone")
 		os.Exit(1)
 	}
+	if config.DefaultMutableFeatureGate.Enabled(config.KVService) {
+		if err = (&enterpriseController.KVServiceReconciler{
+			Client:   mgr.GetClient(),
+			Scheme:   mgr.GetScheme(),
+			Recorder: mgr.GetEventRecorder("kvservice-controller"),
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "KVService")
+			os.Exit(1)
+		}
+	}
 	if err := (&enterpriseController.IngestorClusterReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
@@ -330,25 +357,29 @@ func main() {
 	}
 
 	if config.DefaultMutableFeatureGate.Enabled(config.PostgresController) {
-		pgFleetMetricsCollector := pgprometheus.NewFleetCollector()
+		identityResolver := identityadapter.NewIdentityResolver()
+		if err := mgr.Add(pgprometheus.NewFleetCollector(mgr.GetClient(), pgMetricsRecorder)); err != nil {
+			setupLog.Error(err, "unable to register PostgreSQL fleet metrics collector")
+			os.Exit(1)
+		}
 
-		if err := (&enterpriseController.PostgresDatabaseReconciler{
-			Client:         mgr.GetClient(),
-			Scheme:         mgr.GetScheme(),
-			Recorder:       mgr.GetEventRecorderFor("postgresdatabase-controller"),
-			Metrics:        pgMetricsRecorder,
-			FleetCollector: pgFleetMetricsCollector,
+		if err := (&platformController.PostgresDatabaseReconciler{
+			Client:           mgr.GetClient(),
+			Scheme:           mgr.GetScheme(),
+			Recorder:         mgr.GetEventRecorderFor("postgresdatabase-controller"),
+			Metrics:          pgMetricsRecorder,
+			IdentityResolver: identityResolver,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "PostgresDatabase")
 			os.Exit(1)
 		}
 
-		if err := (&enterpriseController.PostgresClusterReconciler{
-			Client:         mgr.GetClient(),
-			Scheme:         mgr.GetScheme(),
-			Recorder:       mgr.GetEventRecorderFor("postgrescluster-controller"),
-			Metrics:        pgMetricsRecorder,
-			FleetCollector: pgFleetMetricsCollector,
+		if err := (&platformController.PostgresClusterReconciler{
+			Client:           mgr.GetClient(),
+			Scheme:           mgr.GetScheme(),
+			Recorder:         mgr.GetEventRecorderFor("postgrescluster-controller"),
+			Metrics:          pgMetricsRecorder,
+			IdentityResolver: identityResolver,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "PostgresCluster")
 			os.Exit(1)
@@ -359,37 +390,26 @@ func main() {
 		setupLog.Info("DEPRECATED: ENABLE_VALIDATION_WEBHOOK env var is deprecated and will be removed in a future release; use --feature-gates=ValidationWebhook=true instead")
 	}
 
-	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) {
-		readTimeout := 10 * time.Second
-		if val := os.Getenv("WEBHOOK_READ_TIMEOUT"); val != "" {
-			if d, err := time.ParseDuration(val); err == nil {
-				readTimeout = d
-			}
-		}
-		writeTimeout := 10 * time.Second
-		if val := os.Getenv("WEBHOOK_WRITE_TIMEOUT"); val != "" {
-			if d, err := time.ParseDuration(val); err == nil {
-				writeTimeout = d
-			}
-		}
+	if !config.DefaultMutableFeatureGate.Enabled(config.CrossVersionFieldProtection) {
+		slog.Warn("CrossVersionFieldProtection is disabled; writes through an older CRD version (enterprise.splunk.com/v3) can silently drop fields only a newer version supports", "featureGate", string(config.CrossVersionFieldProtection))
+	}
 
-		webhookServer := validation.NewWebhookServer(validation.WebhookServerOptions{
-			Port:         9443,
-			CertDir:      "/tmp/k8s-webhook-server/serving-certs",
-			Validators:   validation.DefaultValidators,
-			ReadTimeout:  readTimeout,
-			WriteTimeout: writeTimeout,
+	if config.DefaultMutableFeatureGate.Enabled(config.ValidationWebhook) || config.DefaultMutableFeatureGate.Enabled(config.CrossVersionFieldProtection) {
+		validator := validation.NewWebhookServer(validation.WebhookServerOptions{
+			Validators:        validation.DefaultValidators,
+			Client:            validation.NewDirectReadClient(mgr.GetClient(), mgr.GetAPIReader()),
+			CrossVersionGuard: validation.NewCrossVersionFieldGuard(mgr.GetAPIReader()),
 		})
 
-		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-			return webhookServer.Start(ctx)
-		})); err != nil {
-			setupLog.Error(err, "unable to add webhook server to manager")
+		webhookServer := mgr.GetWebhookServer()
+		webhookServer.Register("/validate", http.HandlerFunc(validator.HandleValidate))
+		if err := mgr.AddReadyzCheck("webhook-server", webhookServer.StartedChecker()); err != nil {
+			setupLog.Error(err, "unable to set up webhook server ready check")
 			os.Exit(1)
 		}
 		setupLog.Info("Validation webhook enabled")
 	} else {
-		setupLog.Info("Validation webhook disabled (set --feature-gates=ValidationWebhook=true to enable)")
+		setupLog.Info("Validation webhook disabled (set --feature-gates=ValidationWebhook=true or CrossVersionFieldProtection=true to enable)")
 	}
 	//+kubebuilder:scaffold:builder
 
@@ -411,11 +431,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := customSetupEndpoints(pprofActive, mgr); err != nil {
-		setupLog.Error(err, "problem running manager")
-		os.Exit(1)
-	}
-
 	setupLog.Info("starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
@@ -423,13 +438,10 @@ func main() {
 	}
 }
 
-// Note that these endpoints meant to be sensitive and shouldn't be exposed publicly.
-func customSetupEndpoints(pprofActive bool, mgr manager.Manager) error {
-	if pprofActive {
-		if err := debug.RegisterEndpoint(mgr.AddMetricsServerExtraHandler, nil); err != nil {
-			setupLog.Error(err, "Unable to register pprof endpoint")
-			return err
-		}
+func resolvePprofBindAddress(enabled bool, bindAddress string) string {
+	if !enabled {
+		return disabledPprofBindAddress
 	}
-	return nil
+
+	return bindAddress
 }

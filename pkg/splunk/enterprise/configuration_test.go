@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,24 +17,22 @@ package enterprise
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	"github.com/stretchr/testify/require"
-	reconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	splctrl "github.com/splunk/splunk-operator/pkg/splunk/splkcontroller"
+	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	reconcileutil "github.com/splunk/splunk-operator/pkg/splunk/reconcile"
+	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -135,25 +133,6 @@ func TestValidateSpecResourceDefaulting(t *testing.T) {
 			require.Equal(t, tt.want, spec.Resources)
 		})
 	}
-}
-
-func TestEffectiveResourcesDoesNotMutateSpec(t *testing.T) {
-	spec := enterpriseApi.Spec{
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU: resource.MustParse("250m"),
-			},
-		},
-	}
-
-	effective := EffectiveResources(spec, SplunkDefaultResources())
-
-	require.Equal(t, "250m", effective.Requests.Cpu().String())
-	require.Equal(t, splcommon.DefaultRequestsMemory, effective.Requests.Memory().String())
-	require.Equal(t, splcommon.DefaultLimitsCPU, effective.Limits.Cpu().String())
-	require.Equal(t, splcommon.DefaultLimitsMemory, effective.Limits.Memory().String())
-	require.Len(t, spec.Resources.Requests, 1)
-	require.Nil(t, spec.Resources.Limits)
 }
 
 func configTester2(t *testing.T, method string, f func() (interface{}, error), want string) {
@@ -271,6 +250,67 @@ func TestGetSplunkService(t *testing.T) {
 	test(SplunkSearchHead, true, loadFixture(t, "splunk_search_head_headless.json"))
 }
 
+func TestGetSplunkServiceNoahIndexer(t *testing.T) {
+	ctx := context.TODO()
+	cr := &enterpriseApi.IndexerCluster{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: enterpriseApi.GroupVersion.String(),
+			Kind:       "IndexerCluster",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stack1",
+			Namespace: "test",
+			UID:       types.UID("indexer-cluster-uid"),
+		},
+		Spec: enterpriseApi.IndexerClusterSpec{
+			NoahClusterRef: &corev1.LocalObjectReference{Name: "noah"},
+		},
+	}
+	wantSelector := getSplunkLabels(cr.Name, SplunkIndexer, cr.Spec.NoahClusterRef.Name)
+	wantPorts := splcommon.SortServicePorts(getSplunkServicePorts(SplunkIndexer))
+
+	for _, headless := range []bool{true, false} {
+		t.Run(fmt.Sprintf("headless=%t", headless), func(t *testing.T) {
+			service := getSplunkService(ctx, cr, &cr.Spec.CommonSplunkSpec, SplunkIndexer, headless)
+
+			require.Equal(t, splcommon.GetSplunkServiceName(SplunkIndexer, cr.Name, headless), service.Name)
+			require.Equal(t, wantSelector, service.Spec.Selector)
+			require.Equal(t, wantPorts, service.Spec.Ports)
+			require.Equal(t, headless, service.Spec.PublishNotReadyAddresses)
+			if headless {
+				require.Equal(t, corev1.ClusterIPNone, service.Spec.ClusterIP)
+			}
+
+			require.Len(t, service.OwnerReferences, 1)
+			require.Equal(t, cr.UID, service.OwnerReferences[0].UID)
+			require.NotNil(t, service.OwnerReferences[0].Controller)
+			require.True(t, *service.OwnerReferences[0].Controller)
+		})
+	}
+}
+
+func TestGetSplunkServiceNoahIndexerGroupsSitesByNoahCluster(t *testing.T) {
+	serviceFor := func(name string) *corev1.Service {
+		cr := &enterpriseApi.IndexerCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
+			Spec: enterpriseApi.IndexerClusterSpec{
+				NoahClusterRef: &corev1.LocalObjectReference{Name: "noah"},
+			},
+		}
+		return getSplunkService(t.Context(), cr, &cr.Spec.CommonSplunkSpec, SplunkIndexer, false)
+	}
+
+	site1 := serviceFor("site1")
+	site2 := serviceFor("site2")
+	partOfLabel := splcommon.GetLabelTypes()["partof"]
+	instanceLabel := splcommon.GetLabelTypes()["instance"]
+
+	require.Equal(t, "splunk-noah-indexer", site1.Spec.Selector[partOfLabel])
+	require.Equal(t, site1.Spec.Selector[partOfLabel], site2.Spec.Selector[partOfLabel])
+	require.Equal(t, "splunk-site1-indexer", site1.Spec.Selector[instanceLabel])
+	require.Equal(t, "splunk-site2-indexer", site2.Spec.Selector[instanceLabel])
+}
+
 func TestGetSplunkDefaults(t *testing.T) {
 	cr := enterpriseApi.IndexerCluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -278,7 +318,9 @@ func TestGetSplunkDefaults(t *testing.T) {
 			Namespace: "test",
 		},
 		Spec: enterpriseApi.IndexerClusterSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{Defaults: "defaults_string"},
+			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
+				Defaults:           "defaults_string",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{}},
 		},
 	}
 
@@ -303,10 +345,12 @@ func TestGetService(t *testing.T) {
 		Spec: enterpriseApi.IndexerClusterSpec{
 			Replicas: 3,
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ServiceTemplate: corev1.Service{
-						Spec: corev1.ServiceSpec{
-							Ports: []corev1.ServicePort{{Name: "user-defined", Port: 32000, TargetPort: intstr.FromInt(6443)}},
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ServiceTemplate: corev1.Service{
+							Spec: corev1.ServiceSpec{
+								Ports: []corev1.ServicePort{{Name: "user-defined", Port: 32000, TargetPort: intstr.FromInt(6443)}},
+							},
 						},
 					},
 				},
@@ -332,9 +376,9 @@ func TestSetVolumeDefault(t *testing.T) {
 		},
 	}
 
-	setVolumeDefaults(&cr.Spec.CommonSplunkSpec)
+	resources.SetVolumeDefaults(&cr.Spec.CommonSplunkSpec)
 	if cr.Spec.CommonSplunkSpec.Volumes == nil {
-		t.Errorf("setVolumeDefaults() returns nil for Volumes")
+		t.Errorf("SetVolumeDefaults() returns nil for Volumes")
 	}
 
 	mode := int32(644)
@@ -369,127 +413,25 @@ func TestSetVolumeDefault(t *testing.T) {
 	}
 
 	// Make sure the default mode is set correctly
-	setVolumeDefaults(&cr.Spec.CommonSplunkSpec)
+	resources.SetVolumeDefaults(&cr.Spec.CommonSplunkSpec)
 	if cr.Spec.CommonSplunkSpec.Volumes == nil {
-		t.Errorf("setVolumeDefaults() returns nil for Volumes")
+		t.Errorf("SetVolumeDefaults() returns nil for Volumes")
 	}
 
 	for _, v := range cr.Spec.CommonSplunkSpec.Volumes {
 		if v.Name == "vol1" {
 			if *v.Secret.DefaultMode != int32(corev1.SecretVolumeSourceDefaultMode) {
-				t.Errorf("setVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", int32(corev1.SecretVolumeSourceDefaultMode), *v.Secret.DefaultMode)
+				t.Errorf("SetVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", int32(corev1.SecretVolumeSourceDefaultMode), *v.Secret.DefaultMode)
 			}
 		} else if v.Name == "vol2" {
 			if *v.Secret.DefaultMode != mode {
-				t.Errorf("setVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", mode, *v.Secret.DefaultMode)
+				t.Errorf("SetVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", mode, *v.Secret.DefaultMode)
 			}
 		} else if v.Name == "vol3" {
 			if *v.ConfigMap.DefaultMode != int32(corev1.ConfigMapVolumeSourceDefaultMode) {
-				t.Errorf("setVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", int32(corev1.ConfigMapVolumeSourceDefaultMode), *v.ConfigMap.DefaultMode)
+				t.Errorf("SetVolumeDefaults() did not set defaultMode correctly. Want %d, Got %d", int32(corev1.ConfigMapVolumeSourceDefaultMode), *v.ConfigMap.DefaultMode)
 			}
 		}
-	}
-}
-
-func TestSmartstoreApplyClusterManagerFailsOnInvalidSmartStoreConfig(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	cr := enterpriseApi.ClusterManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "idxCluster",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.ClusterManagerSpec{
-			SmartStore: enterpriseApi.SmartStoreSpec{
-				VolList: []enterpriseApi.VolumeSpec{
-					{Name: "msos_s2s3_vol", Endpoint: "", Path: "testbucket-rs-london"},
-				},
-
-				IndexList: []enterpriseApi.IndexSpec{
-					{Name: "salesdata1"},
-					{Name: "salesdata2", RemotePath: "salesdata2"},
-					{Name: "salesdata3", RemotePath: ""},
-				},
-			},
-		},
-	}
-
-	client := spltest.NewMockClient()
-
-	_, err := ApplyClusterManager(context.TODO(), client, &cr, nil)
-	// ValidateSplunkSmartstoreSpec is called inside validateClusterManagerSpec — stalled, returns terminal error
-	if !errors.Is(err, reconcile.TerminalError(nil)) {
-		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
-	}
-}
-
-func TestSmartstoreApplyStandaloneFailsOnInvalidSmartStoreConfig(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "standalone",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			Replicas: 1,
-			SmartStore: enterpriseApi.SmartStoreSpec{
-				VolList: []enterpriseApi.VolumeSpec{
-					{Name: "msos_s2s3_vol", Endpoint: "", Path: "testbucket-rs-london"},
-				},
-				IndexList: []enterpriseApi.IndexSpec{
-					{Name: "salesdata1",
-						IndexAndGlobalCommonSpec: enterpriseApi.IndexAndGlobalCommonSpec{
-							VolName: "msos_s2s3_vol"},
-					},
-					{Name: "salesdata2", RemotePath: "salesdata2"},
-					{Name: "salesdata3", RemotePath: ""},
-				},
-			},
-		},
-	}
-
-	client := spltest.NewMockClient()
-
-	_, err := ApplyStandalone(context.Background(), client, &cr)
-	// ValidateSplunkSmartstoreSpec is called inside validateStandaloneSpec — stalled, returns terminal error
-	if !errors.Is(err, reconcile.TerminalError(nil)) {
-		t.Errorf("stalled spec validation failure should return a terminal error, got %v", err)
-	}
-}
-
-func TestSmartStoreConfigDoesNotFailOnClusterManagerCR(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-	c := spltest.NewMockClient()
-	cr := enterpriseApi.ClusterManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "CM",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.ClusterManagerSpec{
-			SmartStore: enterpriseApi.SmartStoreSpec{
-				VolList: []enterpriseApi.VolumeSpec{
-					{Name: "msos_s2s3_vol", Endpoint: "https://s3-eu-west-2.amazonaws.com", Path: "testbucket-rs-london", SecretRef: "s3-secret"},
-				},
-
-				IndexList: []enterpriseApi.IndexSpec{
-					{Name: "salesdata1", RemotePath: "remotepath1", IndexAndGlobalCommonSpec: enterpriseApi.IndexAndGlobalCommonSpec{
-						VolName: "msos_s2s3_vol"},
-					},
-					{Name: "salesdata2", RemotePath: "remotepath2", IndexAndGlobalCommonSpec: enterpriseApi.IndexAndGlobalCommonSpec{
-						VolName: "msos_s2s3_vol"},
-					},
-					{Name: "salesdata3", RemotePath: "remotepath3", IndexAndGlobalCommonSpec: enterpriseApi.IndexAndGlobalCommonSpec{
-						VolName: "msos_s2s3_vol"},
-					},
-				},
-			},
-		},
-	}
-
-	err := validateClusterManagerSpec(ctx, c, &cr)
-
-	if err != nil {
-		t.Errorf("Smartstore configuration should not fail on ClusterManager CR: %v", err)
 	}
 }
 
@@ -517,7 +459,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStore)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStore)
 	if err != nil {
 		t.Errorf("Valid Smartstore configuration should not cause error: %v", err)
 	}
@@ -544,7 +486,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreMultipleVolumes)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreMultipleVolumes)
 	if err == nil {
 		t.Errorf("Missing Secret Object reference should error out")
 	}
@@ -556,7 +498,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreVolumeWithNoRemoteEndPoint)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreVolumeWithNoRemoteEndPoint)
 	if err == nil {
 		t.Errorf("Should not accept a volume with missing Endpoint")
 	}
@@ -568,7 +510,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithVolumeNameMissing)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithVolumeNameMissing)
 	if err == nil {
 		t.Errorf("Should not accept a volume with missing Remotename")
 	}
@@ -580,7 +522,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithVolumePathMissing)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithVolumePathMissing)
 	if err == nil {
 		t.Errorf("Should not accept a volume with missing Remote Path")
 	}
@@ -606,7 +548,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithMissingIndexName)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithMissingIndexName)
 	if err == nil {
 		t.Errorf("Should not accept an Index with missing indexname ")
 	}
@@ -632,7 +574,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithMissingIndexLocation)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithMissingIndexLocation)
 	if err != nil {
 		t.Errorf("An index with missing remotePath should use index name as path, but failed with error: %v", err)
 	}
@@ -656,13 +598,13 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreConfWithDefaults)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreConfWithDefaults)
 	if err != nil {
 		t.Errorf("Should accept an Index with missing remotePath location, when defaults are configured. But, got the error: %v", err)
 	}
 
 	// Empty smartstore config
-	err = ValidateSplunkSmartstoreSpec(ctx, nil)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, nil)
 	if err != nil {
 		t.Errorf("Smartstore config is optional, should not cause an error. But, got the error: %v", err)
 	}
@@ -685,7 +627,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithoutVolumes)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithoutVolumes)
 	if err == nil {
 		t.Errorf("Smartstore config without volume details should return error")
 	}
@@ -713,7 +655,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithDuplicateVolumes)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithDuplicateVolumes)
 	if err == nil {
 		t.Errorf("Duplicate volume configuration should return an error")
 	}
@@ -729,7 +671,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreDefaultsWithNonExistingVolume)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreDefaultsWithNonExistingVolume)
 	if err == nil {
 		t.Errorf("Volume referred in the indexes defaults should be a valid volume")
 	}
@@ -751,7 +693,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithDuplicateIndexes)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreWithDuplicateIndexes)
 	if err == nil {
 		t.Errorf("Duplicate index names should return an error")
 	}
@@ -771,7 +713,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreVolumeMissingBothFromDefaultsAndIndex)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreVolumeMissingBothFromDefaultsAndIndex)
 	if err == nil {
 		t.Errorf("If no default volume, index with missing volume info should return an error")
 	}
@@ -789,7 +731,7 @@ func TestValidateSplunkSmartstoreSpec(t *testing.T) {
 		},
 	}
 
-	err = ValidateSplunkSmartstoreSpec(ctx, &SmartStoreIndexesWithInvalidVolumeName)
+	err = reconcileutil.ValidateSplunkSmartstoreSpec(ctx, &SmartStoreIndexesWithInvalidVolumeName)
 	if err == nil {
 		t.Errorf("Index with an invalid volume name should return error")
 	}
@@ -806,7 +748,7 @@ func TestValidatePremiumAppsInputs(t *testing.T) {
 	}
 
 	// Fails for invalid types, only ES allowed for now
-	err := validatePremiumAppsInputs(appSrcSpec, "")
+	err := appframework.ValidatePremiumAppsInputs(appSrcSpec, "")
 	if err == nil {
 		t.Errorf("Expected to see an error for invalid type, accepts only ES")
 	}
@@ -815,436 +757,16 @@ func TestValidatePremiumAppsInputs(t *testing.T) {
 	appSrcSpec.PremiumAppsProps.EsDefaults.SslEnablement = enterpriseApi.SslEnablementAuto
 
 	// Valid case
-	err = validatePremiumAppsInputs(appSrcSpec, "")
+	err = appframework.ValidatePremiumAppsInputs(appSrcSpec, "")
 	if err != nil {
 		t.Errorf("Should pass, valid config")
 	}
 
 	// invalid case, for SHC cannot use ssl_enablement auto
-	err = validatePremiumAppsInputs(appSrcSpec, "SearchHeadCluster")
+	err = appframework.ValidatePremiumAppsInputs(appSrcSpec, "SearchHeadCluster")
 	if err == nil {
 		t.Errorf("Expected to see an error for invalid ssl_enablement for SHC in ES")
 	}
-}
-
-func TestValidateAppFrameworkSpec(t *testing.T) {
-	var err error
-	ctx := context.TODO()
-
-	// Point the resolved download path at a unique, not-yet-created directory so the
-	// mount-existence check below can be reliably driven between missing and present.
-	resolvedVolume := filepath.Join(t.TempDir(), "appdownload")
-	defaultVol := operatorResourceTracker.storage.resolvedAppDownloadVolume
-	operatorResourceTracker.storage.resolvedAppDownloadVolume = resolvedVolume
-	defer func() {
-		operatorResourceTracker.storage.resolvedAppDownloadVolume = defaultVol
-	}()
-
-	// Valid app framework config
-	AppFramework := enterpriseApi.AppFrameworkSpec{
-		VolList: []enterpriseApi.VolumeSpec{
-			{Name: "msos_s2s3_vol", Endpoint: "https://s3-eu-west-2.amazonaws.com", Path: "testbucket-rs-london", SecretRef: "s3-secret", Type: "s3", Provider: "aws"},
-		},
-		AppSources: []enterpriseApi.AppSourceSpec{
-			{Name: "adminApps",
-				Location: "adminAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeLocal},
-			},
-			{Name: "securityApps",
-				Location: "securityAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeLocal},
-			},
-			{Name: "authenticationApps",
-				Location: "authenticationAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeLocal},
-			},
-		},
-	}
-
-	appFrameworkContext := enterpriseApi.AppDeploymentContext{
-		AppsRepoStatusPollInterval: 60,
-	}
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil {
-		t.Errorf("App Framework configuration should have returned error as we have not mounted app download volume: %v", err)
-	}
-
-	// to pass the validation stage, add the directory to download apps
-	err = os.MkdirAll(resolvedVolume, 0755)
-	if err != nil {
-		t.Errorf("Unable to create download directory for apps :%s", resolvedVolume)
-	}
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-
-	if err != nil {
-		t.Errorf("Valid App Framework configuration should not cause error: %v", err)
-	}
-
-	AppFramework.VolList[0].SecretRef = ""
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Missing Secret Object reference is a valid config that should not cause error: %v", err)
-	}
-	AppFramework.VolList[0].SecretRef = "s3-secret"
-
-	// App Framework config with missing App Source name
-	AppFramework.AppSources[0].Name = ""
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "app Source name is missing for AppSource at:") {
-
-		t.Errorf("Should not accept an app source with missing name ")
-	}
-
-	//App Framework config app source config with missing location(withot default location) should errro out
-	AppFramework.AppSources[0].Name = "adminApps"
-	AppFramework.AppSources[0].Location = ""
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "app Source location is missing for AppSource") {
-		t.Errorf("An App Source with missing location should cause an error, when there is no default location configured")
-	}
-	AppFramework.AppSources[0].Location = "adminAppsRepo"
-
-	// Having defaults volume and location should not complain an app source missing the volume and remote location info.
-	AppFramework.Defaults.Scope = enterpriseApi.ScopeCluster
-	AppFramework.Defaults.VolName = "msos_s2s3_vol"
-	AppFramework.AppSources[0].Scope = ""
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Should accept an App Source with missing scope, when default scope is configured. But, got the error: %v", err)
-	}
-	AppFramework.AppSources[0].Location = "adminAppsRepo"
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopeLocal
-
-	// Empty App Repo config should not cause an error
-	err = ValidateAppFrameworkSpec(ctx, nil, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("App Repo config is optional, should not cause an error. But, got the error: %v", err)
-	}
-
-	// Configuring indexes without volume config should return error
-	AppFrameworkWithoutVolumeSpec := enterpriseApi.AppFrameworkSpec{
-		AppSources: []enterpriseApi.AppSourceSpec{
-			{Name: "adminApps",
-				Location: "adminAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeCluster},
-			},
-			{Name: "securityApps",
-				Location: "securityAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeLocal},
-			},
-			{Name: "authenticationApps",
-				Location: "authenticationAppsRepo",
-				AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
-					VolName: "msos_s2s3_vol",
-					Scope:   enterpriseApi.ScopeLocal},
-			},
-		},
-	}
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFrameworkWithoutVolumeSpec, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid Volume Name for App Source") {
-		t.Errorf("App Repo config without volume details should return error")
-	}
-
-	// Defaults with invalid volume reference should return error
-	tmpVolume := AppFramework.Defaults.VolName
-	AppFramework.Defaults.VolName = "UnknownVolume"
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid Volume Name for Defaults") {
-		t.Errorf("Volume referred in the defaults should be a valid volume")
-	}
-	AppFramework.Defaults.VolName = tmpVolume
-
-	//Duplicate App Source locations should return an error
-	tmpVolume = AppFramework.AppSources[1].VolName
-	tmpLocation := AppFramework.AppSources[1].Location
-
-	AppFramework.AppSources[1].VolName = AppFramework.AppSources[0].VolName
-	AppFramework.AppSources[1].Location = AppFramework.AppSources[0].Location
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "duplicate App Source configured") {
-		t.Errorf("Duplicate app sources should return an error")
-	}
-
-	// Duplicate App Source locations across different scopes should not return an error
-	tmpScope := AppFramework.AppSources[1].Scope
-	AppFramework.AppSources[1].Scope = enterpriseApi.ScopeCluster
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("App Sources with different app scopes can have duplicate paths, but failed with error: %v", err)
-	}
-
-	AppFramework.AppSources[1].VolName = tmpVolume
-	AppFramework.AppSources[1].Location = tmpLocation
-	AppFramework.AppSources[1].Scope = tmpScope
-
-	// Duplicate app sources names should cause an error
-	tmpAppSourceName := AppFramework.AppSources[1].Name
-	AppFramework.AppSources[1].Name = AppFramework.AppSources[0].Name
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "multiple app sources with the name adminApps is not allowed") {
-		t.Errorf("Failed to detect duplicate app source names")
-	}
-	AppFramework.AppSources[1].Name = tmpAppSourceName
-
-	// If the default volume is not configured, then each index should be configured
-	// with an explicit volume info. If not, should return an error
-	AppFramework.AppSources[0].VolName = ""
-	AppFramework.Defaults.VolName = ""
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "volumeName is missing for App Source") {
-		t.Errorf("If no default volume, App Source with missing volume info should return an error")
-	}
-
-	// If the AppSource doesn't have VolName, and if the defaults have it, shouldn't cause an error
-	AppFramework.Defaults.VolName = "msos_s2s3_vol"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("If default volume, App Source with missing volume should not return an error, but got error %v", err)
-	}
-
-	// Volume referenced from an index must be a valid volume
-	AppFramework.AppSources[0].VolName = "UnknownVolume"
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid Volume Name for App Source") {
-		t.Errorf("Index with an invalid volume name should return error")
-	}
-	AppFramework.AppSources[0].VolName = "msos_s2s3_vol"
-
-	// if the CR supports only local apps, and if the app source scope is not local, should return error
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopeCluster
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid scope for App Source") {
-		t.Errorf("When called with App scope local, any app sources with the cluster scope should return an error")
-	}
-
-	// If the app scope value other than "local" or "cluster" should return an error
-	AppFramework.AppSources[0].Scope = "unknown"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("scope for App Source: %s should be either %s or %s or %s", AppFramework.AppSources[0].Name, enterpriseApi.ScopeLocal, enterpriseApi.ScopeCluster, enterpriseApi.ScopePremiumApps)) {
-		t.Errorf("Unsupported app scope should be cause error, but failed to detect")
-	}
-
-	// If the CR supports only local apps, and default is configured with "cluster" scope, that should be detected
-	AppFramework.AppSources[0].Scope, AppFramework.AppSources[1].Scope, AppFramework.AppSources[2].Scope = enterpriseApi.ScopeLocal, enterpriseApi.ScopeLocal, enterpriseApi.ScopeLocal
-
-	AppFramework.Defaults.Scope = enterpriseApi.ScopeCluster
-
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid scope for defaults config. Only local scope is supported for this kind of CR") {
-		t.Errorf("When called with App scope local, defaults with the cluster scope should return an error")
-	}
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopeLocal
-
-	// Default scope should be either "local" OR "cluster"
-	AppFramework.Defaults.Scope = "unknown"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "scope for defaults should be either local") {
-		t.Errorf("Unsupported default scope should be cause error, but failed to detect")
-	}
-	AppFramework.Defaults.Scope = enterpriseApi.ScopeCluster
-
-	// Missing scope, if the default scope is not specified should return error
-	AppFramework.Defaults.Scope = ""
-	AppFramework.AppSources[0].Scope = ""
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "app Source scope is missing for") {
-		t.Errorf("Missing scope should be detected, but failed")
-	}
-	AppFramework.Defaults.Scope = enterpriseApi.ScopeLocal
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopeLocal
-
-	// Scope clusteWithPreConfig should not return an error
-
-	AppFramework.Defaults.Scope = ""
-	AppFramework.AppSources[0].Scope = "clusterWithPreConfig"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Valid scope clusterWithPreConfig should not cause an error")
-	}
-
-	AppFramework.Defaults.Scope = enterpriseApi.ScopeLocal
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopeLocal
-
-	// AppsRepoPollInterval should be in between the minAppsRepoPollInterval and maxAppsRepoPollInterval
-	// Default Poll interval
-	if splcommon.DefaultAppsRepoPollInterval < splcommon.MinAppsRepoPollInterval || splcommon.DefaultAppsRepoPollInterval > splcommon.MaxAppsRepoPollInterval {
-		t.Errorf("defaultAppsRepoPollInterval should be within the range [%d - %d]", splcommon.MinAppsRepoPollInterval, splcommon.MaxAppsRepoPollInterval)
-	}
-
-	AppFramework.AppsRepoPollInterval = 0
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Got error on valid App Framework configuration. Error: %v", err)
-	}
-
-	// Check for minAppsRepoPollInterval
-	AppFramework.AppsRepoPollInterval = splcommon.MinAppsRepoPollInterval - 1
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Got error on valid App Framework configuration. Error: %v", err)
-	} else if appFrameworkContext.AppsRepoStatusPollInterval != splcommon.MinAppsRepoPollInterval {
-		t.Errorf("Spec validation is not able to set the the AppsRepoPollInterval to minAppsRepoPollInterval. AppsRepoStatusPollInterval=%d, expected=%d", appFrameworkContext.AppsRepoStatusPollInterval, splcommon.MinAppsRepoPollInterval)
-	}
-
-	// Check for maxAppsRepoPollInterval
-	AppFramework.AppsRepoPollInterval = splcommon.MaxAppsRepoPollInterval + 1
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("Got error on valid App Framework configuration. Error: %v", err)
-	} else if appFrameworkContext.AppsRepoStatusPollInterval != splcommon.MaxAppsRepoPollInterval {
-		t.Errorf("Spec validation is not able to set the the AppsRepoPollInterval to maxAppsRepoPollInterval. AppsRepoStatusPollInterval=%d, expected=%d", appFrameworkContext.AppsRepoStatusPollInterval, splcommon.MaxAppsRepoPollInterval)
-	}
-
-	// Invalid volume name in defaults should return an error
-	AppFramework.Defaults.VolName = "unknownVolume"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid Volume Name for Defaults") {
-		t.Errorf("Configuring Defaults with invalid volume name should return an error, but failed to detect")
-	}
-
-	AppFramework.Defaults.VolName = "msos_s2s3_vol"
-	// Invalid remote volume type should return error.
-	AppFramework.VolList[0].Type = "s4"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), "storageType 's4' is invalid. Valid values are 's3', 'gcs' and 'blob'") {
-		t.Errorf("ValidateAppFrameworkSpec with invalid remote volume type should have returned error.")
-	}
-
-	AppFramework.VolList[0].Type = "s3"
-	AppFramework.VolList[0].Provider = "invalid-provider"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), "provider 'invalid-provider' is invalid. Valid values are 'aws', 'minio', 'gcp' and 'azure'") {
-		t.Errorf("ValidateAppFrameworkSpec with invalid provider should have returned error.")
-	}
-
-	// Validate s3 and azure are not right combination
-	AppFramework.VolList[0].Type = "s3"
-	AppFramework.VolList[0].Provider = "azure"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), "storageType 's3' cannot be used with provider 'azure'. Valid combinations are (s3,aws), (s3,minio), (gcs,gcp) and (blob,azure)") {
-		t.Errorf("ValidateAppFrameworkSpec with s3 and azure combination should have returned error.")
-	}
-
-	// Validate blob and azure are right combination
-	AppFramework.VolList[0].Type = "blob"
-	AppFramework.VolList[0].Provider = "azure"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("ValidateAppFrameworkSpec with blob and azure combination should not have returned error.")
-	}
-
-	// Validate s3 and aws are right combination
-	AppFramework.VolList[0].Type = "s3"
-	AppFramework.VolList[0].Provider = "aws"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("ValidateAppFrameworkSpec with s3 and aws combination should not have returned error.")
-	}
-
-	// Validate s3 and aws are right combination
-	AppFramework.VolList[0].Type = "s3"
-	AppFramework.VolList[0].Provider = "minio"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("ValidateAppFrameworkSpec with s3 and minio combination should not have returned error.")
-	}
-
-	// Validate gcs and gcp are right combination
-	AppFramework.VolList[0].Type = "gcs"
-	AppFramework.VolList[0].Provider = "gcp"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err != nil {
-		t.Errorf("ValidateAppFrameworkSpec with gcs and gcp combination should not have returned error.")
-	}
-	// Validate blob and aws are not right combination
-	AppFramework.VolList[0].Type = "blob"
-	AppFramework.VolList[0].Provider = "aws"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), "storageType 'blob' cannot be used with provider 'aws'. Valid combinations are (s3,aws), (s3,minio), (gcs,gcp) and (blob,azure)") {
-		t.Errorf("ValidateAppFrameworkSpec with blob and aws combination should have returned error.")
-	}
-
-	// Validate blob and minio are not right combination
-	AppFramework.VolList[0].Type = "blob"
-	AppFramework.VolList[0].Provider = "minio"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, false, "")
-	if err == nil || !strings.Contains(err.Error(), "storageType 'blob' cannot be used with provider 'minio'. Valid combinations are (s3,aws), (s3,minio), (gcs,gcp) and (blob,azure)") {
-		t.Errorf("ValidateAppFrameworkSpec with blob and minio combination should have returned error.")
-	}
-
-	//
-	// Start of tests for premiumApps input validations
-	//
-	// Scope premiumApps should not retrun an error
-
-	AppFramework.VolList[0].Type = "s3"
-	AppFramework.VolList[0].Provider = "aws"
-
-	AppFramework.Defaults.Scope = ""
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[0].PremiumAppsProps.Type = enterpriseApi.PremiumAppsTypeEs
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err != nil {
-		t.Errorf("Valid scope premiumApps should not cause an error")
-	}
-
-	// Scope premiumApps should not retrun an error for a valid ssl enablement value
-	AppFramework.Defaults.Scope = ""
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[0].PremiumAppsProps.Type = enterpriseApi.PremiumAppsTypeEs
-	AppFramework.AppSources[0].PremiumAppsProps.EsDefaults.SslEnablement = enterpriseApi.SslEnablementAuto
-	AppFramework.AppSources[1].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[1].PremiumAppsProps.Type = enterpriseApi.PremiumAppsTypeEs
-	AppFramework.AppSources[1].PremiumAppsProps.EsDefaults.SslEnablement = enterpriseApi.SslEnablementStrict
-	AppFramework.AppSources[2].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[2].PremiumAppsProps.Type = enterpriseApi.PremiumAppsTypeEs
-	AppFramework.AppSources[2].PremiumAppsProps.EsDefaults.SslEnablement = enterpriseApi.SslEnablementIgnore
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err != nil {
-		t.Errorf("Valid SslEnablement flags should not cause an error")
-	}
-
-	// unknown premiumApp type
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[0].PremiumAppsProps.Type = "unknowndPremiumType"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid PremiumAppsProps. Valid value is enterpriseSecurity") {
-		t.Errorf("invalid premium app type should be detected, but failed")
-	}
-
-	//invalid ssl flag should throws error
-	AppFramework.AppSources[0].Scope = enterpriseApi.ScopePremiumApps
-	AppFramework.AppSources[0].PremiumAppsProps.Type = enterpriseApi.PremiumAppsTypeEs
-	AppFramework.AppSources[0].PremiumAppsProps.EsDefaults.SslEnablement = "invalidflag"
-	err = ValidateAppFrameworkSpec(ctx, &AppFramework, &appFrameworkContext, true, "")
-	if err == nil || !strings.HasPrefix(err.Error(), "invalid sslEnablement. Valid values") {
-		t.Errorf("invalid sslEnablement flag should be detected, but failed")
-	}
-
-	//
-	// End of tests for premiumApps input validations
-	//
-
 }
 
 func TestGetSmartstoreIndexesConfig(t *testing.T) {
@@ -1429,7 +951,7 @@ func TestAreRemoteVolumeKeysChanged(t *testing.T) {
 		t.Error(err.Error())
 	}
 
-	_, err = splctrl.ApplySecret(ctx, client, secret)
+	_, err = k8sops.ApplySecret(ctx, client, secret)
 	if err != nil {
 		t.Error(err.Error())
 	}
@@ -1658,7 +1180,7 @@ func TestGetVolumeSourceMountFromConfigMapData(t *testing.T) {
 	dataMap["a"] = "x"
 	dataMap["b"] = "y"
 	dataMap["z"] = "z"
-	cm := splctrl.PrepareConfigMap(configMapName, namespace, dataMap)
+	cm := k8sops.PrepareConfigMap(configMapName, namespace, dataMap)
 	var mode int32 = 755
 
 	test := func(cm *corev1.ConfigMap, mode *int32, want string) {
@@ -2007,9 +1529,9 @@ func TestKVStoreDefaultTypeEnv(t *testing.T) {
 	}
 	sts, err := getSplunkStatefulSet(ctx, client, cr, &cr.Spec.CommonSplunkSpec, SplunkStandalone, 1, nil, nil)
 	require.NoError(t, err)
-	value, found := getStatefulSetEnvValue(sts, splunkKVStoreDefaultTypeEnv)
+	value, found := getStatefulSetEnvValue(sts, splcommon.KVStoreDefaultTypeEnvName)
 	require.True(t, found)
-	require.Equal(t, splunkKVStoreTypeLocal, value)
+	require.Equal(t, "local", value)
 
 	ingestor := &enterpriseApi.IngestorCluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2019,353 +1541,56 @@ func TestKVStoreDefaultTypeEnv(t *testing.T) {
 	}
 	sts, err = getSplunkStatefulSet(ctx, client, ingestor, &ingestor.Spec.CommonSplunkSpec, SplunkIngestor, 1, nil, nil)
 	require.NoError(t, err)
-	_, found = getStatefulSetEnvValue(sts, splunkKVStoreDefaultTypeEnv)
+	_, found = getStatefulSetEnvValue(sts, "SPLUNK_KVSTORE_DEFAULT_TYPE")
 	require.False(t, found)
 }
 
-func TestValidateKVStoreDefaultTypeExtraEnv(t *testing.T) {
-	valid := []corev1.EnvVar{{Name: splunkKVStoreDefaultTypeEnv, Value: splunkKVStoreTypeLocal}}
-	require.NoError(t, validateKVStoreDefaultTypeExtraEnv(valid))
-
-	invalid := []corev1.EnvVar{{Name: splunkKVStoreDefaultTypeEnv, Value: "remote"}}
-	require.ErrorContains(t, validateKVStoreDefaultTypeExtraEnv(invalid), "SPLUNK_KVSTORE_DEFAULT_TYPE")
-}
-
-func TestConfigMapVolAnnotationStamped(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "my-defaults",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{
-									Name: "my-defaults-cm",
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	// Pre-create the ConfigMap so GetConfigMapDataHash can find it.
-	cmData := map[string]string{"default.yml": "splunk:\n  conf: value1"}
-	cm := splctrl.PrepareConfigMap("my-defaults-cm", "test", cmData)
-	err = splutil.CreateResource(ctx, c, cm)
-	require.NoError(t, err)
-
-	// Build the StatefulSet — this calls updateSplunkPodTemplateWithConfig internally
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	annotations := ss.Spec.Template.ObjectMeta.Annotations
-	annotationKey := splcommon.ConfigMapRevAnnotationPrefix + "my-defaults"
-	hash, ok := annotations[annotationKey]
-	if !ok {
-		t.Errorf("expected annotation %q to be present on pod template, got annotations: %v", annotationKey, annotations)
-	}
-	if hash == "" {
-		t.Errorf("expected annotation %q to be non-empty, got empty string", annotationKey)
-	}
-	// Verify the hash is stable: same data must produce the same hash.
-	hash2, err := splctrl.GetConfigMapDataHash(ctx, c, types.NamespacedName{Namespace: "test", Name: "my-defaults-cm"}, nil)
-	require.NoError(t, err)
-	if hash != hash2 {
-		t.Errorf("annotation hash %q does not match expected data hash %q", hash, hash2)
+func TestLegacyKVStoreDefaultPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		role InstanceType
+		want string
+	}{
+		{SplunkStandalone, "local"},
+		{SplunkDeployer, "local"},
+		{SplunkIngestor, "external"},
+		{"future-role", "external"},
+	} {
+		t.Run(string(tc.role), func(t *testing.T) {
+			client := spltest.NewMockClient()
+			client.AddObject(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: splutil.GetProbeConfigMapName("test"), Namespace: "test"}})
+			cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: "test"}}
+			cr.Spec.ExtraEnv = []corev1.EnvVar{
+				{Name: splcommon.KVStoreDefaultTypeEnvName, Value: "external"},
+				{Name: "UNRELATED", Value: "kept"},
+			}
+			sts, err := getSplunkStatefulSet(t.Context(), client, cr, &cr.Spec.CommonSplunkSpec, tc.role, 1, nil, nil)
+			require.NoError(t, err)
+			value, found := getStatefulSetEnvValue(sts, splcommon.KVStoreDefaultTypeEnvName)
+			require.True(t, found)
+			require.Equal(t, tc.want, value)
+			value, found = getStatefulSetEnvValue(sts, "UNRELATED")
+			require.True(t, found)
+			require.Equal(t, "kept", value)
+		})
 	}
 }
 
 // TestConfigMapVolAnnotationAbsentWhenNoVolumes verifies that no ConfigMapRevAnnotationPrefix annotations
 // are added when spec.Volumes contains no ConfigMap sources.
-func TestConfigMapVolAnnotationAbsentWhenNoVolumes(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	for k := range ss.Spec.Template.ObjectMeta.Annotations {
-		if strings.HasPrefix(k, splcommon.ConfigMapRevAnnotationPrefix) {
-			t.Errorf("unexpected configmaprev annotation %q on pod template with no ConfigMap volumes", k)
-		}
-	}
-}
 
 // TestConfigMapVolAnnotationMultipleVolumes verifies that annotations are stamped for
 // each ConfigMap volume independently, and non-ConfigMap volumes are skipped.
-func TestConfigMapVolAnnotationMultipleVolumes(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "cm-vol-a",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{Name: "cm-a"},
-							},
-						},
-					},
-					{
-						Name: "cm-vol-b",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{Name: "cm-b"},
-							},
-						},
-					},
-					{
-						// Secret volume — should not produce a ConfigMapRevAnnotationPrefix annotation
-						Name: "secret-vol",
-						VolumeSource: corev1.VolumeSource{
-							Secret: &corev1.SecretVolumeSource{SecretName: "my-secret"},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	for _, name := range []string{"cm-a", "cm-b"} {
-		cm := splctrl.PrepareConfigMap(name, "test", map[string]string{"default.yml": "val"})
-		require.NoError(t, splutil.CreateResource(ctx, c, cm))
-	}
-
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	annotations := ss.Spec.Template.ObjectMeta.Annotations
-	// Annotation key uses volume name (not ConfigMap name) as suffix.
-	for _, volName := range []string{"cm-vol-a", "cm-vol-b"} {
-		key := splcommon.ConfigMapRevAnnotationPrefix + volName
-		if _, ok := annotations[key]; !ok {
-			t.Errorf("expected annotation %q missing from pod template annotations: %v", key, annotations)
-		}
-	}
-	if _, ok := annotations[splcommon.ConfigMapRevAnnotationPrefix+"secret-vol"]; ok {
-		t.Error("unexpected configmaprev annotation for secret volume")
-	}
-}
 
 // TestProjectedConfigMapAnnotationLongVolName verifies that a projected volume whose name
 // would exceed the 63-char annotation name-segment limit produces a "p.<hash>.<idx>" key,
 // which is structurally distinct from any real short volume name (DNS labels cannot contain
 // dots), preventing false collisions.
-func TestProjectedConfigMapAnnotationLongVolName(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	// 63-char volume name: appending ".0" would produce 65 chars — triggers the hash path.
-	longVolName := strings.Repeat("a", 63)
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: longVolName,
-						VolumeSource: corev1.VolumeSource{
-							Projected: &corev1.ProjectedVolumeSource{
-								Sources: []corev1.VolumeProjection{
-									{
-										ConfigMap: &corev1.ConfigMapProjection{
-											LocalObjectReference: corev1.LocalObjectReference{Name: "proj-cm"},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	cm := splctrl.PrepareConfigMap("proj-cm", "test", map[string]string{"key": "val"})
-	require.NoError(t, splutil.CreateResource(ctx, c, cm))
-
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	annotations := ss.Spec.Template.ObjectMeta.Annotations
-
-	// The annotation key must use the "p.<hash>.0" form, not the raw long name.
-	sum := sha256.Sum256([]byte(longVolName))
-	expectedKey := splcommon.ConfigMapRevAnnotationPrefix + "p." + hex.EncodeToString(sum[:])[:8] + ".0"
-	if _, ok := annotations[expectedKey]; !ok {
-		t.Errorf("expected annotation %q for long projected vol name, got annotations: %v", expectedKey, annotations)
-	}
-
-	// Ensure the raw long name does NOT appear as an annotation suffix (collision guard).
-	rawKey := splcommon.ConfigMapRevAnnotationPrefix + longVolName + ".0"
-	if _, ok := annotations[rawKey]; ok {
-		t.Errorf("raw long-name annotation %q must not be present (would exceed 63-char limit)", rawKey)
-	}
-}
 
 // TestConfigMapVolAnnotationOptOut verifies that a ConfigMap annotated with
 // splunk.com/configmap-restart=false does not produce a restart annotation on the pod template.
 // The operator should let Kubernetes propagate file changes on disk without rolling pods.
-func TestConfigMapVolAnnotationOptOut(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "app-config",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{
-									Name: "app-config-cm",
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	// ConfigMap opts out of operator-triggered restarts.
-	cm := splctrl.PrepareConfigMap("app-config-cm", "test", map[string]string{"config.json": `{"key":"value"}`})
-	cm.Annotations = map[string]string{
-		splcommon.ConfigMapRestartOptOutAnnotation: "false",
-	}
-	require.NoError(t, splutil.CreateResource(ctx, c, cm))
-
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	annotationKey := splcommon.ConfigMapRevAnnotationPrefix + "app-config"
-	if _, ok := ss.Spec.Template.ObjectMeta.Annotations[annotationKey]; ok {
-		t.Errorf("annotation %q must not be present when ConfigMap opts out of restart", annotationKey)
-	}
-}
 
 // TestConfigMapVolAnnotationOptOutProjected verifies the opt-out works for projected volumes too.
-func TestConfigMapVolAnnotationOptOutProjected(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-	ctx := context.TODO()
-
-	cr := enterpriseApi.Standalone{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Volumes: []corev1.Volume{
-					{
-						Name: "proj-vol",
-						VolumeSource: corev1.VolumeSource{
-							Projected: &corev1.ProjectedVolumeSource{
-								Sources: []corev1.VolumeProjection{
-									{
-										ConfigMap: &corev1.ConfigMapProjection{
-											LocalObjectReference: corev1.LocalObjectReference{Name: "proj-cm-opt-out"},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	c := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, c, "test")
-	require.NoError(t, err)
-
-	cm := splctrl.PrepareConfigMap("proj-cm-opt-out", "test", map[string]string{"sidecar.conf": "reload=true"})
-	cm.Annotations = map[string]string{
-		splcommon.ConfigMapRestartOptOutAnnotation: "false",
-	}
-	require.NoError(t, splutil.CreateResource(ctx, c, cm))
-
-	if err := validateStandaloneSpec(ctx, c, &cr); err != nil {
-		t.Fatalf("validateStandaloneSpec() error: %v", err)
-	}
-	ss, err := getStandaloneStatefulSet(ctx, c, &cr)
-	require.NoError(t, err)
-
-	for k := range ss.Spec.Template.ObjectMeta.Annotations {
-		if strings.HasPrefix(k, splcommon.ConfigMapRevAnnotationPrefix) {
-			t.Errorf("unexpected restart annotation %q present when projected ConfigMap opted out", k)
-		}
-	}
-}
 
 func TestUpdateSplunkPodTemplateLooksUpClusterManagerInRefNamespace(t *testing.T) {
 	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
@@ -2404,7 +1629,7 @@ func TestUpdateSplunkPodTemplateLooksUpClusterManagerInRefNamespace(t *testing.T
 		},
 	}
 
-	sts, err := getSplunkStatefulSet(ctx, client, shc, &shc.Spec.CommonSplunkSpec, SplunkSearchHead, 1, getSearchHeadExtraEnv(shc, shc.Spec.Replicas), nil)
+	sts, err := getSplunkStatefulSet(ctx, client, shc, &shc.Spec.CommonSplunkSpec, SplunkSearchHead, 1, resources.GetSearchHeadExtraEnv(shc, shc.Spec.Replicas), nil)
 	require.NoError(t, err)
 
 	found := false
@@ -2461,7 +1686,7 @@ func TestSplunkProvisionInjection(t *testing.T) {
 	t.Run("no annotation leaves pod unchanged", func(t *testing.T) {
 		pod := makePodTemplate()
 		updateSplunkPodTemplateWithConfig(ctx, client, &pod, makeCR(nil), spec, SplunkSearchHead, nil, "secret")
-		require.NotContains(t, envVars(pod), "SPLUNK_NO_ANSIBLE")
+		require.NotContains(t, envVars(pod), "SPLUNK_USE_PROVISIONER")
 		require.NotContains(t, allMountPaths(pod), "/sbin/entrypoint.sh")
 		require.NotContains(t, allMountPaths(pod), "/opt/splunk/bin/splunk-provision")
 	})
@@ -2471,7 +1696,7 @@ func TestSplunkProvisionInjection(t *testing.T) {
 		updateSplunkPodTemplateWithConfig(ctx, client, &pod,
 			makeCR(map[string]string{enterpriseApi.SplunkProvisionAnnotation: "false"}),
 			spec, SplunkSearchHead, nil, "secret")
-		require.NotContains(t, envVars(pod), "SPLUNK_NO_ANSIBLE")
+		require.NotContains(t, envVars(pod), "SPLUNK_USE_PROVISIONER")
 		require.NotContains(t, allMountPaths(pod), "/sbin/entrypoint.sh")
 		require.NotContains(t, allMountPaths(pod), "/opt/splunk/bin/splunk-provision")
 	})
@@ -2483,7 +1708,7 @@ func TestSplunkProvisionInjection(t *testing.T) {
 			makeCR(map[string]string{enterpriseApi.SplunkProvisionAnnotation: "true"}),
 			spec, SplunkSearchHead, nil, "secret")
 
-		require.Equal(t, "true", envVars(pod)["SPLUNK_NO_ANSIBLE"])
+		require.Equal(t, "true", envVars(pod)["SPLUNK_USE_PROVISIONER"])
 		require.Contains(t, allMountPaths(pod), "/sbin/entrypoint.sh")
 		require.Contains(t, allMountPaths(pod), "/opt/splunk/bin/splunk-provision")
 	})
@@ -2494,7 +1719,7 @@ func TestSplunkProvisionInjection(t *testing.T) {
 			makeCR(map[string]string{enterpriseApi.SplunkProvisionAnnotation: "true"}),
 			spec, SplunkSearchHead, nil, "secret")
 
-		require.NotContains(t, envVars(pod), "SPLUNK_NO_ANSIBLE")
+		require.NotContains(t, envVars(pod), "SPLUNK_USE_PROVISIONER")
 		require.NotContains(t, allMountPaths(pod), "/sbin/entrypoint.sh")
 		require.NotContains(t, allMountPaths(pod), "/opt/splunk/bin/splunk-provision")
 	})
@@ -2506,7 +1731,7 @@ func TestSplunkProvisionInjection(t *testing.T) {
 			makeCR(map[string]string{enterpriseApi.SplunkProvisionAnnotation: "true"}),
 			spec, SplunkSearchHead, nil, "secret")
 
-		require.NotContains(t, envVars(pod), "SPLUNK_NO_ANSIBLE")
+		require.NotContains(t, envVars(pod), "SPLUNK_USE_PROVISIONER")
 		require.NotContains(t, allMountPaths(pod), "/sbin/entrypoint.sh")
 		require.NotContains(t, allMountPaths(pod), "/opt/splunk/bin/splunk-provision")
 	})

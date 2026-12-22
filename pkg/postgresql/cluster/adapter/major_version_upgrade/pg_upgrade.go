@@ -20,37 +20,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
 	clusterCnpg "github.com/splunk/splunk-operator/pkg/postgresql/cluster/infrastructure/cnpg"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type PostgresImageForVersion func(string) (string, error)
-
 type PgUpgradeDriver struct {
-	client          client.Client
-	key             client.ObjectKey
-	targetPgVersion string
-	imageForVersion PostgresImageForVersion
+	client           client.Client
+	key              client.ObjectKey
+	targetPgVersion  string
+	targetImageName  string
+	imagePullSecrets []cnpgv1.LocalObjectReference
 }
 
-func NewPgUpgradeDriver(client client.Client, key client.ObjectKey, targetPgVersion string) *PgUpgradeDriver {
+func NewPgUpgradeDriver(client client.Client, key client.ObjectKey, targetPgVersion, targetImage string) *PgUpgradeDriver {
 	return &PgUpgradeDriver{
 		client:          client,
 		key:             key,
 		targetPgVersion: targetPgVersion,
-		imageForVersion: defaultPostgresImageForVersion,
+		targetImageName: targetImage,
 	}
 }
 
-func (d *PgUpgradeDriver) WithImageForVersion(imageForVersion PostgresImageForVersion) *PgUpgradeDriver {
-	if imageForVersion != nil {
-		d.imageForVersion = imageForVersion
-	}
+func (d *PgUpgradeDriver) WithImagePullSecrets(imagePullSecrets []cnpgv1.LocalObjectReference) *PgUpgradeDriver {
+	d.imagePullSecrets = imagePullSecrets
 	return d
 }
 
@@ -59,12 +55,13 @@ func (d *PgUpgradeDriver) ApplyTargetImage(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if cluster.Spec.ImageName == targetImage {
+	if cluster.Spec.ImageName == targetImage && equality.Semantic.DeepEqual(cluster.Spec.ImagePullSecrets, d.imagePullSecrets) {
 		return nil
 	}
 
 	original := cluster.DeepCopy()
 	cluster.Spec.ImageName = targetImage
+	cluster.Spec.ImagePullSecrets = d.imagePullSecrets
 	return d.client.Patch(ctx, cluster, client.MergeFrom(original))
 }
 
@@ -73,12 +70,14 @@ func (d *PgUpgradeDriver) UpgradeComplete(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	targetMajor, err := d.targetMajorVersion()
+	if err != nil {
+		return false, err
+	}
 
 	// Distinguish whether the failure occured
 	// either post or pre pgData conversion for clarity
 	if cluster.Status.Phase == cnpgv1.PhaseUnrecoverable {
-		majorStr, _, _ := strings.Cut(d.targetPgVersion, ".")
-		targetMajor, _ := strconv.Atoi(majorStr)
 		if cluster.Status.PGDataImageInfo != nil &&
 			cluster.Status.PGDataImageInfo.MajorVersion == targetMajor {
 			return false, fmt.Errorf("%w: %s",
@@ -94,28 +93,60 @@ func (d *PgUpgradeDriver) UpgradeComplete(ctx context.Context) (bool, error) {
 	if cluster.Spec.ImageName != targetImage {
 		return false, nil
 	}
-	return clusterCnpg.ClusterReady(cluster), nil
+	return cnpgUpgradeConverged(cluster, targetMajor), nil
 }
 
-func (d *PgUpgradeDriver) VerifyUpgrade(ctx context.Context) error {
+func (d *PgUpgradeDriver) VerifyUpgrade(ctx context.Context) (bool, error) {
 	cluster, targetImage, err := d.targetImage(ctx)
 	if err != nil {
-		return err
+		return false, err
+	}
+	targetMajor, err := d.targetMajorVersion()
+	if err != nil {
+		return false, err
 	}
 	if err := clusterCnpg.ClusterBlockingError(cluster); err != nil {
-		return errors.Join(mvutypes.ErrUpgradeFlowFailed, err)
+		return false, errors.Join(mvutypes.ErrUpgradeFlowFailed, err)
 	}
 	if cluster.Spec.ImageName != targetImage {
-		return fmt.Errorf("cnpg cluster image %q does not match target image %q", cluster.Spec.ImageName, targetImage)
+		return false, fmt.Errorf("cnpg cluster image %q does not match target image %q", cluster.Spec.ImageName, targetImage)
 	}
-	if !clusterCnpg.ClusterReady(cluster) {
-		return fmt.Errorf("cnpg cluster is not ready after pg_upgrade: phase=%q readyInstances=%d instances=%d currentPrimary=%q",
-			cluster.Status.Phase,
-			cluster.Status.ReadyInstances,
-			cluster.Status.Instances,
-			cluster.Status.CurrentPrimary)
+	if !cnpgUpgradeConverted(cluster, targetMajor) {
+		observedMajor := 0
+		if cluster.Status.PGDataImageInfo != nil {
+			observedMajor = cluster.Status.PGDataImageInfo.MajorVersion
+		}
+		return false, fmt.Errorf("cnpg cluster has inconsistent conversion state after pg_upgrade: targetMajor=%d observedPGDataMajor=%d conversionPending=%t",
+			targetMajor,
+			observedMajor,
+			cluster.Status.TargetPGDataImageInfo != nil)
 	}
-	return nil
+	if !clusterCnpg.PrimaryReady(cluster) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func cnpgUpgradeConverged(cluster *cnpgv1.Cluster, targetMajor int) bool {
+	return cnpgUpgradeConverted(cluster, targetMajor) && clusterCnpg.PrimaryReady(cluster)
+}
+
+func cnpgUpgradeConverted(cluster *cnpgv1.Cluster, targetMajor int) bool {
+	return cluster != nil &&
+		cluster.Status.PGDataImageInfo != nil &&
+		cluster.Status.PGDataImageInfo.MajorVersion == targetMajor &&
+		cluster.Status.TargetPGDataImageInfo == nil
+}
+
+func (d *PgUpgradeDriver) targetMajorVersion() (int, error) {
+	parsed := mvutypes.PostgresMajorVersion(d.targetPgVersion)
+	if parsed <= 0 {
+		return 0, errors.Join(
+			mvutypes.ErrUpgradeFlowFailed,
+			fmt.Errorf("invalid PostgreSQL target version %q", d.targetPgVersion),
+		)
+	}
+	return parsed, nil
 }
 
 func (d *PgUpgradeDriver) targetImage(ctx context.Context) (*cnpgv1.Cluster, string, error) {
@@ -126,11 +157,7 @@ func (d *PgUpgradeDriver) targetImage(ctx context.Context) (*cnpgv1.Cluster, str
 		return nil, "", errors.Join(mvutypes.ErrUpgradeFlowFailed, fmt.Errorf("pg_upgrade target PostgreSQL version is not configured"))
 	}
 
-	targetImage, err := d.imageForVersion(d.targetPgVersion)
-	if err != nil {
-		return nil, "", errors.Join(mvutypes.ErrUpgradeFlowFailed, err)
-	}
-	if targetImage == "" {
+	if d.targetImageName == "" {
 		return nil, "", errors.Join(mvutypes.ErrUpgradeFlowFailed, fmt.Errorf("pg_upgrade target image is empty for PostgreSQL version %q", d.targetPgVersion))
 	}
 
@@ -138,9 +165,5 @@ func (d *PgUpgradeDriver) targetImage(ctx context.Context) (*cnpgv1.Cluster, str
 	if err := d.client.Get(ctx, d.key, cluster); err != nil {
 		return nil, "", err
 	}
-	return cluster, targetImage, nil
-}
-
-func defaultPostgresImageForVersion(version string) (string, error) {
-	return clusterCnpg.PostgresImageName(version), nil
+	return cluster, d.targetImageName, nil
 }

@@ -16,21 +16,23 @@ limitations under the License.
 package core
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgtestfixture "github.com/splunk/splunk-operator/internal/testutil/postgres"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	identitytypes "github.com/splunk/splunk-operator/pkg/postgresql/shared/types/identity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
+
+	ctrl "sigs.k8s.io/controller-runtime"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -38,13 +40,13 @@ import (
 // poolerEnabledConfig returns a MergedConfig with pooler enabled and config present.
 func poolerEnabledConfig() *MergedConfig {
 	instances := int32(3)
-	mode := enterprisev4.ConnectionPoolerModeTransaction
+	mode := platformv1alpha1.ConnectionPoolerModeTransaction
 	return &MergedConfig{
-		Spec: &enterprisev4.PostgresClusterSpec{
-			ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+		Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(),
+			ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 		},
-		CNPG: &enterprisev4.CNPGConfig{
-			ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{
+		CNPG: &platformv1alpha1.CNPGConfig{
+			ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{
 				Instances: &instances,
 				Mode:      &mode,
 			},
@@ -104,7 +106,7 @@ func TestIsPoolerReady(t *testing.T) {
 		{
 			name: "scheduled meets desired",
 			pooler: &cnpgv1.Pooler{
-				Spec:   cnpgv1.PoolerSpec{Instances: ptr.To(int32(3))},
+				Spec:   cnpgv1.PoolerSpec{Instances: new(int32(3))},
 				Status: cnpgv1.PoolerStatus{Instances: 3},
 			},
 			expected: true,
@@ -112,7 +114,7 @@ func TestIsPoolerReady(t *testing.T) {
 		{
 			name: "scheduled below desired",
 			pooler: &cnpgv1.Pooler{
-				Spec:   cnpgv1.PoolerSpec{Instances: ptr.To(int32(3))},
+				Spec:   cnpgv1.PoolerSpec{Instances: new(int32(3))},
 				Status: cnpgv1.PoolerStatus{Instances: 2},
 			},
 			expected: false,
@@ -146,7 +148,7 @@ func TestPoolerInstanceCountManual(t *testing.T) {
 		{
 			name: "explicit instances uses spec value",
 			pooler: &cnpgv1.Pooler{
-				Spec:   cnpgv1.PoolerSpec{Instances: ptr.To(int32(5))},
+				Spec:   cnpgv1.PoolerSpec{Instances: new(int32(5))},
 				Status: cnpgv1.PoolerStatus{Instances: 2},
 			},
 			expectedDesired:   5,
@@ -171,7 +173,7 @@ func TestPoolerInstanceCountManual(t *testing.T) {
 func TestArePoolersReady(t *testing.T) {
 	makePooler := func(desired, actual int32) *cnpgv1.Pooler {
 		return &cnpgv1.Pooler{
-			Spec:   cnpgv1.PoolerSpec{Instances: ptr.To(desired)},
+			Spec:   cnpgv1.PoolerSpec{Instances: new(desired)},
 			Status: cnpgv1.PoolerStatus{Instances: actual},
 		}
 	}
@@ -214,9 +216,9 @@ func TestArePoolersReady(t *testing.T) {
 func TestPoolerExists(t *testing.T) {
 	scheme := runtime.NewScheme()
 	cnpgv1.AddToScheme(scheme)
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "default",
@@ -257,7 +259,7 @@ func TestPoolerExists(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
-			got, err := poolerExists(context.Background(), c, cluster, "rw")
+			got, err := poolerExistsForEnvironment(t.Context(), c, cluster, &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: cluster.Name, Namespace: cluster.Namespace}}, "rw", testEnvironmentNamer)
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expected, got)
 		})
@@ -267,42 +269,46 @@ func TestPoolerExists(t *testing.T) {
 func TestDeleteConnectionPoolers(t *testing.T) {
 	scheme := runtime.NewScheme()
 	cnpgv1.AddToScheme(scheme)
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "default",
+			UID:       "cluster-uid",
 		},
 	}
+	ownerRef := metav1.OwnerReference{APIVersion: platformv1alpha1.GroupVersion.String(), Kind: "PostgresCluster", Name: cluster.Name, UID: cluster.UID, Controller: new(true)}
 
 	rwPooler := &cnpgv1.Pooler{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-cluster-pooler-rw",
-			Namespace: "default",
+			Name:            "my-cluster-pooler-rw",
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
 	}
 	roPooler := &cnpgv1.Pooler{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-cluster-pooler-ro",
-			Namespace: "default",
+			Name:            "my-cluster-pooler-ro",
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 		},
 	}
 
 	t.Run("deletes both poolers when they exist", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(rwPooler.DeepCopy(), roPooler.DeepCopy()).Build()
 
-		err := deleteConnectionPoolers(context.Background(), c, cluster)
+		err := deleteConnectionPoolers(t.Context(), c, cluster, testEnvironmentNamer)
 
 		require.NoError(t, err)
-		assert.True(t, apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, &cnpgv1.Pooler{})))
-		assert.True(t, apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, &cnpgv1.Pooler{})))
+		assert.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, &cnpgv1.Pooler{})))
+		assert.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, &cnpgv1.Pooler{})))
 	})
 
 	t.Run("no-op when no poolers exist", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := deleteConnectionPoolers(context.Background(), c, cluster)
+		err := deleteConnectionPoolers(t.Context(), c, cluster, testEnvironmentNamer)
 
 		require.NoError(t, err)
 	})
@@ -312,8 +318,8 @@ func TestCreateConnectionPooler(t *testing.T) {
 	scheme := newTestScheme()
 
 	poolerInstances := int32(2)
-	poolerMode := enterprisev4.ConnectionPoolerModeTransaction
-	cluster := &enterprisev4.PostgresCluster{
+	poolerMode := platformv1alpha1.ConnectionPoolerModeTransaction
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "default",
@@ -326,14 +332,13 @@ func TestCreateConnectionPooler(t *testing.T) {
 			Namespace: "default",
 		},
 	}
-	cfg := &MergedConfig{
-		CNPG: &enterprisev4.CNPGConfig{
-			ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{
-				Instances: &poolerInstances,
-				Mode:      &poolerMode,
-				Config:    map[string]string{"default_pool_size": "25"},
-			},
+	cfg := &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}, CNPG: &platformv1alpha1.CNPGConfig{
+		ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{
+			Instances: &poolerInstances,
+			Mode:      &poolerMode,
+			Config:    map[string]string{"default_pool_size": "25"},
 		},
+	},
 	}
 
 	tests := []struct {
@@ -354,7 +359,7 @@ func TestCreateConnectionPooler(t *testing.T) {
 						Name:      "my-cluster-pooler-rw",
 						Namespace: "default",
 					},
-					Spec: cnpgv1.PoolerSpec{Instances: ptr.To(int32(1))},
+					Spec: cnpgv1.PoolerSpec{Instances: new(int32(1))},
 				},
 			},
 			expectInstances: 2,
@@ -365,11 +370,11 @@ func TestCreateConnectionPooler(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
 
-			err := createAndUpdateConnectionPooler(context.Background(), c, scheme, cluster.DeepCopy(), cfg, cnpg, "rw", false)
+			err := createAndUpdateConnectionPooler(t.Context(), c, scheme, cluster.DeepCopy(), cfg, cnpg, "rw", false, testEnvironmentNamer)
 
 			require.NoError(t, err)
 			fetched := &cnpgv1.Pooler{}
-			require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, fetched))
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, fetched))
 			require.NotNil(t, fetched.Spec.Instances)
 			assert.Equal(t, tt.expectInstances, *fetched.Spec.Instances)
 		})
@@ -380,8 +385,8 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 	scheme := newTestScheme()
 
 	poolerInstances := int32(2)
-	poolerMode := enterprisev4.ConnectionPoolerModeTransaction
-	cluster := &enterprisev4.PostgresCluster{
+	poolerMode := platformv1alpha1.ConnectionPoolerModeTransaction
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "default",
@@ -394,27 +399,26 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 			Namespace: "default",
 		},
 	}
-	cfg := &MergedConfig{
-		CNPG: &enterprisev4.CNPGConfig{
-			ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{
-				Instances: &poolerInstances,
-				Mode:      &poolerMode,
-				Config:    map[string]string{"default_pool_size": "25"},
-			},
+	cfg := &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}, CNPG: &platformv1alpha1.CNPGConfig{
+		ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{
+			Instances: &poolerInstances,
+			Mode:      &poolerMode,
+			Config:    map[string]string{"default_pool_size": "25"},
 		},
+	},
 	}
 
 	expectedPoolerSpec := func(poolerType string) cnpgv1.PoolerSpec {
 		return cnpgv1.PoolerSpec{
 			Cluster:   cnpgv1.LocalObjectReference{Name: "my-cluster"},
-			Instances: ptr.To(int32(2)),
+			Instances: new(int32(2)),
 			Type:      cnpgv1.PoolerType(poolerType),
 			PgBouncer: &cnpgv1.PgBouncerSpec{
 				PoolMode:   cnpgv1.PgBouncerPoolMode("transaction"),
 				Parameters: map[string]string{"default_pool_size": "25"},
 			},
 			Template: &cnpgv1.PodTemplateSpec{
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "pgbouncer"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: pgBouncerContainerName, Image: string(cfg.Spec.Images.PgBouncer)}}},
 			},
 		}
 	}
@@ -422,18 +426,18 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 	t.Run("creates both rw and ro poolers", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := createOrUpdateConnectionPoolers(context.Background(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false)
+		err := createOrUpdateConnectionPoolers(t.Context(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false, testEnvironmentNamer)
 
 		require.NoError(t, err)
 
 		rw := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
 		assert.Equal(t, expectedPoolerSpec("rw"), rw.Spec)
 		require.Len(t, rw.OwnerReferences, 1)
 		assert.Equal(t, "cluster-uid", string(rw.OwnerReferences[0].UID))
 
 		ro := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
 		assert.Equal(t, expectedPoolerSpec("ro"), ro.Spec)
 		require.Len(t, ro.OwnerReferences, 1)
 		assert.Equal(t, "cluster-uid", string(ro.OwnerReferences[0].UID))
@@ -443,23 +447,23 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 		existing := []client.Object{
 			&cnpgv1.Pooler{
 				ObjectMeta: metav1.ObjectMeta{Name: "my-cluster-pooler-rw", Namespace: "default"},
-				Spec:       cnpgv1.PoolerSpec{Instances: ptr.To(int32(1))},
+				Spec:       cnpgv1.PoolerSpec{Instances: new(int32(1))},
 			},
 			&cnpgv1.Pooler{
 				ObjectMeta: metav1.ObjectMeta{Name: "my-cluster-pooler-ro", Namespace: "default"},
-				Spec:       cnpgv1.PoolerSpec{Instances: ptr.To(int32(1))},
+				Spec:       cnpgv1.PoolerSpec{Instances: new(int32(1))},
 			},
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing...).Build()
 
-		err := createOrUpdateConnectionPoolers(context.Background(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false)
+		err := createOrUpdateConnectionPoolers(t.Context(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false, testEnvironmentNamer)
 
 		require.NoError(t, err)
 		rw := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
 		assert.Equal(t, expectedPoolerSpec("rw"), rw.Spec)
 		ro := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
 		assert.Equal(t, expectedPoolerSpec("ro"), ro.Spec)
 	})
 
@@ -481,16 +485,16 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing...).Build()
 
-		err := createOrUpdateConnectionPoolers(context.Background(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false)
+		err := createOrUpdateConnectionPoolers(t.Context(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, false, testEnvironmentNamer)
 
 		require.NoError(t, err)
 		rw := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
 		require.NotNil(t, rw.Spec.Template)
 		assert.Empty(t, rw.Spec.Template.ObjectMeta.Annotations)
 
 		ro := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
 		require.NotNil(t, ro.Spec.Template)
 		assert.Empty(t, ro.Spec.Template.ObjectMeta.Annotations)
 	})
@@ -498,19 +502,19 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 	t.Run("creates both rw and ro poolers with scrape annotations when metrics are enabled", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		err := createOrUpdateConnectionPoolers(context.Background(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, true)
+		err := createOrUpdateConnectionPoolers(t.Context(), c, scheme, cluster.DeepCopy(), cfg, cnpgCluster, true, testEnvironmentNamer)
 
 		require.NoError(t, err)
 
 		rw := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-rw", Namespace: "default"}, rw))
 		require.NotNil(t, rw.Spec.Template)
 		assert.Equal(t, "true", rw.Spec.Template.ObjectMeta.Annotations[prometheusScrapeAnnotation])
 		assert.Equal(t, metricsPath, rw.Spec.Template.ObjectMeta.Annotations[prometheusPathAnnotation])
 		assert.Equal(t, poolerMetricsPortString, rw.Spec.Template.ObjectMeta.Annotations[prometheusPortAnnotation])
 
 		ro := &cnpgv1.Pooler{}
-		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "my-cluster-pooler-ro", Namespace: "default"}, ro))
 		require.NotNil(t, ro.Spec.Template)
 		assert.Equal(t, "true", ro.Spec.Template.ObjectMeta.Annotations[prometheusScrapeAnnotation])
 		assert.Equal(t, metricsPath, ro.Spec.Template.ObjectMeta.Annotations[prometheusPathAnnotation])
@@ -520,12 +524,12 @@ func TestCreateOrUpdateConnectionPoolers(t *testing.T) {
 
 func TestBuildCNPGPooler(t *testing.T) {
 	scheme := runtime.NewScheme()
-	enterprisev4.AddToScheme(scheme)
+	platformv1alpha1.AddToScheme(scheme)
 	cnpgv1.AddToScheme(scheme)
 
 	poolerInstances := int32(3)
-	poolerMode := enterprisev4.ConnectionPoolerModeTransaction
-	postgresCluster := &enterprisev4.PostgresCluster{
+	poolerMode := platformv1alpha1.ConnectionPoolerModeTransaction
+	postgresCluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster",
 			Namespace: "db-ns",
@@ -537,18 +541,17 @@ func TestBuildCNPGPooler(t *testing.T) {
 			Name: "my-cluster",
 		},
 	}
-	cfg := &MergedConfig{
-		CNPG: &enterprisev4.CNPGConfig{
-			ConnectionPooler: &enterprisev4.ConnectionPoolerConfig{
-				Instances: &poolerInstances,
-				Mode:      &poolerMode,
-				Config:    map[string]string{"default_pool_size": "25"},
-			},
+	cfg := &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}, CNPG: &platformv1alpha1.CNPGConfig{
+		ConnectionPooler: &platformv1alpha1.ConnectionPoolerConfig{
+			Instances: &poolerInstances,
+			Mode:      &poolerMode,
+			Config:    map[string]string{"default_pool_size": "25"},
 		},
+	},
 	}
 
 	t.Run("rw pooler", func(t *testing.T) {
-		pooler, err := buildCNPGPooler(scheme, postgresCluster, cfg, cnpgCluster, "rw", false)
+		pooler, err := buildCNPGPooler(scheme, postgresCluster, cfg, cnpgCluster, "rw", false, testEnvironmentNamer)
 
 		require.NoError(t, err)
 		assert.Equal(t, "my-cluster-pooler-rw", pooler.Name)
@@ -566,7 +569,7 @@ func TestBuildCNPGPooler(t *testing.T) {
 	})
 
 	t.Run("ro pooler", func(t *testing.T) {
-		pooler, err := buildCNPGPooler(scheme, postgresCluster, cfg, cnpgCluster, "ro", true)
+		pooler, err := buildCNPGPooler(scheme, postgresCluster, cfg, cnpgCluster, "ro", true, testEnvironmentNamer)
 
 		require.NoError(t, err)
 		assert.Equal(t, "my-cluster-pooler-ro", pooler.Name)
@@ -596,7 +599,7 @@ func TestNormalizeCNPGPoolerSpec(t *testing.T) {
 		}
 		defaulted := desired.DeepCopy()
 		defaulted.Type = cnpgv1.PoolerTypeRW
-		defaulted.Instances = ptr.To(int32(1))
+		defaulted.Instances = new(int32(1))
 		defaulted.PgBouncer.PoolMode = cnpgv1.PgBouncerPoolModeSession
 		defaulted.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
 		defaulted.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
@@ -646,7 +649,7 @@ func TestNormalizeCNPGPoolerSpec(t *testing.T) {
 			{
 				name: "instances",
 				mutate: func(spec *cnpgv1.PoolerSpec) {
-					spec.Instances = ptr.To(int32(3))
+					spec.Instances = new(int32(3))
 				},
 			},
 			{
@@ -691,23 +694,21 @@ func TestPoolerModelConvergeSetsConnectionPoolerStatus(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}},
 		},
 	}
-	// healthyCNPG has no SANs in spec so both isSANPolicyConverged (poolerEnabled=true → needs
-	// SANs added → not converged) and isServerTLSLeafAlignedWithSpec (no spec SANs → true) are
-	// bypassed. Tests that require the pooler to reach Ready must seed SANs + a valid TLS cert.
-	// Tests that don't care about SAN/TLS gates and use poolerEnabled=false work correctly.
+	// Tests that require the pooler to reach Ready seed the CNPG-selected leaf
+	// Secret; the TLS plan validates it after backend convergence.
 	healthyCNPG := &cnpgv1.Cluster{Status: cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy}}
 
 	t.Run("does not set enabled true while pooler is pending (no CNPG contract)", func(t *testing.T) {
 		t.Parallel()
 
 		// Arrange
-		cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+		cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 		contracts := &reconcileContracts{} // no CNPGCluster → contracts not ready
 		model := newPoolerModel(
 			fake.NewClientBuilder().WithScheme(scheme).Build(),
@@ -716,19 +717,19 @@ func TestPoolerModelConvergeSetsConnectionPoolerStatus(t *testing.T) {
 
 		// Act
 		reconcileErr := model.CheckContracts()
-		health, err := model.Observe(context.Background(), reconcileErr)
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.NoError(t, err)
 		assert.Nil(t, cluster.Status.ConnectionPoolerStatus)
-		assert.Equal(t, pgcConstants.Pending, health.State)
+		assert.Equal(t, pgcconstants.Pending, health.State)
 	})
 
 	t.Run("sets enabled true when pooler converges ready", func(t *testing.T) {
 		t.Parallel()
 
 		// Arrange: CNPG with converged SANs + valid TLS cert so all gates pass
-		cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+		cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 		cnpgReady, tlsSecret := makePoolerReadyCNPG(t, "pg1", "default")
 		rwPooler := &cnpgv1.Pooler{
 			ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace},
@@ -738,27 +739,27 @@ func TestPoolerModelConvergeSetsConnectionPoolerStatus(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readOnlyEndpoint), Namespace: cluster.Namespace},
 			Status:     cnpgv1.PoolerStatus{Instances: 3},
 		}
-		contracts := &reconcileContracts{CNPGCluster: cnpgReady}
+		contracts := &reconcileContracts{CNPGCluster: cnpgReady, EnvironmentNamer: testEnvironmentNamer}
 		model := newPoolerModel(
 			fake.NewClientBuilder().WithScheme(scheme).WithObjects(rwPooler, roPooler, tlsSecret).Build(),
 			scheme, noopEventEmitter{}, nil, cluster, clusterClass, poolerEnabledConfig(), contracts,
 		)
 
 		// Act
-		reconcileErr := model.Reconcile(context.Background())
-		health, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.NoError(t, err)
-		assert.Equal(t, &enterprisev4.ConnectionPoolerStatus{Enabled: true, ReadWriteEnabled: true}, cluster.Status.ConnectionPoolerStatus)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, &platformv1alpha1.ConnectionPoolerStatus{Enabled: true, ReadWriteEnabled: true}, cluster.Status.ConnectionPoolerStatus)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 	})
 
 	t.Run("returns Failed when RW pooler Get returns non-NotFound error", func(t *testing.T) {
 		t.Parallel()
 
 		// Arrange
-		cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+		cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 		rwPooler := &cnpgv1.Pooler{
 			ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace},
 			Status:     cnpgv1.PoolerStatus{Instances: 1},
@@ -775,23 +776,23 @@ func TestPoolerModelConvergeSetsConnectionPoolerStatus(t *testing.T) {
 				return key.Name == rwName
 			},
 		}
-		contracts := &reconcileContracts{CNPGCluster: healthyCNPG}
+		contracts := &reconcileContracts{CNPGCluster: healthyCNPG, EnvironmentNamer: testEnvironmentNamer}
 		model := newPoolerModel(c, scheme, noopEventEmitter{}, nil, cluster, clusterClass, poolerEnabledConfig(), contracts)
 
 		// Act
-		reconcileErr := model.Reconcile(context.Background())
-		health, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.Error(t, err)
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 	})
 
 	t.Run("returns Failed when RO pooler Get returns non-NotFound error", func(t *testing.T) {
 		t.Parallel()
 
 		// Arrange
-		cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+		cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
 		rwPooler := &cnpgv1.Pooler{
 			ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace},
 			Status:     cnpgv1.PoolerStatus{Instances: 1},
@@ -808,40 +809,40 @@ func TestPoolerModelConvergeSetsConnectionPoolerStatus(t *testing.T) {
 				return key.Name == roName
 			},
 		}
-		contracts := &reconcileContracts{CNPGCluster: healthyCNPG}
+		contracts := &reconcileContracts{CNPGCluster: healthyCNPG, EnvironmentNamer: testEnvironmentNamer}
 		model := newPoolerModel(c, scheme, noopEventEmitter{}, nil, cluster, clusterClass, poolerEnabledConfig(), contracts)
 
 		// Act
-		reconcileErr := model.Reconcile(context.Background())
-		health, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.Error(t, err)
-		assert.Equal(t, pgcConstants.Failed, health.State)
+		assert.Equal(t, pgcconstants.Failed, health.State)
 	})
 
 	t.Run("sets status nil when pooler disabled", func(t *testing.T) {
 		t.Parallel()
 
 		// Arrange
-		cluster := &enterprisev4.PostgresCluster{
+		cluster := &platformv1alpha1.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
-			Status:     enterprisev4.PostgresClusterStatus{ConnectionPoolerStatus: &enterprisev4.ConnectionPoolerStatus{Enabled: true}},
+			Status:     platformv1alpha1.PostgresClusterStatus{ConnectionPoolerStatus: &platformv1alpha1.ConnectionPoolerStatus{Enabled: true}},
 		}
-		contracts := &reconcileContracts{CNPGCluster: healthyCNPG}
+		contracts := &reconcileContracts{CNPGCluster: healthyCNPG, EnvironmentNamer: testEnvironmentNamer}
 		model := newPoolerModel(
 			fake.NewClientBuilder().WithScheme(scheme).Build(),
-			scheme, noopEventEmitter{}, nil, cluster, clusterClass, &MergedConfig{Spec: &enterprisev4.PostgresClusterSpec{}}, contracts,
+			scheme, noopEventEmitter{}, nil, cluster, clusterClass, &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}, contracts,
 		)
 
 		// Act
-		reconcileErr := model.Reconcile(context.Background())
-		health, err := model.Observe(context.Background(), reconcileErr)
+		reconcileErr := model.Reconcile(t.Context())
+		health, err := model.Observe(t.Context(), reconcileErr)
 
 		// Assert
 		require.NoError(t, err)
 		assert.Nil(t, cluster.Status.ConnectionPoolerStatus)
-		assert.Equal(t, pgcConstants.Ready, health.State)
+		assert.Equal(t, pgcconstants.Ready, health.State)
 	})
 }
 
@@ -851,11 +852,11 @@ func TestPoolerConvergeEmitsReadyEventOnTransition(t *testing.T) {
 	// Arrange
 	scheme := newTestScheme()
 
-	cluster := &enterprisev4.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	cluster := &platformv1alpha1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"}}
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}},
 		},
 	}
 	events := &captureEventEmitter{}
@@ -868,14 +869,14 @@ func TestPoolerConvergeEmitsReadyEventOnTransition(t *testing.T) {
 		Status:     cnpgv1.PoolerStatus{Instances: 3},
 	}
 	cnpgReady, tlsSecret := makePoolerReadyCNPG(t, "pg1", "default")
-	contracts := &reconcileContracts{CNPGCluster: cnpgReady}
+	contracts := &reconcileContracts{CNPGCluster: cnpgReady, EnvironmentNamer: testEnvironmentNamer}
 	model := newPoolerModel(
 		fake.NewClientBuilder().WithScheme(scheme).WithObjects(rwPooler, roPooler, tlsSecret).Build(),
 		scheme, events, nil, cluster, clusterClass, poolerEnabledConfig(), contracts,
 	)
 
 	// Act: first Observe — condition is False, event must fire.
-	_, err := model.Observe(context.Background(), nil)
+	_, err := model.Observe(t.Context(), nil)
 
 	// Assert
 	require.NoError(t, err)
@@ -885,34 +886,36 @@ func TestPoolerConvergeEmitsReadyEventOnTransition(t *testing.T) {
 	// Act: second Observe with condition already True — no re-emission.
 	cluster.Status.Conditions = []metav1.Condition{{Type: string(poolerReady), Status: metav1.ConditionTrue}}
 	events.normals = nil
-	_, err = model.Observe(context.Background(), nil)
+	_, err = model.Observe(t.Context(), nil)
 
 	// Assert
 	require.NoError(t, err)
 	assert.Empty(t, events.normals)
 }
 
-func TestPoolerModelConvergeWaitsForSANPolicy(t *testing.T) {
+func TestPoolerModelConvergeWaitsForBackendTLSState(t *testing.T) {
 	t.Parallel()
 
 	scheme := newTestScheme()
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 			},
 		},
 	}
 
 	rwPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace}}
 	roPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readOnlyEndpoint), Namespace: cluster.Namespace}}
-	// SANs not yet converged: pooler SANs absent from spec
+	// CNPG has not yet selected a server TLS Secret, so the observed backend
+	// state is not ready for pooler leaf validation.
 	contracts := &reconcileContracts{
+		EnvironmentNamer: testEnvironmentNamer,
 		CNPGCluster: &cnpgv1.Cluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 			Status:     cnpgv1.ClusterStatus{Phase: cnpgv1.PhaseHealthy},
@@ -923,12 +926,12 @@ func TestPoolerModelConvergeWaitsForSANPolicy(t *testing.T) {
 		scheme, noopEventEmitter{}, nil, cluster, clusterClass, poolerEnabledConfig(), contracts,
 	)
 
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Provisioning, health.State)
-	assert.Equal(t, reasonPoolerSANsPending, health.Reason)
-	assert.Equal(t, msgPoolerSANsPending, health.Message)
+	assert.Equal(t, pgcconstants.Provisioning, health.State)
+	assert.Equal(t, reasonPoolerTLSLeafPending, health.Reason)
+	assert.Equal(t, msgPoolerTLSLeafPending, health.Message)
 	assert.True(t, health.Result.RequeueAfter > 0)
 }
 
@@ -937,32 +940,32 @@ func TestPoolerModelConvergeWaitsForTLSLeafMaterial(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 			},
 		},
 	}
 
 	rwPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace}}
 	roPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readOnlyEndpoint), Namespace: cluster.Namespace}}
-	// SANs converged but TLS secret NOT seeded → isServerTLSLeafAlignedWithSpec returns false
+	// CNPG selected the leaf but it is not yet materialized, so validation waits.
 	cnpgReady, _ := makePoolerReadyCNPG(t, "pg1", "default")
-	contracts := &reconcileContracts{CNPGCluster: cnpgReady}
+	contracts := &reconcileContracts{CNPGCluster: cnpgReady, EnvironmentNamer: testEnvironmentNamer}
 	model := newPoolerModel(
 		fake.NewClientBuilder().WithScheme(scheme).WithObjects(rwPooler, roPooler).Build(),
 		scheme, noopEventEmitter{}, nil, cluster, clusterClass, poolerEnabledConfig(), contracts,
 	)
 
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 	require.NoError(t, err)
-	assert.Equal(t, pgcConstants.Provisioning, health.State)
+	assert.Equal(t, pgcconstants.Provisioning, health.State)
 	assert.Equal(t, reasonPoolerTLSLeafPending, health.Reason)
 	assert.Equal(t, msgPoolerTLSLeafPending, health.Message)
 	assert.True(t, health.Result.RequeueAfter > 0)
@@ -973,14 +976,14 @@ func TestPoolerModelConvergeTLSLeafInvalidCertEmitsFailed(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "demo"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "demo"},
-		Spec: enterprisev4.PostgresClusterClassSpec{
-			Config: &enterprisev4.PostgresClusterClassConfig{
-				ConnectionPooler: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
+		Spec: platformv1alpha1.PostgresClusterClassSpec{
+			Config: &platformv1alpha1.PostgresClusterClassConfig{
+				ConnectionPooler: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
 			},
 		},
 	}
@@ -991,7 +994,7 @@ func TestPoolerModelConvergeTLSLeafInvalidCertEmitsFailed(t *testing.T) {
 		ObjectMeta: validSecret.ObjectMeta, // same name/ns — overrides the valid cert
 		Data:       map[string][]byte{corev1.TLSCertKey: []byte("not a valid PEM block")},
 	}
-	contracts := &reconcileContracts{CNPGCluster: cnpgLive}
+	contracts := &reconcileContracts{CNPGCluster: cnpgLive, EnvironmentNamer: testEnvironmentNamer}
 
 	rwPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readWriteEndpoint), Namespace: cluster.Namespace}}
 	roPooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{Name: poolerResourceName(cluster.Name, readOnlyEndpoint), Namespace: cluster.Namespace}}
@@ -1001,12 +1004,12 @@ func TestPoolerModelConvergeTLSLeafInvalidCertEmitsFailed(t *testing.T) {
 		scheme, events, nil, cluster, clusterClass, poolerEnabledConfig(), contracts,
 	)
 
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 
 	require.Error(t, err, "structural TLS-leaf failure must propagate so controller-runtime requeues with backoff")
 	assert.True(t, errors.Is(err, errServerTLSLeafInvalid), "returned error must still wrap the sentinel for upstream callers")
-	assert.Equal(t, pgcConstants.Failed, health.State, "structural failure must escalate to Failed, not Provisioning")
+	assert.Equal(t, pgcconstants.Failed, health.State, "structural failure must escalate to Failed, not Provisioning")
 	assert.Equal(t, reasonPoolerTLSLeafInvalidCert, health.Reason, "Failed must use the dedicated reason")
 	assert.Equal(t, failedClusterPhase, health.Phase)
 
@@ -1028,33 +1031,81 @@ func TestPoolerModelActuateDisabledIsCleanWhenCNPGAbsent(t *testing.T) {
 
 	scheme := newTestScheme()
 
-	cluster := &enterprisev4.PostgresCluster{
+	cluster := &platformv1alpha1.PostgresCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1", Namespace: "default"},
 	}
-	clusterClass := &enterprisev4.PostgresClusterClass{
+	clusterClass := &platformv1alpha1.PostgresClusterClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "pg1-class", Namespace: "default"},
 	}
 
 	events := &captureEventEmitter{}
-	contracts := &reconcileContracts{} // no CNPGCluster — bootstrap race
+	contracts := &reconcileContracts{EnvironmentNamer: testEnvironmentNamer} // no CNPGCluster — bootstrap race
 	model := newPoolerModel(
 		fake.NewClientBuilder().WithScheme(scheme).Build(),
-		scheme, events, nil, cluster, clusterClass, &MergedConfig{Spec: &enterprisev4.PostgresClusterSpec{}}, contracts,
+		scheme, events, nil, cluster, clusterClass, &MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}, contracts,
 	)
 
-	reconcileErr := model.Reconcile(context.Background())
-	health, err := model.Observe(context.Background(), reconcileErr)
+	reconcileErr := model.Reconcile(t.Context())
+	health, err := model.Observe(t.Context(), reconcileErr)
 	require.NoError(t, err, "disabled-branch + nil CNPG must not produce an error")
-	assert.NotEqual(t, pgcConstants.Failed, health.State, "disabled-branch + nil CNPG must not produce a Failed health condition")
+	assert.NotEqual(t, pgcconstants.Failed, health.State, "disabled-branch + nil CNPG must not produce a Failed health condition")
 	assert.Empty(t, events.warnings, "no warning events should be emitted on the happy bootstrap-race path")
+}
+
+func TestPoolerModelActuateDisabledDeletesManagedEnvironmentPoolers(t *testing.T) {
+	scheme := newTestScheme()
+	cluster := newTestCluster("orders", "postgres")
+	green := &cnpgv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "orders-green", Namespace: cluster.Namespace}}
+	authority := identitytypes.ClusterCard{
+		Logical:       conventionalClusterCard(cluster).Logical,
+		Authoritative: testEnvironment(cluster, green.Name, "", identitytypes.EnvironmentRoleAuthoritative),
+		Managed: []identitytypes.Environment{
+			testEnvironment(cluster, green.Name, "", identitytypes.EnvironmentRoleAuthoritative),
+			testEnvironment(cluster, cluster.Name, "", identitytypes.EnvironmentRoleRetained),
+		},
+	}
+
+	var poolers []client.Object
+	for _, environmentName := range []string{cluster.Name, green.Name} {
+		for _, poolerType := range []string{readWriteEndpoint, readOnlyEndpoint} {
+			pooler := &cnpgv1.Pooler{ObjectMeta: metav1.ObjectMeta{
+				Name:      poolerResourceName(environmentName, poolerType),
+				Namespace: cluster.Namespace,
+			}}
+			require.NoError(t, ctrl.SetControllerReference(cluster, pooler, scheme))
+			poolers = append(poolers, pooler)
+		}
+	}
+
+	contracts := &reconcileContracts{
+		CNPGCluster:      green,
+		Authority:        authority,
+		EnvironmentNamer: testEnvironmentNamer,
+	}
+	model := newPoolerModel(
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(poolers...).Build(),
+		scheme, noopEventEmitter{}, nil, cluster, nil,
+		&MergedConfig{Spec: &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images()}}, contracts,
+	)
+
+	require.NoError(t, model.Reconcile(t.Context()))
+	for _, environmentName := range []string{cluster.Name, green.Name} {
+		for _, poolerType := range []string{readWriteEndpoint, readOnlyEndpoint} {
+			err := model.client.Get(t.Context(), client.ObjectKey{
+				Name:      poolerResourceName(environmentName, poolerType),
+				Namespace: cluster.Namespace,
+			}, &cnpgv1.Pooler{})
+			assert.True(t, apierrors.IsNotFound(err), "Pooler for %s must be removed when pooling is disabled", environmentName)
+		}
+	}
 }
 
 func TestPoolerModelROPoolerWanted(t *testing.T) {
 	t.Parallel()
 
-	poolerOptedIn := &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)}
-	specWith := func(instances *int32, pooler *enterprisev4.ConnectionPoolerEnableConfig) *enterprisev4.PostgresClusterSpec {
-		return &enterprisev4.PostgresClusterSpec{Instances: instances, ConnectionPooler: pooler}
+	poolerOptedIn := &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)}
+	specWith := func(instances *int32, pooler *platformv1alpha1.ConnectionPoolerEnableConfig) *platformv1alpha1.PostgresClusterSpec {
+		return &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), Instances: instances, ConnectionPooler: pooler}
 	}
 
 	tests := []struct {
@@ -1065,10 +1116,10 @@ func TestPoolerModelROPoolerWanted(t *testing.T) {
 		{name: "nil merged config", mergedCfg: nil, want: false},
 		{name: "nil spec", mergedCfg: &MergedConfig{}, want: false},
 		{name: "nil instances", mergedCfg: &MergedConfig{Spec: specWith(nil, poolerOptedIn)}, want: false},
-		{name: "ro opted out", mergedCfg: &MergedConfig{Spec: specWith(ptr.To(int32(2)), &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(false)})}, want: false},
-		{name: "instances 1", mergedCfg: &MergedConfig{Spec: specWith(ptr.To(int32(1)), poolerOptedIn)}, want: false},
-		{name: "instances 2", mergedCfg: &MergedConfig{Spec: specWith(ptr.To(int32(2)), poolerOptedIn)}, want: true},
-		{name: "instances 3", mergedCfg: &MergedConfig{Spec: specWith(ptr.To(int32(3)), poolerOptedIn)}, want: true},
+		{name: "ro opted out", mergedCfg: &MergedConfig{Spec: specWith(new(int32(2)), &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(false)})}, want: false},
+		{name: "instances 1", mergedCfg: &MergedConfig{Spec: specWith(new(int32(1)), poolerOptedIn)}, want: false},
+		{name: "instances 2", mergedCfg: &MergedConfig{Spec: specWith(new(int32(2)), poolerOptedIn)}, want: true},
+		{name: "instances 3", mergedCfg: &MergedConfig{Spec: specWith(new(int32(3)), poolerOptedIn)}, want: true},
 	}
 
 	for _, tt := range tests {
@@ -1082,8 +1133,8 @@ func TestPoolerModelROPoolerWanted(t *testing.T) {
 func TestPoolerModelRWPoolerWanted(t *testing.T) {
 	t.Parallel()
 
-	specWith := func(pooler *enterprisev4.ConnectionPoolerEnableConfig) *enterprisev4.PostgresClusterSpec {
-		return &enterprisev4.PostgresClusterSpec{ConnectionPooler: pooler}
+	specWith := func(pooler *platformv1alpha1.ConnectionPoolerEnableConfig) *platformv1alpha1.PostgresClusterSpec {
+		return &platformv1alpha1.PostgresClusterSpec{Images: pgtestfixture.Images(), ConnectionPooler: pooler}
 	}
 
 	tests := []struct {
@@ -1094,8 +1145,8 @@ func TestPoolerModelRWPoolerWanted(t *testing.T) {
 		{name: "nil merged config", mergedCfg: nil, want: false},
 		{name: "nil spec", mergedCfg: &MergedConfig{}, want: false},
 		{name: "nil pooler config", mergedCfg: &MergedConfig{Spec: specWith(nil)}, want: false},
-		{name: "rw default true", mergedCfg: &MergedConfig{Spec: specWith(&enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)})}, want: true},
-		{name: "rw opted out", mergedCfg: &MergedConfig{Spec: specWith(&enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadWrite: ptr.To(false)})}, want: false},
+		{name: "rw default true", mergedCfg: &MergedConfig{Spec: specWith(&platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)})}, want: true},
+		{name: "rw opted out", mergedCfg: &MergedConfig{Spec: specWith(&platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadWrite: new(false)})}, want: false},
 	}
 
 	for _, tt := range tests {
@@ -1111,28 +1162,28 @@ func TestMergeConnectionPoolerEnable(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		cluster *enterprisev4.ConnectionPoolerEnableConfig
-		class   *enterprisev4.ConnectionPoolerEnableConfig
-		want    *enterprisev4.ConnectionPoolerEnableConfig
+		cluster *platformv1alpha1.ConnectionPoolerEnableConfig
+		class   *platformv1alpha1.ConnectionPoolerEnableConfig
+		want    *platformv1alpha1.ConnectionPoolerEnableConfig
 	}{
 		{name: "both nil", cluster: nil, class: nil, want: nil},
 		{
 			name:    "class only",
 			cluster: nil,
-			class:   &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(false)},
-			want:    &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(false)},
+			class:   &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(false)},
+			want:    &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(false)},
 		},
 		{
 			name:    "cluster overrides one field, class supplies the rest",
-			cluster: &enterprisev4.ConnectionPoolerEnableConfig{ReadOnly: ptr.To(false)},
-			class:   &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadWrite: ptr.To(true), ReadOnly: ptr.To(true)},
-			want:    &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadWrite: ptr.To(true), ReadOnly: ptr.To(false)},
+			cluster: &platformv1alpha1.ConnectionPoolerEnableConfig{ReadOnly: new(false)},
+			class:   &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadWrite: new(true), ReadOnly: new(true)},
+			want:    &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadWrite: new(true), ReadOnly: new(false)},
 		},
 		{
 			name:    "cluster fully specified ignores class",
-			cluster: &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(false), ReadWrite: ptr.To(false), ReadOnly: ptr.To(false)},
-			class:   &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadWrite: ptr.To(true), ReadOnly: ptr.To(true)},
-			want:    &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(false), ReadWrite: ptr.To(false), ReadOnly: ptr.To(false)},
+			cluster: &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(false), ReadWrite: new(false), ReadOnly: new(false)},
+			class:   &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadWrite: new(true), ReadOnly: new(true)},
+			want:    &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(false), ReadWrite: new(false), ReadOnly: new(false)},
 		},
 		{
 			// Regression for MR1935 P1: a cluster that overrides only readOnly must still
@@ -1140,9 +1191,9 @@ func TestMergeConnectionPoolerEnable(t *testing.T) {
 			// nil "inherit" sentinel — which CRD-level +kubebuilder:default markers would
 			// have destroyed by materializing enabled=false onto the stored cluster object.
 			name:    "cluster overrides only readOnly, inherits enabled from minimal class",
-			cluster: &enterprisev4.ConnectionPoolerEnableConfig{ReadOnly: ptr.To(false)},
-			class:   &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true)},
-			want:    &enterprisev4.ConnectionPoolerEnableConfig{Enabled: ptr.To(true), ReadOnly: ptr.To(false)},
+			cluster: &platformv1alpha1.ConnectionPoolerEnableConfig{ReadOnly: new(false)},
+			class:   &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true)},
+			want:    &platformv1alpha1.ConnectionPoolerEnableConfig{Enabled: new(true), ReadOnly: new(false)},
 		},
 	}
 

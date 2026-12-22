@@ -45,12 +45,6 @@ func DeployQueueAndObjectStorage(ctx context.Context, deployment *Deployment, qS
 // resources simultaneously, which caused KVStore (MongoDB) crashes during Splunk's first restart
 // cycle when credentials were written and a restart was triggered under memory pressure.
 func (testcaseEnvInst *TestCaseEnv) SetupIngestorStack(ctx context.Context, deployment *Deployment, qSpec enterpriseApi.QueueSpec, osSpec enterpriseApi.ObjectStorageSpec, cmSpec enterpriseApi.ClusterManagerSpec) error {
-	secretName := testcaseEnvInst.GetIndexIngestSepSecretName()
-	qSpec.SQS.SecretKeyRef = &enterpriseApi.SQSSecretKeyRef{
-		AwsAccessKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_access_key"},
-		AwsSecretKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_secret_key"},
-	}
-
 	q, objStorage, err := DeployQueueAndObjectStorage(ctx, deployment, qSpec, osSpec)
 	if err != nil {
 		return err
@@ -63,13 +57,14 @@ func (testcaseEnvInst *TestCaseEnv) SetupIngestorStack(ctx context.Context, depl
 		return fmt.Errorf("unable to deploy Cluster Manager: %w", err)
 	}
 
+	if err := testcaseEnvInst.VerifyClusterManagerReady(ctx, deployment); err != nil {
+		return fmt.Errorf("cluster manager not ready: %w", err)
+	}
+
 	if _, err := deployment.DeployIndexerCluster(ctx, deployment.GetName()+"-idxc", "", 3, deployment.GetName(), "", v1.ObjectReference{Name: q.Name}, v1.ObjectReference{Name: objStorage.Name}, ""); err != nil {
 		return fmt.Errorf("unable to deploy Indexer Cluster: %w", err)
 	}
 
-	if err := testcaseEnvInst.VerifyClusterManagerReady(ctx, deployment); err != nil {
-		return fmt.Errorf("cluster manager not ready: %w", err)
-	}
 	if err := testcaseEnvInst.VerifySingleSiteIndexersReady(ctx, deployment); err != nil {
 		return fmt.Errorf("indexers not ready: %w", err)
 	}

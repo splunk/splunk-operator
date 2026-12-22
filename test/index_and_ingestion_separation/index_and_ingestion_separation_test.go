@@ -50,9 +50,11 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 
 		cmSpec = enterpriseApi.ClusterManagerSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           testcaseEnvInst.GetSplunkImage(),
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           testcaseEnvInst.GetSplunkImage(),
+					},
 				},
 			},
 		}
@@ -63,12 +65,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 	})
 
 	Context("Ingestor and Indexer deployment", func() {
-		It("Splunk Operator can deploy Ingestors and Indexers", Label("tier:e2e-pr", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
-			// TODO: Remove secret reference and uncomment serviceAccountName part once IRSA fixed for Splunk and EKS 1.34+
-			// Create Service Account
-			// testcaseEnvInst.Log.Info("Create Service Account")
-			// testcaseEnvInst.CreateServiceAccount(serviceAccountName)
-
+		It("Splunk Operator can deploy Ingestors and Indexers", Label("tier:e2e-pr", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
 			Expect(testcaseEnvInst.SetupIngestorStack(ctx, deployment, queue, objectStorage, cmSpec)).To(Succeed(), "Unable to setup ingestor stack")
 
 			Expect(testenv.DeleteIngestorStack(ctx, deployment)).To(Succeed(), "Unable to delete ingestor stack")
@@ -108,19 +105,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 			Expect(testenv.DeleteIngestorStack(ctx, deployment)).To(Succeed(), "Unable to delete ingestor stack")
 		})
 
-		It("Splunk Operator can deploy Ingestors and Indexers with additional configurations", Label("tier:e2e-pr", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
-			// TODO: Remove secret reference and uncomment serviceAccountName part once IRSA fixed for Splunk and EKS 1.34+
-			// Create Service Account
-			// testcaseEnvInst.Log.Info("Create Service Account")
-			// testcaseEnvInst.CreateServiceAccount(serviceAccountName)
-
-			// Secret reference
-			secretName := testcaseEnvInst.GetIndexIngestSepSecretName()
-			queue.SQS.SecretKeyRef = &enterpriseApi.SQSSecretKeyRef{
-				AwsAccessKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_access_key"},
-				AwsSecretKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_secret_key"},
-			}
-
+		It("Splunk Operator can deploy Ingestors and Indexers with additional configurations", Label("tier:e2e-pr", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
 			// Deploy Queue and ObjectStorage
 			q, objStorage, err := testenv.DeployQueueAndObjectStorage(ctx, deployment, queue, objectStorage)
 			Expect(err).To(Succeed(), "Unable to deploy Queue and ObjectStorage")
@@ -138,8 +123,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 				Spec: enterpriseApi.IngestorClusterSpec{
 					CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
 						// ServiceAccount:               serviceAccountName,
-						LivenessInitialDelaySeconds:  600,
-						ReadinessInitialDelaySeconds: 50,
+
 						StartupProbe: &enterpriseApi.Probe{
 							InitialDelaySeconds: 40,
 							TimeoutSeconds:      30,
@@ -158,9 +142,13 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 							PeriodSeconds:       30,
 							FailureThreshold:    12,
 						},
-						Spec: enterpriseApi.Spec{
-							ImagePullPolicy: "Always",
-							Image:           testcaseEnvInst.GetSplunkImage(),
+						CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+							Spec: enterpriseApi.Spec{
+								ImagePullPolicy: "Always",
+								Image:           testcaseEnvInst.GetSplunkImage(),
+							},
+							LivenessInitialDelaySeconds:  600,
+							ReadinessInitialDelaySeconds: 50,
 						},
 					},
 					QueueRef:           v1.ObjectReference{Name: q.Name},
@@ -217,11 +205,6 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 			queue2 := queue
 			queue2.SQS.Name = queue.SQS.Name + "-v2"
 			queue2.SQS.DLQ = queue.SQS.DLQ + "-v2"
-			secretName := testcaseEnvInst.GetIndexIngestSepSecretName()
-			queue2.SQS.SecretKeyRef = &enterpriseApi.SQSSecretKeyRef{
-				AwsAccessKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_access_key"},
-				AwsSecretKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_secret_key"},
-			}
 			q2, err := deployment.DeployQueue(ctx, "queue-v2", queue2)
 			Expect(err).To(Succeed(), "Unable to deploy second Queue")
 			os2, err := deployment.DeployObjectStorage(ctx, "os-v2", objectStorage)
@@ -244,7 +227,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 			Expect(testcaseEnvInst.VerifySingleSiteIndexersReady(ctx, deployment)).To(Succeed(), "IndexerCluster not ready after ref update")
 
 			// Both IngestorCluster and IndexerCluster now deliver SmartBus config declaratively
-			// via content-addressed ConfigMap (structural) + Secret (credentials). A ref change
+			// via content-addressed ConfigMap (non-sensitive) + Secret (credentials). A ref change
 			// produces new resource names and rolls the pods — verified via conf files below.
 			// Neither CR tracks applied refs in status any more; readiness is the signal.
 			Expect(deployment.GetInstance(ctx, ingest.Name, ingest)).To(Succeed(), "Failed to re-fetch IngestorCluster")
@@ -278,8 +261,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 			Expect(testenv.DeleteIngestorStack(ctx, deployment)).To(Succeed(), "Unable to delete ingestor stack")
 		})
 
-		It("Splunk Operator can deploy Ingestors and Indexers with correct setup", Label("tier:e2e-full", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
-			// TODO: Remove secret reference and uncomment serviceAccountName part once IRSA fixed for Splunk and EKS 1.34+
+		It("Splunk Operator can deploy Ingestors and Indexers with correct setup", Label("tier:e2e-full", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.MediumTimeout), func(ctx SpecContext) {
 			// Create Service Account
 			// testcaseEnvInst.Log.Info("Create Service Account")
 			// testcaseEnvInst.CreateServiceAccount(serviceAccountName)
@@ -346,13 +328,6 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 
 	Context("Ingestor deployment with user-supplied ConfigMap volume", func() {
 		It("Operator rolls IngestorCluster pods when a user-supplied ConfigMap volume changes", Label("tier:e2e-pr", "cloud:aws", "feature:indingsep"), NodeTimeout(testenv.ShortTimeout), func(ctx SpecContext) {
-			// Secret reference
-			secretName := testcaseEnvInst.GetIndexIngestSepSecretName()
-			queue.SQS.SecretKeyRef = &enterpriseApi.SQSSecretKeyRef{
-				AwsAccessKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_access_key"},
-				AwsSecretKey: v1.SecretKeySelector{LocalObjectReference: v1.LocalObjectReference{Name: secretName}, Key: "s3_secret_key"},
-			}
-
 			// Deploy Queue and ObjectStorage using shared helper
 			testcaseEnvInst.Log.Info("Deploy Queue and ObjectStorage")
 			q, objStorage, err := testenv.DeployQueueAndObjectStorage(ctx, deployment, queue, objectStorage)
@@ -383,16 +358,18 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 				},
 				Spec: enterpriseApi.IngestorClusterSpec{
 					CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-						Spec: enterpriseApi.Spec{
-							ImagePullPolicy: "Always",
-							Image:           testcaseEnvInst.GetSplunkImage(),
-						},
-						Volumes: []v1.Volume{
-							{
-								Name: cmName,
-								VolumeSource: v1.VolumeSource{
-									ConfigMap: &v1.ConfigMapVolumeSource{
-										LocalObjectReference: v1.LocalObjectReference{Name: cmName},
+						CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+							Spec: enterpriseApi.Spec{
+								ImagePullPolicy: "Always",
+								Image:           testcaseEnvInst.GetSplunkImage(),
+							},
+							Volumes: []v1.Volume{
+								{
+									Name: cmName,
+									VolumeSource: v1.VolumeSource{
+										ConfigMap: &v1.ConfigMapVolumeSource{
+											LocalObjectReference: v1.LocalObjectReference{Name: cmName},
+										},
 									},
 								},
 							},
@@ -487,7 +464,7 @@ var _ = Describe("Index and Ingestion Separation test", func() {
 
 // smartBusConfPath returns the on-pod path of a SmartBus conf file for the given pod.
 //
-// Both IngestorCluster and IndexerCluster deliver their structural SmartBus config declaratively
+// Both IngestorCluster and IndexerCluster deliver their non-sensitive SmartBus config declaratively
 // through a content-addressed ConfigMap mounted via SPLUNK_DEFAULTS_URL, which splunk-ansible
 // renders into the dedicated app directory 100-sok/local. Credentials (access_key/secret_key)
 // live separately in 101-sok-creds/local and are not asserted here.

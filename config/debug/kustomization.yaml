@@ -28,6 +28,15 @@ bases:
 # [METRICS] Expose the controller manager metrics service.
 - metrics_service.yaml
 
+components:
+# The Service fronting the webhook port and the Deployment patch that mounts
+# the serving certificate.
+- ../webhook-server
+# cert-manager issues the serving certificate and injects its CA into the
+# ValidatingWebhookConfigurations. Remove it to supply your own certificate; see
+# "Option B" in docs/reference/ValidationWebhook.md.
+- ../components/cert-manager
+
 patchesStrategicMerge:
 - debug-sidecar-patch.yaml
 
@@ -134,6 +143,10 @@ patches:
         valueFrom:
           fieldRef:
             fieldPath: metadata.name
+      - name: POD_NAMESPACE
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.namespace
     - op: add
       path: /spec/template/spec/containers/1/args/-
       value: MANAGER_EXTRA_ARG_VALUE

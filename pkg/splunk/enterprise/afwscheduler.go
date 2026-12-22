@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	splctrl "github.com/splunk/splunk-operator/pkg/splunk/splkcontroller"
+	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -142,80 +142,6 @@ func runCustomCommandOnSplunkPods(ctx context.Context, cr splcommon.MetaObject, 
 			break
 		}
 	}
-	return err
-}
-
-// Get extension for name of telemetry app
-func getTelAppNameExtension(crKind string) (string, error) {
-	switch crKind {
-	case "Standalone":
-		return "stdaln", nil
-	case "LicenseMaster":
-		return "lmaster", nil
-	case "LicenseManager":
-		return "lmanager", nil
-	case "SearchHeadCluster":
-		return "shc", nil
-	case "ClusterMaster":
-		return "cmaster", nil
-	case "ClusterManager":
-		return "cmanager", nil
-	case "IngestorCluster":
-		return "ingestor", nil
-	default:
-		return "", errors.New("Invalid CR kind for telemetry app")
-	}
-}
-
-// addTelApp adds a telemetry app
-var addTelApp = func(ctx context.Context, podExecClient splutil.PodExecClientImpl, replicas int32, cr splcommon.MetaObject) error {
-	var err error
-
-	scopedLog := logging.FromContext(ctx).With("func", "addTelApp",
-		"name", cr.GetObjectMeta().GetName(),
-		"namespace", cr.GetObjectMeta().GetNamespace())
-
-	// Create pod exec client
-	crKind := cr.GetObjectKind().GroupVersionKind().Kind
-
-	adminPwd, err := splutil.GetAdminPasswordFromNamespaceScopedSecret(ctx, podExecClient.GetClient(), cr.GetNamespace())
-	if err != nil {
-		scopedLog.ErrorContext(ctx, "failed to retrieve admin password", "error", err)
-		return err
-	}
-
-	// Commands to run on pods
-	var command1, command2 string
-
-	// Handle non SHC scenarios(Standalone, CM, LM)
-	if crKind != "SearchHeadCluster" {
-		// Create dir on pods
-		command1 = fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString)
-
-		// App reload
-		command2 = fmt.Sprintf(telAppReloadString, shellQuote(adminPwd))
-
-	} else {
-		// Create dir on pods
-		command1 = fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer)
-
-		// Bundle push
-		command2 = fmt.Sprintf(applySHCBundleCmdStr, GetSplunkStatefulsetURL(cr.GetNamespace(), SplunkSearchHead, cr.GetName(), 0, false), shellQuote(adminPwd), "/tmp/status.txt")
-	}
-
-	// Run the commands on Splunk pods
-	err = runCustomCommandOnSplunkPods(ctx, cr, replicas, command1, adminPwd, podExecClient)
-	if err != nil {
-		scopedLog.ErrorContext(ctx, "unable to run command on splunk pod", "error", err)
-		return err
-	}
-
-	err = runCustomCommandOnSplunkPods(ctx, cr, replicas, command2, adminPwd, podExecClient)
-	if err != nil {
-		scopedLog.ErrorContext(ctx, "unable to run command on splunk pod", "error", err)
-		return err
-	}
-
 	return err
 }
 
@@ -489,6 +415,17 @@ func (downloadWorker *PipelineWorker) download(ctx context.Context, pplnPhase *P
 
 	appDeployInfo := downloadWorker.appDeployInfo
 	appName := appDeployInfo.AppName
+
+	// Stop before starting the remote read when the context is already
+	// cancelled (e.g. namespace delete during test teardown), so download
+	// workers do not hold pod connections open past shutdown.
+	select {
+	case <-ctx.Done():
+		scopedLog.InfoContext(ctx, "context cancelled, skipping app download", "appName", appName)
+		updatePplnWorkerPhaseInfo(ctx, appDeployInfo, appDeployInfo.PhaseInfo.FailCount+1, enterpriseApi.AppPkgDownloadPending)
+		return
+	default:
+	}
 
 	localFile := getLocalAppFileName(ctx, localPath, appName, appDeployInfo.ObjectHash)
 	remoteFile, err := getRemoteObjectKey(ctx, splunkCR, downloadWorker.afwConfig, appSrcName, appName)
@@ -1606,7 +1543,7 @@ func afwGetReleventStatefulsetByKind(ctx context.Context, cr splcommon.MetaObjec
 
 	statefulsetName := GetSplunkStatefulsetName(instanceID, cr.GetName())
 	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: statefulsetName}
-	sts, err := splctrl.GetStatefulSetByName(ctx, client, namespacedName)
+	sts, err := k8sops.GetStatefulSetByName(ctx, client, namespacedName)
 	if err != nil {
 		scopedLog.ErrorContext(ctx, "unable to get the stateful set", "error", err)
 	}
@@ -1831,7 +1768,7 @@ func (shcPlaybookContext *SHCPlaybookContext) setLivenessProbeLevel(ctx context.
 
 	shcStsName := GetSplunkStatefulsetName(SplunkSearchHead, shcPlaybookContext.cr.GetName())
 	shcStsNamespaceName := types.NamespacedName{Namespace: shcPlaybookContext.cr.GetNamespace(), Name: shcStsName}
-	shcSts, err := splctrl.GetStatefulSetByName(ctx, shcPlaybookContext.client, shcStsNamespaceName)
+	shcSts, err := k8sops.GetStatefulSetByName(ctx, shcPlaybookContext.client, shcStsNamespaceName)
 	if err != nil {
 		scopedLog.ErrorContext(ctx, "unable to get the stateful set", "error", err)
 		return err
@@ -1849,7 +1786,7 @@ func (shcPlaybookContext *SHCPlaybookContext) setLivenessProbeLevel(ctx context.
 			shcPlaybookContext.podExecClient.SetTargetPodName(ctx, targetPodname)
 		}()
 
-		err = setProbeLevelOnCRPods(ctx, shcPlaybookContext.cr, *shcSts.Spec.Replicas, shcPlaybookContext.podExecClient, probeLevel)
+		err = splutil.SetProbeLevelOnCRPods(ctx, shcPlaybookContext.cr, *shcSts.Spec.Replicas, shcPlaybookContext.podExecClient, probeLevel)
 		if err != nil {
 			scopedLog.ErrorContext(ctx, "unable to set the Liveness probe level", "error", err)
 			return err
@@ -2055,14 +1992,14 @@ func (idxcPlaybookContext *IdxcPlaybookContext) setLivenessProbeLevel(ctx contex
 
 			idxcStsName := GetSplunkStatefulsetName(SplunkIndexer, idxcCR.GetName())
 			idxcStsNamespaceName := types.NamespacedName{Namespace: idxcCR.GetNamespace(), Name: idxcStsName}
-			idxcSts, err := splctrl.GetStatefulSetByName(ctx, idxcPlaybookContext.client, idxcStsNamespaceName)
+			idxcSts, err := k8sops.GetStatefulSetByName(ctx, idxcPlaybookContext.client, idxcStsNamespaceName)
 			if err != nil {
 				scopedLog.ErrorContext(ctx, "unable to get the stateful set", "error", err)
 				// Probably a dangling owner reference, just ignore and continue
 				continue
 			}
 
-			err = setProbeLevelOnCRPods(ctx, &idxcCR, *idxcSts.Spec.Replicas, idxcPlaybookContext.podExecClient, probeLevel)
+			err = splutil.SetProbeLevelOnCRPods(ctx, &idxcCR, *idxcSts.Spec.Replicas, idxcPlaybookContext.podExecClient, probeLevel)
 			if err != nil {
 				scopedLog.ErrorContext(ctx, "unable to set the Liveness probe level", "error", err)
 				return err

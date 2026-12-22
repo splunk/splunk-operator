@@ -16,6 +16,22 @@ splunk-operator:
 splunk-universalforwarder:
   enabled: false
 
+# Configure access to an existing KVService by patching the workload Namespace.
+kvServiceNamespacePatch:
+  # Supply the workload namespace, tenant label, and backend address annotation when enabled.
+  enabled: false
+  # workloadNamespace: "customer-workloads"
+  labels: {}
+    # platform.splunk.com/tenant: "customer1"
+  annotations: {}
+    # platform.splunk.com/kvservice-addr: "splunk-shared-kvservice-service.backend:8066"
+  # Override for your Kubernetes version or an air-gapped mirror.
+  # An empty value uses the digest-pinned kubectl image packaged with the chart.
+  image: ""
+  imagePullSecrets: []
+  # Override numeric IDs for namespace-specific policies such as OpenShift SCCs.
+  securityContext: {}
+
 sva:
 
   # Single Server Deployment (S1)
@@ -372,6 +388,9 @@ indexerCluster:
 
 searchHeadCluster:
 
+  # Read-only database mounts on search members only. Requires PostgresController.
+  postgresDatabaseMounts: []
+
   enabled: false
 
   # Disable operator-provided CPU and memory request/limit defaults
@@ -723,6 +742,9 @@ licenseManager:
   #    nodeTaintsPolicy: [Honor|Ignore] # optional; beta since v1.26
 
 standalone:
+
+  # Read-only database mounts. Requires PostgresController.
+  postgresDatabaseMounts: []
 
   enabled: false
 

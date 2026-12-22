@@ -4,6 +4,12 @@ parent: PostgreSQL
 nav_order: 2
 ---
 
+Image references below are template variables. Set them to approved complete
+`tag@sha256` references and render standalone YAML with `envsubst` before applying.
+See [image configuration](quickstart.md#3-create-a-postgresql-cluster) for the
+required numeric-leading PostgreSQL tags and same-namespace pull Secrets.
+
+
 # Automated Backups via Object Storage (Barman)
 
 This guide is for **platform teams** configuring automated PostgreSQL backups to S3-compatible object storage and **users** who need to understand backup status on their **`PostgresCluster`** instances.
@@ -40,7 +46,7 @@ The Splunk Operator surfaces backup state on `PostgresCluster.status.backupStatu
 
 ## 2. Prerequisites
 
-- The **barman-cloud CNPG plugin** (`barmancloud.cnpg.io/v1 ObjectStore` CRD) must be installed on the cluster. It is not bundled with the Splunk Operator — install it separately via Helm if not already present:
+- The **barman-cloud CNPG plugin** (`barmancloud.cnpg.io/v1 ObjectStore` CRD) must be installed on the cluster. The SOK Helm chart can install it with `plugin-barman-cloud.enabled=true`; see [shared-cluster setup](shared-cluster.md). When managing backends separately, install the plugin before creating PostgreSQL resources:
   ```bash
   helm upgrade --install barman-cloud cnpg/plugin-barman-cloud \
     --namespace cnpg-system --create-namespace
@@ -67,7 +73,7 @@ kubectl create secret generic s3-credentials -n <namespace> \
 The full S3 configuration lives in the class. The operator automatically creates a `barmancloud.cnpg.io/v1 ObjectStore` resource in each cluster's namespace — users do not create it manually.
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresClusterClass
 metadata:
   name: production
@@ -110,12 +116,19 @@ spec:
 ### Step 3 — Create the PostgresCluster (user / application team)
 
 ```yaml
-apiVersion: enterprise.splunk.com/v4
+apiVersion: platform.splunk.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: my-app-db
   namespace: <namespace>
 spec:
+  images:
+    postgresql:
+      "17": ${TEST_PG17_IMAGE}
+    pgbouncer: ${TEST_PGBOUNCER_IMAGE}
+    # Optional Secrets must exist in this PostgresCluster's namespace.
+    # imagePullSecrets:
+    #   - name: registry-reader
   class: production
   # Override: run backups at 3:30 AM instead of class default (2:00 AM)
   backup:

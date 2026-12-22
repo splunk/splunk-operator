@@ -18,24 +18,31 @@ package webhook_test
 
 import (
 	"testing"
+	"time"
 
-	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	cmacme "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
+	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	"github.com/splunk/splunk-operator/pkg/config"
 	"github.com/splunk/splunk-operator/pkg/postgresql/cluster/adapter/webhook"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestValidatePostgresClusterClassCreate(t *testing.T) {
 	tests := []struct {
 		name         string
-		obj          *enterpriseApi.PostgresClusterClass
+		obj          *platformApi.PostgresClusterClass
 		wantErrCount int
 		wantErrField string
 	}{
 		{
 			name: "valid - no config",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
 				},
 			},
@@ -43,20 +50,20 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 		},
 		{
 			name: "valid - config without pgHBA",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config:      &enterpriseApi.PostgresClusterClassConfig{},
+					Config:      &platformApi.PostgresClusterClassConfig{},
 				},
 			},
 			wantErrCount: 0,
 		},
 		{
 			name: "valid - correct pgHBA rules",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{
 							"hostnossl all all 0.0.0.0/0 reject",
 							"hostssl all all 0.0.0.0/0 scram-sha-256",
@@ -68,10 +75,10 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - bad connection type",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{
 							"hostx all all 0.0.0.0/0 md5",
 						},
@@ -83,10 +90,10 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - bad CIDR in class",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{
 							"host all all 256.1.1.1/24 md5",
 						},
@@ -98,10 +105,10 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 		},
 		{
 			name: "invalid - unknown auth method in class",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{
 							"host all all 0.0.0.0/0 bogus",
 						},
@@ -127,22 +134,22 @@ func TestValidatePostgresClusterClassCreate(t *testing.T) {
 func TestValidatePostgresClusterClassUpdate(t *testing.T) {
 	tests := []struct {
 		name         string
-		obj          *enterpriseApi.PostgresClusterClass
-		oldObj       *enterpriseApi.PostgresClusterClass
+		obj          *platformApi.PostgresClusterClass
+		oldObj       *platformApi.PostgresClusterClass
 		wantErrCount int
 	}{
 		{
 			name: "valid update",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{"host all all 0.0.0.0/0 scram-sha-256"},
 					},
 				},
 			},
-			oldObj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			oldObj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
 				},
 			},
@@ -150,16 +157,16 @@ func TestValidatePostgresClusterClassUpdate(t *testing.T) {
 		},
 		{
 			name: "invalid update - bad pgHBA",
-			obj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			obj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
-					Config: &enterpriseApi.PostgresClusterClassConfig{
+					Config: &platformApi.PostgresClusterClassConfig{
 						PgHBA: []string{"host all all 0.0.0.0/0 fake-method"},
 					},
 				},
 			},
-			oldObj: &enterpriseApi.PostgresClusterClass{
-				Spec: enterpriseApi.PostgresClusterClassSpec{
+			oldObj: &platformApi.PostgresClusterClass{
+				Spec: platformApi.PostgresClusterClassSpec{
 					Provisioner: "postgresql.cnpg.io",
 				},
 			},
@@ -181,8 +188,8 @@ func TestValidatePostgresClusterClassCreateFeatureGateDisabled(t *testing.T) {
 		config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
 	})
 
-	obj := &enterpriseApi.PostgresClusterClass{
-		Spec: enterpriseApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	obj := &platformApi.PostgresClusterClass{
+		Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
 	}
 
 	errs := webhook.ValidatePostgresClusterClassCreate(obj)
@@ -197,8 +204,8 @@ func TestValidatePostgresClusterClassUpdateFeatureGateDisabled(t *testing.T) {
 		config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
 	})
 
-	obj := &enterpriseApi.PostgresClusterClass{
-		Spec: enterpriseApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	obj := &platformApi.PostgresClusterClass{
+		Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
 	}
 	oldObj := obj.DeepCopy()
 
@@ -208,19 +215,116 @@ func TestValidatePostgresClusterClassUpdateFeatureGateDisabled(t *testing.T) {
 	assert.Equal(t, "the PostgresController feature is not enabled; set --feature-gates=PostgresController=true to activate", errs[0].Detail)
 }
 
+func TestValidatePostgresClusterClassCreateRejectsACMEIssuer(t *testing.T) {
+	config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
+	mode := platformApi.PostgresCertificateModeCertManager
+	class := &platformApi.PostgresClusterClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: "payments"},
+		Spec: platformApi.PostgresClusterClassSpec{
+			Provisioner: "postgresql.cnpg.io",
+			TLS: &platformApi.PostgresClusterClassTLS{Certificates: &platformApi.PostgresCertificateConfig{
+				Mode:      &mode,
+				IssuerRef: &platformApi.CertificateIssuerReference{Name: "acme", Kind: "ClusterIssuer"},
+			}},
+		},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, cmapi.AddToScheme(scheme))
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&cmapi.ClusterIssuer{
+		ObjectMeta: metav1.ObjectMeta{Name: "acme"},
+		Spec:       cmapi.IssuerSpec{IssuerConfig: cmapi.IssuerConfig{ACME: &cmacme.ACMEIssuer{Server: "https://acme.example"}}},
+	}).Build()
+	errs := webhook.ValidatePostgresClusterClassCreateWithContext(t.Context(), class, reader)
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Detail, "ACME issuers are not supported")
+}
+
+func TestValidatePostgresClusterClassCreateDefersNamespacedIssuerLookup(t *testing.T) {
+	mode := platformApi.PostgresCertificateModeCertManager
+	class := &platformApi.PostgresClusterClass{Spec: platformApi.PostgresClusterClassSpec{
+		Provisioner: "postgresql.cnpg.io",
+		TLS: &platformApi.PostgresClusterClassTLS{Certificates: &platformApi.PostgresCertificateConfig{
+			Mode:      &mode,
+			IssuerRef: &platformApi.CertificateIssuerReference{Name: "namespace-ca", Kind: "Issuer"},
+		}},
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, cmapi.AddToScheme(scheme))
+	errs := webhook.ValidatePostgresClusterClassCreateWithContext(t.Context(), class, fake.NewClientBuilder().WithScheme(scheme).Build())
+	assert.Empty(t, errs)
+}
+
+func TestValidatePostgresClusterClassCreateRejectsInvalidCertManagerCertificateSettings(t *testing.T) {
+	config.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(config.PostgresController): true})
+
+	mode := platformApi.PostgresCertificateModeCertManager
+	issuerRef := &platformApi.CertificateIssuerReference{Name: "namespace-ca", Kind: "Issuer"}
+	certificateClass := func(duration, renewBefore *metav1.Duration, usages []string) *platformApi.PostgresClusterClass {
+		return &platformApi.PostgresClusterClass{Spec: platformApi.PostgresClusterClassSpec{
+			Provisioner: "postgresql.cnpg.io",
+			TLS: &platformApi.PostgresClusterClassTLS{Certificates: &platformApi.PostgresCertificateConfig{
+				Mode: &mode, IssuerRef: issuerRef, Duration: duration, RenewBefore: renewBefore, ServerUsages: usages,
+			}},
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		class     *platformApi.PostgresClusterClass
+		wantField string
+	}{
+		{
+			name:      "duration below cert-manager minimum",
+			class:     certificateClass(&metav1.Duration{Duration: 30 * time.Minute}, nil, nil),
+			wantField: "spec.tls.certificates.duration",
+		},
+		{
+			name:      "renew before below cert-manager minimum",
+			class:     certificateClass(nil, &metav1.Duration{Duration: time.Minute}, nil),
+			wantField: "spec.tls.certificates.renewBefore",
+		},
+		{
+			name:      "renew before must fit default duration",
+			class:     certificateClass(nil, &metav1.Duration{Duration: 90 * 24 * time.Hour}, nil),
+			wantField: "spec.tls.certificates.renewBefore",
+		},
+		{
+			name:      "unsupported key usage",
+			class:     certificateClass(nil, nil, []string{"typo"}),
+			wantField: "spec.tls.certificates.serverUsages[0]",
+		},
+		{
+			name:  "cert-manager duration boundaries are valid",
+			class: certificateClass(&metav1.Duration{Duration: time.Hour}, &metav1.Duration{Duration: 5 * time.Minute}, []string{string(cmapi.UsageServerAuth)}),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := webhook.ValidatePostgresClusterClassCreate(tt.class)
+			if tt.wantField == "" {
+				assert.Empty(t, errs)
+				return
+			}
+			require.NotEmpty(t, errs)
+			assert.Equal(t, tt.wantField, errs[0].Field)
+		})
+	}
+}
+
 func TestGetPostgresClusterClassWarningsOnCreate(t *testing.T) {
-	obj := &enterpriseApi.PostgresClusterClass{
-		Spec: enterpriseApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	obj := &platformApi.PostgresClusterClass{
+		Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
 	}
 	assert.Empty(t, webhook.GetPostgresClusterClassWarningsOnCreate(obj))
 }
 
 func TestGetPostgresClusterClassWarningsOnUpdate(t *testing.T) {
-	obj := &enterpriseApi.PostgresClusterClass{
-		Spec: enterpriseApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	obj := &platformApi.PostgresClusterClass{
+		Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
 	}
-	oldObj := &enterpriseApi.PostgresClusterClass{
-		Spec: enterpriseApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
+	oldObj := &platformApi.PostgresClusterClass{
+		Spec: platformApi.PostgresClusterClassSpec{Provisioner: "postgresql.cnpg.io"},
 	}
 	assert.Empty(t, webhook.GetPostgresClusterClassWarningsOnUpdate(obj, oldObj))
 }

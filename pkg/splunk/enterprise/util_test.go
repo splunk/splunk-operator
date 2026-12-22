@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,7 +30,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	pkgruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,13 +44,51 @@ import (
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	splstorage "github.com/splunk/splunk-operator/pkg/splunk/client/storage"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	splctrl "github.com/splunk/splunk-operator/pkg/splunk/splkcontroller"
+	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	clustermanager "github.com/splunk/splunk-operator/pkg/splunk/reconcile/clustermanager"
+	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 )
 
 func init() {
 	initGlobalResourceTracker()
+	// Re-Assigning GetReadinessScriptLocation, GetLivenessScriptLocation, GetStartupScriptLocation to use absolute path for readinessScriptLocation, readinessScriptLocation
+	GetReadinessScriptLocation = func() string {
+		fileLocation, _ := filepath.Abs("../../../" + readinessScriptLocation)
+		return fileLocation
+	}
+	GetLivenessScriptLocation = func() string {
+		fileLocation, _ := filepath.Abs("../../../" + livenessScriptLocation)
+		return fileLocation
+	}
+	GetStartupScriptLocation = func() string {
+		fileLocation, _ := filepath.Abs("../../../" + startupScriptLocation)
+		return fileLocation
+	}
+}
+
+type mockEvent struct {
+	eventType string
+	reason    string
+	message   string
+}
+
+type mockEventRecorder struct {
+	events []mockEvent
+}
+
+func (m *mockEventRecorder) Event(object pkgruntime.Object, eventType, reason, message string) {
+	m.events = append(m.events, mockEvent{eventType: eventType, reason: reason, message: message})
+}
+
+func (m *mockEventRecorder) Eventf(object pkgruntime.Object, eventType, reason, messageFmt string, args ...interface{}) {
+	m.events = append(m.events, mockEvent{eventType: eventType, reason: reason, message: fmt.Sprintf(messageFmt, args...)})
+}
+
+func (m *mockEventRecorder) AnnotatedEventf(object pkgruntime.Object, annotations map[string]string, eventType, reason, messageFmt string, args ...interface{}) {
+	m.events = append(m.events, mockEvent{eventType: eventType, reason: reason, message: fmt.Sprintf(messageFmt, args...)})
 }
 
 func TestGetRemoteStorageClient(t *testing.T) {
@@ -117,17 +154,17 @@ func TestGetRemoteStorageClient(t *testing.T) {
 	getClientWrapper.SetRemoteDataClientFuncPtr(ctx, "aws", splstorage.NewMockAWSS3Client)
 
 	// Cover no secret key, empty GetInitFunc case
-	GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[0], "location", fn)
+	appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[0], "location", fn)
 
 	fn = func(ctx context.Context, region, accessKeyID, secretAccessKey string) interface{} {
 		return spltest.MockAWSS3Client{}
 	}
-	GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[0], "location", fn)
+	appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[0], "location", fn)
 
 	// With secretRef
 	rerr := errors.New(splcommon.Rerr)
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = rerr
-	GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
+	appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
 
 	c.InduceErrorKind[splcommon.MockClientInduceErrorGet] = nil
 	secret := corev1.Secret{
@@ -140,17 +177,17 @@ func TestGetRemoteStorageClient(t *testing.T) {
 		},
 	}
 	c.Create(ctx, &secret)
-	GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
+	appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
 
 	secret.Data["s3_access_key"] = []byte("")
 	c.Update(ctx, &secret)
-	_, err := GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
+	_, err := appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
 	if err == nil {
 		t.Errorf("Expeceted error")
 	}
 
 	cm.Spec.AppFrameworkConfig.VolList[1].Provider = "azure"
-	_, err = GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
+	_, err = appframework.GetRemoteStorageClient(ctx, c, &cm, &cm.Spec.AppFrameworkConfig, &cm.Spec.AppFrameworkConfig.VolList[1], "location", fn)
 	if err == nil {
 		t.Errorf("Expeceted error")
 	}
@@ -374,48 +411,6 @@ func TestGetLicenseManagerURL(t *testing.T) {
 	}
 }
 
-func TestGetClusterMasterExtraEnv(t *testing.T) {
-	cr := enterpriseApi.LicenseManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-	}
-	got := getClusterMasterExtraEnv(&cr, &cr.Spec.CommonSplunkSpec)
-	want := []corev1.EnvVar{
-		{
-			Name:  splcommon.ClusterManagerURL,
-			Value: splcommon.GetSplunkServiceName(SplunkClusterMaster, cr.GetName(), false),
-		},
-	}
-	result := splcommon.CompareEnvs(got, want)
-	//if differ then CompareEnvs returns true
-	if result == true {
-		t.Errorf("getClusterMasterExtraEnv(\"%s\") = %s; want %s", SplunkClusterManager, got, want)
-	}
-}
-
-func TestGetClusterManagerExtraEnv(t *testing.T) {
-	cr := enterpriseApi.LicenseManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-	}
-	got := getClusterManagerExtraEnv(&cr, &cr.Spec.CommonSplunkSpec)
-	want := []corev1.EnvVar{
-		{
-			Name:  splcommon.ClusterManagerURL,
-			Value: splcommon.GetSplunkServiceName(SplunkClusterManager, cr.GetName(), false),
-		},
-	}
-	result := splcommon.CompareEnvs(got, want)
-	//if differ then CompareEnvs returns true
-	if result == true {
-		t.Errorf("getClusterManagerExtraEnv(\"%s\") = %s; want %s", SplunkClusterManager, got, want)
-	}
-}
-
 func TestApplySmartstoreConfigMap(t *testing.T) {
 	ctx := context.TODO()
 	cr := enterpriseApiV3.ClusterMaster{
@@ -457,7 +452,7 @@ func TestApplySmartstoreConfigMap(t *testing.T) {
 
 	secret.Data[s3AccessKey] = []byte("abcdJDckRkxhMEdmSk5FekFRRzBFOXV6bGNldzJSWE9IenhVUy80aa")
 	secret.Data[s3SecretKey] = []byte("g4NVp0a29PTzlPdGczWk1vekVUcVBSa0o4NkhBWWMvR1NadDV4YVEy")
-	_, err = splctrl.ApplySecret(ctx, client, secret)
+	_, err = k8sops.ApplySecret(ctx, client, secret)
 	if err != nil {
 		t.Error(err.Error())
 	}
@@ -525,7 +520,7 @@ func TestRemoveOwenerReferencesForSecretObjectsReferredBySmartstoreVolumes(t *te
 
 	secret.Data[s3AccessKey] = []byte("abcdJDckRkxhMEdmSk5FekFRRzBFOXV6bGNldzJSWE9IenhVUy80aa")
 	secret.Data[s3SecretKey] = []byte("g4NVp0a29PTzlPdGczWk1vekVUcVBSa0o4NkhBWWMvR1NadDV4YVEy")
-	_, err = splctrl.ApplySecret(ctx, client, secret)
+	_, err = k8sops.ApplySecret(ctx, client, secret)
 	if err != nil {
 		t.Error(err.Error())
 	}
@@ -598,7 +593,7 @@ func TestGetSmartstoreRemoteVolumeSecrets(t *testing.T) {
 		t.Error(err.Error())
 	}
 
-	_, err = splctrl.ApplySecret(ctx, client, secret)
+	_, err = k8sops.ApplySecret(ctx, client, secret)
 	if err != nil {
 		t.Error(err.Error())
 	}
@@ -713,7 +708,7 @@ func TestInitAndCheckAppInfoStatusShouldNotFail(t *testing.T) {
 			"status":       "off",
 		},
 	}
-	_, err := splctrl.ApplyConfigMap(ctx, client, crConfigMap1)
+	_, err := k8sops.ApplyConfigMap(ctx, client, crConfigMap1)
 	if err != nil {
 		t.Errorf("ApplyConfigMap should not have returned error for %s", crConfigMap1.Name)
 	}
@@ -732,7 +727,7 @@ func TestInitAndCheckAppInfoStatusShouldNotFail(t *testing.T) {
 			"status":       "off",
 		},
 	}
-	_, err = splctrl.ApplyConfigMap(ctx, client, crConfigMap2)
+	_, err = k8sops.ApplyConfigMap(ctx, client, crConfigMap2)
 	if err != nil {
 		t.Errorf("ApplyConfigMap should not have returned error for %s", crConfigMap2.Name)
 	}
@@ -747,7 +742,7 @@ func TestInitAndCheckAppInfoStatusShouldNotFail(t *testing.T) {
 	var configMap *corev1.ConfigMap
 	configMapName := GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace())
 	namespacedName := types.NamespacedName{Namespace: cr.GetNamespace(), Name: configMapName}
-	_, err = splctrl.GetConfigMap(ctx, client, namespacedName)
+	_, err = k8sops.GetConfigMap(ctx, client, namespacedName)
 	if err != nil {
 		t.Errorf("Unable to get configMap")
 	}
@@ -766,7 +761,7 @@ func TestInitAndCheckAppInfoStatusShouldNotFail(t *testing.T) {
 		t.Errorf("initAndCheckAppInfoStatus should not have returned error")
 	}
 
-	_, err = splctrl.GetConfigMap(ctx, client, namespacedName)
+	_, err = k8sops.GetConfigMap(ctx, client, namespacedName)
 	if err != nil {
 		t.Errorf("Unable to get configMap")
 	}
@@ -785,9 +780,9 @@ func TestInitAndCheckAppInfoStatusShouldNotFail(t *testing.T) {
 
 	crKindMap[cr.GetObjectKind().GroupVersionKind().Kind] = configMapData
 
-	configMap = splctrl.PrepareConfigMap(configMapName, cr.GetNamespace(), crKindMap)
+	configMap = k8sops.PrepareConfigMap(configMapName, cr.GetNamespace(), crKindMap)
 
-	_, err = splctrl.ApplyConfigMap(ctx, client, configMap)
+	_, err = k8sops.ApplyConfigMap(ctx, client, configMap)
 	if err != nil {
 		t.Errorf("ApplyConfigMap should not have returned error")
 	}
@@ -1238,16 +1233,16 @@ func TestHasAppRepoCheckTimerExpired(t *testing.T) {
 		LastAppInfoCheckTime: 0,
 	}
 
-	if !HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
+	if !appframework.HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
 		t.Errorf("ShouldCheckAppStatus should have returned true")
 	}
 
 	appInfoContext.AppsRepoStatusPollInterval = 60
 
 	// Case 2. We just checked the apps status
-	SetLastAppInfoCheckTime(ctx, appInfoContext)
+	appframework.SetLastAppInfoCheckTime(ctx, appInfoContext)
 
-	if HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
+	if appframework.HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
 		t.Errorf("ShouldCheckAppStatus should have returned false since we just checked the apps status")
 	}
 
@@ -1255,7 +1250,7 @@ func TestHasAppRepoCheckTimerExpired(t *testing.T) {
 	// We do this by setting some random past timestamp.
 	appInfoContext.LastAppInfoCheckTime = 1591464060
 
-	if !HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
+	if !appframework.HasAppRepoCheckTimerExpired(ctx, appInfoContext) {
 		t.Errorf("ShouldCheckAppStatus should have returned true")
 	}
 }
@@ -1320,7 +1315,7 @@ func getAppSrcDeployInfoCountByStateAndStatus(appSrc string, appSrcDeployStatus 
 func TestSetLastAppInfoCheckTime(t *testing.T) {
 	ctx := context.TODO()
 	appInfoStatus := &enterpriseApi.AppDeploymentContext{}
-	SetLastAppInfoCheckTime(ctx, appInfoStatus)
+	appframework.SetLastAppInfoCheckTime(ctx, appInfoStatus)
 
 	if appInfoStatus.LastAppInfoCheckTime != time.Now().Unix() {
 		t.Errorf("LastAppInfoCheckTime should have been set to current time")
@@ -1331,7 +1326,7 @@ func TestGetNextRequeueTime(t *testing.T) {
 	ctx := context.TODO()
 	appFrameworkContext := enterpriseApi.AppDeploymentContext{}
 	appFrameworkContext.AppsRepoStatusPollInterval = 60
-	nextRequeueTime := GetNextRequeueTime(ctx, appFrameworkContext.AppsRepoStatusPollInterval, (time.Now().Unix() - int64(40)))
+	nextRequeueTime := appframework.GetNextRequeueTime(ctx, appFrameworkContext.AppsRepoStatusPollInterval, (time.Now().Unix() - int64(40)))
 	if nextRequeueTime > time.Second*20 {
 		t.Errorf("Got wrong next requeue time")
 	}
@@ -1363,7 +1358,7 @@ func TestUpdateManualAppUpdateConfigMapLocked(t *testing.T) {
 
 	crKindMap := make(map[string]string)
 	crKindMap["manualUpdate"] = "off"
-	crConfigMap := splctrl.PrepareConfigMap(fmt.Sprintf(perCrConfigMapNameStr, KindToInstanceString(cr.GroupVersionKind().Kind), cr.GetName()), cr.GetNamespace(), crKindMap)
+	crConfigMap := k8sops.PrepareConfigMap(fmt.Sprintf(perCrConfigMapNameStr, KindToInstanceString(cr.GroupVersionKind().Kind), cr.GetName()), cr.GetNamespace(), crKindMap)
 
 	// now add the confiMap to the client
 	c.AddObject(crConfigMap)
@@ -1372,7 +1367,7 @@ func TestUpdateManualAppUpdateConfigMapLocked(t *testing.T) {
 	configMapData := `status: on
 refCount: 1`
 	crKindMap[cr.GetObjectKind().GroupVersionKind().Kind] = configMapData
-	configMap := splctrl.PrepareConfigMap(GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace()), cr.GetNamespace(), crKindMap)
+	configMap := k8sops.PrepareConfigMap(GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace()), cr.GetNamespace(), crKindMap)
 
 	// now add the confiMap to the client
 	c.AddObject(configMap)
@@ -1446,119 +1441,11 @@ func TestShouldCheckAppRepoStatus(t *testing.T) {
 refCount: 1`
 	crKindMap[cr.GetObjectKind().GroupVersionKind().Kind] = configMapData
 
-	configMap := splctrl.PrepareConfigMap(GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace()), cr.GetNamespace(), crKindMap)
+	configMap := k8sops.PrepareConfigMap(GetSplunkManualAppUpdateConfigMapName(cr.GetNamespace()), cr.GetNamespace(), crKindMap)
 	c.AddObject(configMap)
 	shouldCheck = shouldCheckAppRepoStatus(ctx, c, &cr, &appStatusContext, cr.GetObjectKind().GroupVersionKind().Kind, &turnOffManualChecking)
 	if shouldCheck != true {
 		t.Errorf("shouldCheckAppRepoStatus should have returned true.")
-	}
-}
-
-func TestValidateMonitoringConsoleRef(t *testing.T) {
-	ctx := context.TODO()
-	currentCM := corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "splunk-test-monitoring-console",
-			Namespace: "test",
-		},
-		Data: map[string]string{"a": "b"},
-	}
-
-	current := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "splunk-s1-standalone",
-			Namespace: "test",
-		},
-		Spec: appsv1.StatefulSetSpec{
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Env: []corev1.EnvVar{
-								{
-									Name:  "SPLUNK_MONITORING_CONSOLE_REF",
-									Value: "test",
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	revised := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "splunk-s1-standalone",
-			Namespace: "test",
-		},
-		Spec: appsv1.StatefulSetSpec{
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Env: []corev1.EnvVar{
-								{
-									Name:  "SPLUNK_MONITORING_CONSOLE_REF",
-									Value: "abc",
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	client := spltest.NewMockClient()
-
-	//create configmap
-	_, err := splctrl.ApplyConfigMap(ctx, client, &currentCM)
-	if err != nil {
-		t.Errorf("Failed to create the configMap. Error: %s", err.Error())
-	}
-
-	// Create statefulset
-	err = splutil.CreateResource(ctx, client, current)
-	if err != nil {
-		t.Errorf("Failed to create owner reference  %s", current.GetName())
-	}
-
-	serviceURLs := []corev1.EnvVar{
-		{
-			Name:  "A",
-			Value: "a",
-		},
-	}
-
-	err = validateMonitoringConsoleRef(ctx, client, revised, serviceURLs)
-	if err != nil {
-		t.Errorf("Couldn't validate monitoring console ref %s", current.GetName())
-	}
-
-	revised = &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "splunk-s1-standalone",
-			Namespace: "test",
-		},
-		Spec: appsv1.StatefulSetSpec{
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Env: []corev1.EnvVar{
-								{},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err = validateMonitoringConsoleRef(ctx, client, revised, serviceURLs)
-	if err != nil {
-		t.Errorf("Couldn't validate monitoring console ref %s", current.GetName())
 	}
 }
 
@@ -1605,7 +1492,7 @@ func TestUpdateOrRemoveEntryFromConfigMapLocked(t *testing.T) {
 	client := spltest.NewMockClient()
 
 	// To test the failure scenario, do not add the configMap to the client yet
-	err := UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, SplunkStandalone)
+	err := appframework.UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, appframework.SplunkStandalone)
 	if err == nil {
 		t.Errorf("UpdateOrRemoveEntryFromConfigMapLocked should have returned error as there is no configMap yet")
 	}
@@ -1621,12 +1508,12 @@ refCount: 1`
 	crKindMap[kind] = configMapData
 	configMapName := GetSplunkManualAppUpdateConfigMapName(stand1.GetNamespace())
 
-	configMap := splctrl.PrepareConfigMap(configMapName, stand1.GetNamespace(), crKindMap)
+	configMap := k8sops.PrepareConfigMap(configMapName, stand1.GetNamespace(), crKindMap)
 
 	client.AddObject(configMap)
 
 	// To test the failure scenario, do not add the standalone cr to the list yet
-	err = UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, SplunkStandalone)
+	err = appframework.UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, appframework.SplunkStandalone)
 	if err == nil {
 		t.Errorf("UpdateOrRemoveEntryFromConfigMapLocked should have returned error as there are no owner references in the configMap")
 	}
@@ -1648,7 +1535,7 @@ refCount: 1`
 	}
 
 	// We should have decremented the refCount to 1
-	err = UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand2, SplunkStandalone)
+	err = appframework.UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand2, appframework.SplunkStandalone)
 	if err != nil {
 		t.Errorf("UpdateOrRemoveEntryFromConfigMapLocked should not have returned error")
 	}
@@ -1666,7 +1553,7 @@ refCount: 1`
 	}
 
 	// Now since there is only 1 standalone left, we should be removing the entry from the configMap
-	err = UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, SplunkStandalone)
+	err = appframework.UpdateOrRemoveEntryFromConfigMapLocked(ctx, client, &stand1, appframework.SplunkStandalone)
 	if err != nil {
 		t.Errorf("UpdateOrRemoveEntryFromConfigMapLocked should not have returned error")
 	}
@@ -1763,7 +1650,7 @@ func TestCopyFileToPod(t *testing.T) {
 	c.AddObject(pod)
 
 	fileOnOperator := "/tmp/"
-	fileOnStandalonePod := fmt.Sprintf("/%s/appframework/splunkFwdApps/COPYING", appVolumeMntName)
+	fileOnStandalonePod := fmt.Sprintf("/%s/appframework/splunkFwdApps/COPYING", resources.AppVolumeMntName)
 
 	podExecClient := splutil.GetPodExecClient(c, pod, pod.GetName())
 	// Test to detect invalid source file name
@@ -1798,7 +1685,7 @@ func TestCopyFileToPod(t *testing.T) {
 	}
 
 	// Test to detect relative destination file path
-	fileOnStandalonePod = fmt.Sprintf("%s/appframework/splunkFwdApps/COPYING", appVolumeMntName)
+	fileOnStandalonePod = fmt.Sprintf("%s/appframework/splunkFwdApps/COPYING", resources.AppVolumeMntName)
 	_, _, err = CopyFileToPod(ctx, c, pod.GetNamespace(), fileOnOperator, fileOnStandalonePod, podExecClient)
 	if err == nil || !strings.HasPrefix(err.Error(), "relative paths are not supported for dest path") {
 		t.Errorf("Unable to reject relative destination path")
@@ -1820,7 +1707,7 @@ func TestCopyFileToPod(t *testing.T) {
 	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnCtxts...)
 
 	// If Pod destination path is directory, source file name is used, and should not cause an error
-	fileOnStandalonePod = fmt.Sprintf("/%s/appframework/splunkFwdApps/", appVolumeMntName)
+	fileOnStandalonePod = fmt.Sprintf("/%s/appframework/splunkFwdApps/", resources.AppVolumeMntName)
 
 	// This should cause an error since stdOut != 0
 	_, _, err = CopyFileToPod(ctx, c, pod.GetNamespace(), fileOnOperator, fileOnStandalonePod, mockPodExecClient)
@@ -1833,7 +1720,7 @@ func TestCopyFileToPod(t *testing.T) {
 	if err != nil {
 		t.Errorf("Failed to accept the directory as destination path")
 	}
-	fileOnStandalonePod = fmt.Sprintf("/%s/appframework/splunkFwdApps/COPYING", appVolumeMntName)
+	fileOnStandalonePod = fmt.Sprintf("/%s/appframework/splunkFwdApps/COPYING", resources.AppVolumeMntName)
 
 	// Proper source and destination paths should not return an error
 	_, _, err = CopyFileToPod(ctx, c, pod.GetNamespace(), fileOnOperator, fileOnStandalonePod, mockPodExecClient)
@@ -1982,7 +1869,7 @@ func TestCheckIfFileExistsOnPod(t *testing.T) {
 	// Add object
 	c.AddObject(pod)
 
-	filePathOnPod := fmt.Sprintf("/%s/appframework/splunkFwdApps/testApp.tgz", appVolumeMntName)
+	filePathOnPod := fmt.Sprintf("/%s/appframework/splunkFwdApps/testApp.tgz", resources.AppVolumeMntName)
 
 	podExecCommands := []string{
 		"test -f",
@@ -2318,7 +2205,7 @@ func TestMigrateAfwStatus(t *testing.T) {
 	}
 
 	client := spltest.NewMockClient()
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -2516,7 +2403,7 @@ func TestCheckAndMigrateAppDeployStatus(t *testing.T) {
 		},
 	}
 
-	_, err = splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err = k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -2611,70 +2498,6 @@ func TestUpdateReconcileRequeueTime(t *testing.T) {
 	updateReconcileRequeueTime(ctx, result, rqTime, true)
 }
 
-func TestUpdateCRStatus(t *testing.T) {
-	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
-
-	sch := pkgruntime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(sch))
-	utilruntime.Must(corev1.AddToScheme(sch))
-	utilruntime.Must(enterpriseApi.AddToScheme(sch))
-
-	builder := newFakeClientBuilder(sch).
-		WithStatusSubresource(&enterpriseApi.LicenseManager{}).
-		WithStatusSubresource(&enterpriseApi.ClusterManager{}).
-		WithStatusSubresource(&enterpriseApi.Standalone{}).
-		WithStatusSubresource(&enterpriseApi.MonitoringConsole{}).
-		WithStatusSubresource(&enterpriseApi.IndexerCluster{}).
-		WithStatusSubresource(&enterpriseApi.Queue{}).
-		WithStatusSubresource(&enterpriseApi.ObjectStorage{}).
-		WithStatusSubresource(&enterpriseApi.IngestorCluster{}).
-		WithStatusSubresource(&enterpriseApi.SearchHeadCluster{})
-	c := builder.Build()
-	ctx := context.TODO()
-
-	// create standalone custom resource
-	standalone := &enterpriseApi.Standalone{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "Standalone",
-			APIVersion: "enterprise.splunk.com/v3",
-		},
-
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "default",
-		},
-		Spec: enterpriseApi.StandaloneSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-				},
-				Volumes: []corev1.Volume{},
-			},
-		},
-		Status: enterpriseApi.StandaloneStatus{
-			ReadyReplicas: 2,
-		},
-	}
-
-	// When the CR is not even existing, error handling will keep retrying to update the CR, but fails at the end.
-	updateCRStatus(ctx, c, standalone, nil)
-
-	// Creating a standalone, and updating the CR will cover the happy path
-	// simulate create standalone instance before reconciliation
-	err := c.Create(ctx, standalone)
-	if err != nil {
-		t.Errorf("standalone CR creation failed.")
-	}
-
-	// call reconciliation
-	_, err = ApplyStandalone(ctx, c, standalone)
-	if err != nil {
-		t.Errorf("Apply standalone failed.")
-	}
-	standalone.Status.ReadyReplicas = 3
-	updateCRStatus(ctx, c, standalone, &err)
-}
-
 func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 	sch := pkgruntime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(sch))
@@ -2708,10 +2531,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApi.StandaloneSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApi.StandaloneStatus{
@@ -2725,7 +2550,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("standalone CR creation failed.")
 	}
 
-	receivedCR, err := fetchCurrentCRWithStatusUpdate(ctx, c, &stdln, nil)
+	receivedCR, err := k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &stdln, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.Standalone); !ok {
@@ -2735,7 +2560,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 	// When the CR is not available, should return and Error
 	invalidCR := stdln
 	invalidCR.ObjectMeta.Name = "unknownCR"
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &invalidCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &invalidCR, nil)
 	if err == nil {
 		t.Errorf("When CR is not available, should return an error")
 	} else if !strings.Contains(err.Error(), "\"unknownCR\" not found") {
@@ -2757,10 +2582,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApiV3.LicenseMasterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 	}
@@ -2770,7 +2597,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("LicenseMaster CR creation failed. error: %v", err)
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &lmCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &lmCR, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApiV3.LicenseMaster); !ok {
@@ -2790,10 +2617,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApi.MonitoringConsoleSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApi.MonitoringConsoleStatus{},
@@ -2804,7 +2633,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("MonitoringConsole CR creation failed.")
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &mcCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &mcCR, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.MonitoringConsole); !ok {
@@ -2824,10 +2653,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApiV3.ClusterMasterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApiV3.ClusterMasterStatus{},
@@ -2838,7 +2669,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("ClusterMaster CR creation failed.")
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &cmCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &cmCR, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApiV3.ClusterMaster); !ok {
@@ -2858,10 +2689,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApi.IndexerClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApi.IndexerClusterStatus{
@@ -2874,7 +2707,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("IndexerCluster CR creation failed.")
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &idxcCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &idxcCR, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.IndexerCluster); !ok {
@@ -2894,10 +2727,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApi.SearchHeadClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApi.SearchHeadClusterStatus{
@@ -2910,7 +2745,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("SearchHeadCluster CR creation failed.")
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &shcCR, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &shcCR, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.SearchHeadCluster); !ok {
@@ -2919,7 +2754,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 
 	// SearchHeadCluster test update of status message
 	err = errors.New("testerror")
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &shcCR, &err)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &shcCR, &err)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.SearchHeadCluster); !ok {
@@ -2941,10 +2776,12 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		},
 		Spec: enterpriseApi.IngestorClusterSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 		Status: enterpriseApi.IngestorClusterStatus{
@@ -2958,7 +2795,7 @@ func TestFetchCurrentCRWithStatusUpdate(t *testing.T) {
 		t.Errorf("ingestor CR creation failed.")
 	}
 
-	receivedCR, err = fetchCurrentCRWithStatusUpdate(ctx, c, &ic, nil)
+	receivedCR, err = k8sops.GetCurrentCRWithStatusUpdate(ctx, c, &ic, nil)
 	if err != nil {
 		t.Errorf("Expected a valid CR without error, but got the error %v", err)
 	} else if _, ok := receivedCR.(*enterpriseApi.IngestorCluster); !ok {
@@ -2986,229 +2823,51 @@ func TestGetApplicablePodNameForK8Probes(t *testing.T) {
 	podID := int32(0)
 
 	expectedPodName := "splunk-stack1-cluster-master-0"
-	returnedPodName := getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName := splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
 	}
 
 	cr.TypeMeta.Kind = "Standalone"
 	expectedPodName = "splunk-stack1-standalone-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
 	}
 
 	cr.TypeMeta.Kind = "IndexerCluster"
 	expectedPodName = "splunk-stack1-indexer-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
 	}
 
 	cr.TypeMeta.Kind = "SearchHeadCluster"
 	expectedPodName = "splunk-stack1-search-head-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
 	}
 
 	cr.TypeMeta.Kind = "MonitoringConsole"
 	expectedPodName = "splunk-stack1-monitoring-console-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
-		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", "", getApplicablePodNameForK8Probes(&cr, 0))
+		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", "", splutil.GetApplicablePodNameForK8Probes(&cr, 0))
 	}
 
 	cr.TypeMeta.Kind = "LicenseMaster"
 	expectedPodName = "splunk-stack1-license-master-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
 	}
 
 	cr.TypeMeta.Kind = "IngestorCluster"
 	expectedPodName = "splunk-stack1-ingestor-0"
-	returnedPodName = getApplicablePodNameForK8Probes(&cr, podID)
+	returnedPodName = splutil.GetApplicablePodNameForK8Probes(&cr, podID)
 	if expectedPodName != returnedPodName {
 		t.Errorf("Unable to fetch correct pod name. Expected %s, returned %s", expectedPodName, returnedPodName)
-	}
-}
-
-func TestCheckCmRemainingReferences(t *testing.T) {
-	ctx := context.TODO()
-	cmCr := enterpriseApi.ClusterManager{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "ClusterMaster",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.ClusterManagerSpec{},
-	}
-	client := spltest.NewMockClient()
-
-	err := checkCmRemainingReferences(ctx, client, &cmCr)
-	if err != nil {
-		t.Errorf("Didn't expect error, clean run required %v", err)
-	}
-
-	// Add an indexerCluster to the client
-	idxc := enterpriseApi.IndexerCluster{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "IndexerCluster",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.IndexerClusterSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ClusterManagerRef: corev1.ObjectReference{
-					Name: "stack1",
-				},
-			}},
-	}
-	idxcList := &enterpriseApi.IndexerClusterList{}
-	idxcList.Items = append(idxcList.Items, idxc)
-
-	client.ListObj = idxcList
-	err = checkCmRemainingReferences(ctx, client, &cmCr)
-	if err == nil {
-		t.Errorf("Expected an error for having found a stale IDXC connected to clusterManager %v", err)
-	}
-
-	// Add a SHC to the client
-	shcClient := spltest.NewMockClient()
-
-	shc := enterpriseApi.SearchHeadCluster{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "SearchHeadCluster",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.SearchHeadClusterSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ClusterManagerRef: corev1.ObjectReference{
-					Name: "stack1",
-				},
-			}},
-	}
-	shcList := &enterpriseApi.SearchHeadClusterList{}
-	shcList.Items = append(shcList.Items, shc)
-
-	shcClient.ListObj = shcList
-	err = checkCmRemainingReferences(ctx, shcClient, &cmCr)
-	if err == nil {
-		t.Errorf("Expected an error for having found a stale SHC connected to clusterManager %v", err)
-	}
-
-	// Add a LM to the client
-	lmClient := spltest.NewMockClient()
-
-	lm := enterpriseApi.LicenseManager{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "LicenseManager",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.LicenseManagerSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ClusterManagerRef: corev1.ObjectReference{
-					Name: "stack1",
-				},
-			}},
-	}
-	lmList := &enterpriseApi.LicenseManagerList{}
-	lmList.Items = append(lmList.Items, lm)
-
-	lmClient.ListObj = lmList
-	err = checkCmRemainingReferences(ctx, lmClient, &cmCr)
-	if err == nil {
-		t.Errorf("Expected an error for having found a stale LM connected to clusterManager %v", err)
-	}
-
-	// Add a MC to the client
-	mcClient := spltest.NewMockClient()
-
-	mc := enterpriseApi.MonitoringConsole{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "MonitoringConsole",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "stack1",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.MonitoringConsoleSpec{
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				ClusterManagerRef: corev1.ObjectReference{
-					Name: "stack1",
-				},
-			}},
-	}
-	mcList := &enterpriseApi.MonitoringConsoleList{}
-	mcList.Items = append(mcList.Items, mc)
-
-	mcClient.ListObj = mcList
-	err = checkCmRemainingReferences(ctx, mcClient, &cmCr)
-	if err == nil {
-		t.Errorf("Expected an error for having found a stale MC connected to clusterManager %v", err)
-	}
-
-}
-
-func TestResetSymbolicLinks(t *testing.T) {
-	ctx := context.TODO()
-	client := spltest.NewMockClient()
-	var mockPodExecClient *spltest.MockPodExecClient = &spltest.MockPodExecClient{}
-
-	// Test CM
-	cmCr := enterpriseApi.ClusterManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "example",
-			Namespace: "test",
-		},
-		TypeMeta: metav1.TypeMeta{
-			Kind: "ClusterManager",
-		},
-	}
-
-	podExecCommands := []string{
-		setSymbolicLinkCmanager,
-	}
-	mockPodExecReturnCtxts := []*spltest.MockPodExecReturnContext{
-		{
-			StdOut: "",
-			StdErr: "",
-		},
-	}
-
-	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnCtxts...)
-
-	// CM should pass
-	err := resetSymbolicLinks(ctx, client, &cmCr, 1, mockPodExecClient)
-	if err != nil {
-		t.Errorf("Didn't expect error, err %v", err)
-	}
-
-	// Invalid CR test
-	lmCr := enterpriseApi.LicenseManager{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "lm",
-			Namespace: "test",
-		},
-		TypeMeta: metav1.TypeMeta{
-			Kind: "LicenseManager",
-		},
-	}
-
-	err = resetSymbolicLinks(ctx, client, &lmCr, 1, mockPodExecClient)
-	if err == nil {
-		t.Errorf("Expected error")
 	}
 }
 
@@ -3220,10 +2879,10 @@ func TestSetupInitContainer(t *testing.T) {
 		},
 	}
 	// etc pvc
-	setupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", false)
+	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", false)
 
 	// etc eph
-	setupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", true)
+	resources.SetupInitContainer(&pts, "testimage", string(corev1.PullAlways), "/bin/sh ls", true)
 
 }
 
@@ -3237,45 +2896,12 @@ func TestGetSearchHeadEnv(t *testing.T) {
 			Replicas: 2,
 		},
 	}
-	envVar := getSearchHeadEnv(&cr)
+	envVar := resources.GetSearchHeadEnv(&cr)
 	if envVar == nil {
 		t.Errorf("Expected a valid return value")
 	}
 }
 
-func TestGetLicenseMasterURL(t *testing.T) {
-	cr := enterpriseApi.SearchHeadCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "test",
-		},
-		Spec: enterpriseApi.SearchHeadClusterSpec{
-			Replicas: 2,
-			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				LicenseMasterRef: corev1.ObjectReference{
-					Name:      "test",
-					Namespace: "test",
-				},
-			},
-		},
-	}
-	// With LMRef
-	envVar := getLicenseMasterURL(&cr, &cr.Spec.CommonSplunkSpec)
-	if envVar == nil {
-		t.Errorf("Expected a valid return value")
-	}
-
-	cr = enterpriseApi.SearchHeadCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "test",
-		},
-	}
-	envVar = getLicenseMasterURL(&cr, &cr.Spec.CommonSplunkSpec)
-	if envVar == nil {
-		t.Errorf("Expected a valid return value")
-	}
-}
 func TestGetCurrentImage(t *testing.T) {
 	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
 
@@ -3287,11 +2913,13 @@ func TestGetCurrentImage(t *testing.T) {
 		},
 		Spec: enterpriseApi.ClusterManagerSpec{
 			CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-				Spec: enterpriseApi.Spec{
-					ImagePullPolicy: "Always",
-					Image:           "splunk/splunk:latest",
+				CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+					Spec: enterpriseApi.Spec{
+						ImagePullPolicy: "Always",
+						Image:           "splunk/splunk:latest",
+					},
+					Volumes: []corev1.Volume{},
 				},
-				Volumes: []corev1.Volume{},
 			},
 		},
 	}
@@ -3312,20 +2940,20 @@ func TestGetCurrentImage(t *testing.T) {
 		WithStatusSubresource(&enterpriseApi.IngestorCluster{})
 	client := builder.Build()
 	client.Create(ctx, &current)
-	_, err := ApplyClusterManager(ctx, client, &current, nil)
+	_, err := clustermanager.ApplyClusterManager(ctx, client, &current, nil)
 	if err != nil {
 		t.Errorf("applyClusterManager should not have returned error; err=%v", err)
 	}
 
 	instanceType := SplunkClusterManager
 
-	image, err := getCurrentImage(ctx, client, &current, instanceType)
+	image, err := k8sops.GetStatefulSetImage(ctx, client, &current, instanceType)
 
 	if err != nil {
-		t.Errorf("Unexpected getCurrentImage error %v", err)
+		t.Errorf("Unexpected GetCurrentImage error %v", err)
 	}
 	if image != current.Spec.Image {
-		t.Errorf("getCurrentImage does not return the current statefulset image")
+		t.Errorf("GetCurrentImage does not return the current statefulset image")
 	}
 
 }
@@ -3547,7 +3175,7 @@ func TestAppRepositoryConnectionFailedEvent(t *testing.T) {
 	}
 
 	// Call GetRemoteStorageClient — should fail at getClient and emit AppRepositoryConnectionFailed
-	_, err := GetRemoteStorageClient(ctx, client, cr, &enterpriseApi.AppFrameworkSpec{}, vol, "apps", nil)
+	_, err := appframework.GetRemoteStorageClient(ctx, client, cr, &enterpriseApi.AppFrameworkSpec{}, vol, "apps", nil)
 	if err == nil {
 		t.Errorf("Expected error from GetRemoteStorageClient when getClient fails")
 	}
@@ -3569,107 +3197,6 @@ func TestAppRepositoryConnectionFailedEvent(t *testing.T) {
 	if !found {
 		t.Errorf("Expected AppRepositoryConnectionFailed event to be published")
 	}
-}
-
-func TestApplyIngestorPodDisruptionBudget(t *testing.T) {
-	ctx := context.TODO()
-
-	sch := pkgruntime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(sch))
-	utilruntime.Must(corev1.AddToScheme(sch))
-	utilruntime.Must(enterpriseApi.AddToScheme(sch))
-	utilruntime.Must(policyv1.AddToScheme(sch))
-
-	makeCR := func(replicas int32) *enterpriseApi.IngestorCluster {
-		return &enterpriseApi.IngestorCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test",
-				Namespace: "test",
-			},
-			Spec: enterpriseApi.IngestorClusterSpec{
-				Replicas: replicas,
-			},
-		}
-	}
-
-	pdbName := GetSplunkStatefulsetName(SplunkIngestor, "test")
-
-	// Create case: PDB does not exist yet
-	t.Run("create", func(t *testing.T) {
-		c := newFakeClientBuilder(sch).Build()
-		cr := makeCR(3)
-		if err := ApplyIngestorPodDisruptionBudget(ctx, c, cr); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		var pdb policyv1.PodDisruptionBudget
-		if err := c.Get(ctx, types.NamespacedName{Name: pdbName, Namespace: "test"}, &pdb); err != nil {
-			t.Fatalf("PDB not found after create: %v", err)
-		}
-		if pdb.Spec.MaxUnavailable == nil {
-			t.Fatal("MaxUnavailable is nil")
-		}
-		if pdb.Spec.MaxUnavailable.IntValue() != 1 {
-			t.Errorf("MaxUnavailable = %d; want 1", pdb.Spec.MaxUnavailable.IntValue())
-		}
-		wantInstance := "splunk-test-ingestor"
-		if got := pdb.Spec.Selector.MatchLabels["app.kubernetes.io/instance"]; got != wantInstance {
-			t.Errorf("spec selector instance = %q; want %q", got, wantInstance)
-		}
-		if got := pdb.Labels["app.kubernetes.io/managed-by"]; got != "splunk-operator" {
-			t.Errorf("metadata label managed-by = %q; want splunk-operator", got)
-		}
-		if got := pdb.Labels["app.kubernetes.io/instance"]; got != wantInstance {
-			t.Errorf("metadata label instance = %q; want %q", got, wantInstance)
-		}
-	})
-
-	// Conflict case: PDB with matching labels exists but is owned by a different CR
-	t.Run("error-when-owned-by-other-cr", func(t *testing.T) {
-		foreign := &policyv1.PodDisruptionBudget{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      pdbName,
-				Namespace: "test",
-				Labels: map[string]string{
-					"app.kubernetes.io/managed-by": "splunk-operator",
-					"app.kubernetes.io/instance":   "splunk-test-ingestor",
-				},
-				OwnerReferences: []metav1.OwnerReference{
-					{UID: "some-other-uid"},
-				},
-			},
-		}
-		c := newFakeClientBuilder(sch).WithObjects(foreign).Build()
-		cr := makeCR(3)
-		if err := ApplyIngestorPodDisruptionBudget(ctx, c, cr); err == nil {
-			t.Fatal("expected error for PDB owned by different CR, got nil")
-		}
-	})
-
-	// Idempotent case: PDB already exists and is owned by this CR; must not be updated
-	t.Run("no-update-when-exists", func(t *testing.T) {
-		c := newFakeClientBuilder(sch).Build()
-		cr := makeCR(3)
-
-		// First call creates the PDB
-		if err := ApplyIngestorPodDisruptionBudget(ctx, c, cr); err != nil {
-			t.Fatalf("unexpected error on create: %v", err)
-		}
-
-		// Second call (different replica count) must be a no-op
-		cr2 := makeCR(5)
-		if err := ApplyIngestorPodDisruptionBudget(ctx, c, cr2); err != nil {
-			t.Fatalf("unexpected error on second call: %v", err)
-		}
-
-		// MaxUnavailable must still be 1
-		var pdb policyv1.PodDisruptionBudget
-		if err := c.Get(ctx, types.NamespacedName{Name: pdbName, Namespace: "test"}, &pdb); err != nil {
-			t.Fatalf("PDB not found: %v", err)
-		}
-		if pdb.Spec.MaxUnavailable == nil || pdb.Spec.MaxUnavailable.IntValue() != 1 {
-			t.Errorf("MaxUnavailable changed after scale; want 1")
-		}
-	})
 }
 
 func TestClearAppContextIfSourcesRemoved(t *testing.T) {
@@ -3740,4 +3267,334 @@ func TestClearAppContextIfSourcesRemoved(t *testing.T) {
 			t.Error("expected false (no-op), got true")
 		}
 	})
+}
+
+func TestStandaloneGetAppsListForAWSS3ClientShouldNotFail(t *testing.T) {
+	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+	ctx := context.TODO()
+	cr := enterpriseApi.Standalone{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "standalone",
+			Namespace: "test",
+		},
+		Spec: enterpriseApi.StandaloneSpec{
+			Replicas: 1,
+			AppFrameworkConfig: enterpriseApi.AppFrameworkSpec{
+				Defaults: enterpriseApi.AppSourceDefaultSpec{
+					VolName: "msos_s2s3_vol2",
+					Scope:   enterpriseApi.ScopeLocal,
+				},
+				VolList: []enterpriseApi.VolumeSpec{
+					{
+						Name:      "msos_s2s3_vol",
+						Endpoint:  "https://s3-eu-west-2.amazonaws.com",
+						Path:      "testbucket-rs-london",
+						SecretRef: "s3-secret",
+						Type:      "s3",
+						Provider:  "aws",
+					},
+					{
+						Name:      "msos_s2s3_vol2",
+						Endpoint:  "https://s3-eu-west-2.amazonaws.com",
+						Path:      "testbucket-rs-london2",
+						SecretRef: "s3-secret",
+						Type:      "s3",
+						Provider:  "aws",
+					},
+				},
+				AppSources: []enterpriseApi.AppSourceSpec{
+					{Name: "adminApps",
+						Location: "adminAppsRepo",
+						AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
+							VolName: "msos_s2s3_vol",
+							Scope:   enterpriseApi.ScopeLocal},
+					},
+					{Name: "securityApps",
+						Location: "securityAppsRepo",
+						AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
+							VolName: "msos_s2s3_vol",
+							Scope:   enterpriseApi.ScopeLocal},
+					},
+					{Name: "authenticationApps",
+						Location: "authenticationAppsRepo",
+					},
+				},
+			},
+		},
+	}
+
+	client := spltest.NewMockClient()
+
+	// Create S3 secret
+	s3Secret := spltest.GetMockS3SecretKeys("s3-secret")
+
+	client.AddObject(&s3Secret)
+
+	// Create namespace scoped secret
+	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, client, "test")
+	if err != nil {
+		t.Error(err.Error())
+	}
+
+	splstorage.RegisterRemoteDataClient(ctx, "aws")
+
+	Etags := []string{"cc707187b036405f095a8ebb43a782c1", "5055a61b3d1b667a4c3279a381a2e7ae", "19779168370b97d8654424e6c9446dd9"}
+	Keys := []string{"admin_app.tgz", "security_app.tgz", "authentication_app.tgz"}
+	Sizes := []int64{10, 20, 30}
+	StorageClass := "STANDARD"
+	randomTime := time.Date(2021, time.May, 1, 23, 23, 0, 0, time.UTC)
+
+	mockAwsHandler := spltest.MockAWSS3Handler{}
+
+	mockAwsObjects := []spltest.MockAWSS3Client{
+		{
+			Objects: []*spltest.MockRemoteDataObject{
+				{
+					Etag:         &Etags[0],
+					Key:          &Keys[0],
+					LastModified: &randomTime,
+					Size:         &Sizes[0],
+					StorageClass: &StorageClass,
+				},
+			},
+		},
+		{
+			Objects: []*spltest.MockRemoteDataObject{
+				{
+					Etag:         &Etags[1],
+					Key:          &Keys[1],
+					LastModified: &randomTime,
+					Size:         &Sizes[1],
+					StorageClass: &StorageClass,
+				},
+			},
+		},
+		{
+			Objects: []*spltest.MockRemoteDataObject{
+				{
+					Etag:         &Etags[2],
+					Key:          &Keys[2],
+					LastModified: &randomTime,
+					Size:         &Sizes[2],
+					StorageClass: &StorageClass,
+				},
+			},
+		},
+	}
+
+	appFrameworkRef := cr.Spec.AppFrameworkConfig
+
+	mockAwsHandler.AddObjects(appFrameworkRef, mockAwsObjects...)
+
+	var vol enterpriseApi.VolumeSpec
+	var allSuccess bool = true
+	for index, appSource := range appFrameworkRef.AppSources {
+
+		vol, err = splutil.GetAppSrcVolume(ctx, appSource, &appFrameworkRef)
+		if err != nil {
+			allSuccess = false
+			continue
+		}
+
+		// Update the GetRemoteDataClient with our mock call which initializes mock AWS client
+		getClientWrapper := splstorage.RemoteDataClientsMap[vol.Provider]
+		getClientWrapper.SetRemoteDataClientFuncPtr(ctx, vol.Provider, splstorage.NewMockAWSS3Client)
+
+		remoteDataClientMgr := &RemoteDataClientManager{client: client,
+			cr: &cr, appFrameworkRef: &cr.Spec.AppFrameworkConfig,
+			vol:      &vol,
+			location: appSource.Location,
+			initFn: func(ctx context.Context, region, accessKeyID, secretAccessKey string) interface{} {
+				cl := spltest.MockAWSS3Client{}
+				cl.Objects = mockAwsObjects[index].Objects
+				return cl
+			},
+			getRemoteDataClient: func(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, appFrameworkRef *enterpriseApi.AppFrameworkSpec, vol *enterpriseApi.VolumeSpec, location string, fn splcommon.GetInitFunc) (splstorage.SplunkRemoteDataClient, error) {
+				c, err := appframework.GetRemoteStorageClient(ctx, client, cr, appFrameworkRef, vol, location, fn)
+				return c, err
+			},
+		}
+
+		RemoteDataListResponse, err := remoteDataClientMgr.GetAppsList(ctx)
+		if err != nil {
+			allSuccess = false
+			continue
+		}
+
+		var mockResponse spltest.MockRemoteDataClient
+		mockResponse, err = splstorage.ConvertRemoteDataListResponse(ctx, RemoteDataListResponse)
+		if err != nil {
+			allSuccess = false
+			continue
+		}
+
+		if mockAwsHandler.GotSourceAppListResponseMap == nil {
+			mockAwsHandler.GotSourceAppListResponseMap = make(map[string]spltest.MockAWSS3Client)
+		}
+
+		mockAwsHandler.GotSourceAppListResponseMap[appSource.Name] = spltest.MockAWSS3Client(mockResponse)
+	}
+
+	if allSuccess == false {
+		t.Errorf("Unable to get apps list for all the app sources")
+	}
+	method := "GetAppsList"
+	mockAwsHandler.CheckAWSRemoteDataListResponse(t, method)
+}
+
+func TestStandaloneGetAppsListForAWSS3ClientShouldFail(t *testing.T) {
+	os.Setenv("SPLUNK_GENERAL_TERMS", "--accept-sgt-current-at-splunk-com")
+	ctx := context.TODO()
+	cr := enterpriseApi.Standalone{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stack1",
+			Namespace: "test",
+		},
+		Spec: enterpriseApi.StandaloneSpec{
+			AppFrameworkConfig: enterpriseApi.AppFrameworkSpec{
+				VolList: []enterpriseApi.VolumeSpec{
+					{Name: "msos_s2s3_vol",
+						Endpoint:  "https://s3-eu-west-2.amazonaws.com",
+						Path:      "testbucket-rs-london",
+						SecretRef: "s3-secret",
+						Type:      "s3",
+						Provider:  "aws"},
+				},
+				AppSources: []enterpriseApi.AppSourceSpec{
+					{Name: "adminApps",
+						Location: "adminAppsRepo",
+						AppSourceDefaultSpec: enterpriseApi.AppSourceDefaultSpec{
+							VolName: "msos_s2s3_vol",
+							Scope:   enterpriseApi.ScopeLocal},
+					},
+				},
+			},
+		},
+	}
+
+	client := spltest.NewMockClient()
+
+	// Create namespace scoped secret
+	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, client, "test")
+	if err != nil {
+		t.Error(err.Error())
+	}
+
+	splstorage.RegisterRemoteDataClient(ctx, "aws")
+
+	Etags := []string{"cc707187b036405f095a8ebb43a782c1"}
+	Keys := []string{"admin_app.tgz"}
+	Sizes := []int64{10}
+	StorageClass := "STANDARD"
+	randomTime := time.Date(2021, time.May, 1, 23, 23, 0, 0, time.UTC)
+
+	mockAwsHandler := spltest.MockAWSS3Handler{}
+
+	mockAwsObjects := []spltest.MockAWSS3Client{
+		{
+			Objects: []*spltest.MockRemoteDataObject{
+				{
+					Etag:         &Etags[0],
+					Key:          &Keys[0],
+					LastModified: &randomTime,
+					Size:         &Sizes[0],
+					StorageClass: &StorageClass,
+				},
+			},
+		},
+	}
+
+	appFrameworkRef := cr.Spec.AppFrameworkConfig
+
+	mockAwsHandler.AddObjects(appFrameworkRef, mockAwsObjects...)
+
+	var vol enterpriseApi.VolumeSpec
+
+	appSource := appFrameworkRef.AppSources[0]
+	vol, err = splutil.GetAppSrcVolume(ctx, appSource, &appFrameworkRef)
+	if err != nil {
+		t.Errorf("Unable to get Volume due to error=%s", err)
+	}
+
+	// Update the GetRemoteDataClient with our mock call which initializes mock AWS client
+	getClientWrapper := splstorage.RemoteDataClientsMap[vol.Provider]
+	getClientWrapper.SetRemoteDataClientFuncPtr(ctx, vol.Provider, splstorage.NewMockAWSS3Client)
+
+	remoteDataClientMgr := &RemoteDataClientManager{
+		client:          client,
+		cr:              &cr,
+		appFrameworkRef: &cr.Spec.AppFrameworkConfig,
+		vol:             &vol,
+		location:        appSource.Location,
+		initFn: func(ctx context.Context, region, accessKeyID, secretAccessKey string) interface{} {
+			// Purposefully return nil here so that we test the error scenario
+			return nil
+		},
+		getRemoteDataClient: func(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject,
+			appFrameworkRef *enterpriseApi.AppFrameworkSpec, vol *enterpriseApi.VolumeSpec,
+			location string, fn splcommon.GetInitFunc) (splstorage.SplunkRemoteDataClient, error) {
+			// Get the mock client
+			c, err := appframework.GetRemoteStorageClient(ctx, client, cr, appFrameworkRef, vol, location, fn)
+			return c, err
+		},
+	}
+
+	_, err = remoteDataClientMgr.GetAppsList(ctx)
+	if err == nil {
+		t.Errorf("GetAppsList should have returned error as there is no S3 secret provided")
+	}
+
+	// Create empty S3 secret
+	s3Secret := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "s3-secret",
+			Namespace: "test",
+		},
+		Data: map[string][]byte{},
+	}
+
+	client.AddObject(&s3Secret)
+
+	_, err = remoteDataClientMgr.GetAppsList(ctx)
+	if err == nil {
+		t.Errorf("GetAppsList should have returned error as S3 secret has empty keys")
+	}
+
+	s3AccessKey := []byte{'1'}
+	s3Secret.Data = map[string][]byte{"s3_access_key": s3AccessKey}
+	_, err = remoteDataClientMgr.GetAppsList(ctx)
+	if err == nil {
+		t.Errorf("GetAppsList should have returned error as S3 secret has empty s3_secret_key")
+	}
+
+	s3SecretKey := []byte{'2'}
+	s3Secret.Data = map[string][]byte{"s3_secret_key": s3SecretKey}
+	_, err = remoteDataClientMgr.GetAppsList(ctx)
+	if err == nil {
+		t.Errorf("GetAppsList should have returned error as S3 secret has empty s3_access_key")
+	}
+
+	// Create S3 secret
+	s3Secret = spltest.GetMockS3SecretKeys("s3-secret")
+
+	// This should return an error as we have initialized initFn for remoteDataClientMgr
+	// to return a nil client.
+	_, err = remoteDataClientMgr.GetAppsList(ctx)
+	if err == nil {
+		t.Errorf("GetAppsList should have returned error as we could not get the S3 client")
+	}
+
+	remoteDataClientMgr.initFn = func(ctx context.Context, region, accessKeyID, secretAccessKey string) interface{} {
+		// To test the error scenario, do no set the Objects member yet
+		cl := spltest.MockAWSS3Client{}
+		return cl
+	}
+
+	remoteDataClientResponse, err := remoteDataClientMgr.GetAppsList(ctx)
+	if err != nil {
+		t.Errorf("GetAppsList should not have returned error since empty appSources are allowed")
+	}
+	if len(remoteDataClientResponse.Objects) != 0 {
+		t.Errorf("GetAppsList should return an empty response since we have empty objects in MockAWSS3Client")
+	}
 }

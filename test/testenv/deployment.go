@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	wait "k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -338,10 +340,38 @@ func streamWithContextGuard(ctx context.Context, executor remotecommand.Executor
 	}
 }
 
+func newPodExecExecutor(restConfig *rest.Config, execURL *url.URL) (remotecommand.Executor, error) {
+	spdyExecutor, err := remotecommand.NewSPDYExecutor(restConfig, http.MethodPost, execURL)
+	if err != nil {
+		return nil, err
+	}
+	websocketExecutor, err := remotecommand.NewWebSocketExecutor(restConfig, http.MethodGet, execURL.String())
+	if err != nil {
+		return nil, err
+	}
+	return remotecommand.NewFallbackExecutor(websocketExecutor, spdyExecutor, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	})
+}
+
 // PodExecCommand execute a shell command in the specified pod
 func (d *Deployment) PodExecCommand(ctx context.Context, podName string, cmd []string, stdin string, tty bool) (string, string, error) {
+	return d.PodExecCommandInNamespace(ctx, podName, d.testenv.namespace, "", cmd, stdin, tty)
+}
+
+// PodExecCommandInNamespace executes a shell command in the specified pod within the given
+// namespace, rather than the Deployment's own testenv namespace. Needed when attaching to an
+// existing environment (see AttachToExistingEnv) where the target pod (e.g. a tenant
+// IngestorCluster pod) lives in a different namespace than the operator/testenv.
+// PodExecCommandInNamespace execs cmd in a pod. container may be empty on a single-container pod,
+// but is mandatory when the pod has sidecars — a real SCS tenant ingestor runs skynet-uf and
+// otc-container alongside splunk, and the API server rejects an exec that names no container.
+func (d *Deployment) PodExecCommandInNamespace(ctx context.Context, podName string, namespace string, container string, cmd []string, stdin string, tty bool) (string, string, error) {
 	pod := &corev1.Pod{}
-	d.GetInstance(ctx, podName, pod)
+	key := client.ObjectKey{Name: podName, Namespace: namespace}
+	if err := d.testenv.GetKubeClient().Get(ctx, key, pod); err != nil {
+		return "", "", err
+	}
 	gvk, _ := apiutil.GVKForObject(pod, scheme.Scheme)
 	restConfig, err := config.GetConfig()
 	if err != nil {
@@ -352,13 +382,14 @@ func (d *Deployment) PodExecCommand(ctx context.Context, podName string, cmd []s
 	if err != nil {
 		return "", "", err
 	}
-	execReq := restClient.Post().Resource("pods").Name(podName).Namespace(d.testenv.namespace).SubResource("exec")
+	execReq := restClient.Post().Resource("pods").Name(podName).Namespace(namespace).SubResource("exec")
 	option := &corev1.PodExecOptions{
-		Command: cmd,
-		Stdin:   true,
-		Stdout:  true,
-		Stderr:  true,
-		TTY:     tty,
+		Command:   cmd,
+		Container: container,
+		Stdin:     true,
+		Stdout:    true,
+		Stderr:    true,
+		TTY:       tty,
 	}
 	if stdin == "" {
 		option.Stdin = false
@@ -367,7 +398,7 @@ func (d *Deployment) PodExecCommand(ctx context.Context, podName string, cmd []s
 		option,
 		scheme.ParameterCodec,
 	)
-	exec, err := remotecommand.NewSPDYExecutor(restConfig, http.MethodPost, execReq.URL())
+	exec, err := newPodExecExecutor(restConfig, execReq.URL())
 	if err != nil {
 		return "", "", err
 	}
@@ -652,6 +683,7 @@ func (d *Deployment) DeploySearchHeadCluster(ctx context.Context, name, ClusterM
 }
 
 func (d *Deployment) deployCR(ctx context.Context, name string, cr client.Object) (client.Object, error) {
+	d.testenv.injectAWSCredentials(cr)
 
 	// Apply splunk-provision annotations when SPLUNK_PROVISION_ENABLED=true
 	if len(d.testenv.splunkProvisionAnnotations) > 0 {
@@ -1165,11 +1197,13 @@ func (d *Deployment) DeployStandaloneWithGivenSmartStoreSpec(ctx context.Context
 
 	spec := enterpriseApi.StandaloneSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "IfNotPresent",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "IfNotPresent",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 		},
 		SmartStore: smartStoreSpec,
 	}
@@ -1366,11 +1400,13 @@ func (d *Deployment) DeploySingleSiteClusterWithGivenAppFrameworkSpec(ctx contex
 	// Deploy the Cluster Manager
 	cmSpec := enterpriseApi.ClusterManagerSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseManager,
 			},
@@ -1393,11 +1429,13 @@ func (d *Deployment) DeploySingleSiteClusterWithGivenAppFrameworkSpec(ctx contex
 
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterManagerRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1444,11 +1482,13 @@ func (d *Deployment) DeploySingleSiteClusterMasterWithGivenAppFrameworkSpec(ctx 
 	// Deploy the Cluster Master
 	cmSpec := enterpriseApiV3.ClusterMasterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseMasterRef: corev1.ObjectReference{
 				Name: licenseMaster,
 			},
@@ -1471,11 +1511,13 @@ func (d *Deployment) DeploySingleSiteClusterMasterWithGivenAppFrameworkSpec(ctx 
 
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterMasterRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1536,18 +1578,20 @@ func (d *Deployment) DeployMultisiteClusterWithSearchHeadAndAppFramework(ctx con
 	// Cluster Manager Spec
 	cmSpec := enterpriseApi.ClusterManagerSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: defaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseManager,
 			},
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: mcName,
 			},
-			Defaults: defaults,
 		},
 		AppFrameworkConfig: appFrameworkSpecIdxc,
 	}
@@ -1577,11 +1621,14 @@ func (d *Deployment) DeployMultisiteClusterWithSearchHeadAndAppFramework(ctx con
 	// Deploy the SH Cluster
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: siteDefaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterManagerRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1591,7 +1638,6 @@ func (d *Deployment) DeployMultisiteClusterWithSearchHeadAndAppFramework(ctx con
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: mcName,
 			},
-			Defaults: siteDefaults,
 			// LivenessInitialDelaySeconds:  int32(delaySeconds),
 			// ReadinessInitialDelaySeconds: int32(delaySeconds),
 		},
@@ -1640,18 +1686,20 @@ func (d *Deployment) DeployMultisiteClusterMasterWithSearchHeadAndAppFramework(c
 	// Cluster Manager Spec
 	cmSpec := enterpriseApiV3.ClusterMasterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: defaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseMasterRef: corev1.ObjectReference{
 				Name: licenseMaster,
 			},
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: mcName,
 			},
-			Defaults: defaults,
 		},
 		AppFrameworkConfig: appFrameworkSpecIdxc,
 	}
@@ -1681,11 +1729,14 @@ func (d *Deployment) DeployMultisiteClusterMasterWithSearchHeadAndAppFramework(c
 	// Deploy the SH Cluster
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: siteDefaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterMasterRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1695,7 +1746,6 @@ func (d *Deployment) DeployMultisiteClusterMasterWithSearchHeadAndAppFramework(c
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: mcName,
 			},
-			Defaults: siteDefaults,
 			// LivenessInitialDelaySeconds:  int32(delaySeconds),
 			// ReadinessInitialDelaySeconds: int32(delaySeconds),
 		},
@@ -1730,11 +1780,13 @@ func (d *Deployment) DeploySingleSiteClusterWithGivenMonitoringConsole(ctx conte
 	// Deploy the Cluster Manager
 	cmSpec := enterpriseApi.ClusterManagerSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseManager,
 			},
@@ -1756,11 +1808,13 @@ func (d *Deployment) DeploySingleSiteClusterWithGivenMonitoringConsole(ctx conte
 
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterManagerRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1802,11 +1856,13 @@ func (d *Deployment) DeploySingleSiteClusterMasterWithGivenMonitoringConsole(ctx
 	// Deploy the Cluster Master
 	cmSpec := enterpriseApiV3.ClusterMasterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseMasterRef: corev1.ObjectReference{
 				Name: licenseMaster,
 			},
@@ -1828,11 +1884,13 @@ func (d *Deployment) DeploySingleSiteClusterMasterWithGivenMonitoringConsole(ctx
 
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterMasterRef: corev1.ObjectReference{
 				Name: name,
 			},
@@ -1888,15 +1946,17 @@ func (d *Deployment) DeployMultisiteClusterWithMonitoringConsole(ctx context.Con
 	// Cluster Manager Spec
 	cmSpec := enterpriseApi.ClusterManagerSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: defaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseManager,
 			},
-			Defaults: defaults,
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: monitoringConsoleName,
 			},
@@ -1928,18 +1988,20 @@ func (d *Deployment) DeployMultisiteClusterWithMonitoringConsole(ctx context.Con
 	// Deploy the SH Cluster
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: siteDefaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterManagerRef: corev1.ObjectReference{
 				Name: name,
 			},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseManager,
 			},
-			Defaults: siteDefaults,
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: monitoringConsoleName,
 			},
@@ -1988,15 +2050,17 @@ func (d *Deployment) DeployMultisiteClusterMasterWithMonitoringConsole(ctx conte
 	// Cluster Master Spec
 	cmSpec := enterpriseApiV3.ClusterMasterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: defaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseMaster,
 			},
-			Defaults: defaults,
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: monitoringConsoleName,
 			},
@@ -2028,18 +2092,20 @@ func (d *Deployment) DeployMultisiteClusterMasterWithMonitoringConsole(ctx conte
 	// Deploy the SH Cluster
 	shSpec := enterpriseApi.SearchHeadClusterSpec{
 		CommonSplunkSpec: enterpriseApi.CommonSplunkSpec{
-			Spec: enterpriseApi.Spec{
-				ImagePullPolicy: "Always",
-				Image:           d.testenv.splunkImage,
+			Defaults: siteDefaults,
+			CommonWorkloadSpec: enterpriseApi.CommonWorkloadSpec{
+				Spec: enterpriseApi.Spec{
+					ImagePullPolicy: "Always",
+					Image:           d.testenv.splunkImage,
+				},
+				Volumes: []corev1.Volume{},
 			},
-			Volumes: []corev1.Volume{},
 			ClusterMasterRef: corev1.ObjectReference{
 				Name: name,
 			},
 			LicenseManagerRef: corev1.ObjectReference{
 				Name: licenseMaster,
 			},
-			Defaults: siteDefaults,
 			MonitoringConsoleRef: corev1.ObjectReference{
 				Name: monitoringConsoleName,
 			},

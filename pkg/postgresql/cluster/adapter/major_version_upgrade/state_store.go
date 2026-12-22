@@ -18,22 +18,31 @@ package majorupgradeadapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	mvutypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/major_version_upgrade"
-	reconciliationTypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
+	reconciliationtypes "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/reconciliation"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type MajorUpgradeStateStore interface {
-	GetSpecificationWithAnnotations(context.Context) (*enterprisev4.PostgresClusterSpec, map[string]string, error)
-	GetMajorUpgradeStatus(context.Context) ([]enterprisev4.PostgresMajorUpgradeStatus, error)
-	SetMajorUpgradeStatus(context.Context, []enterprisev4.PostgresMajorUpgradeStatus) error
+	GetSpecificationWithAnnotations(context.Context) (*platformv1alpha1.PostgresClusterSpec, map[string]string, error)
+	GetGeneration(context.Context) (int64, error)
+	GetReadyToStart(context.Context) (bool, error)
+	GetMajorUpgradeStatus(context.Context) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)
+	UpdateMajorUpgradeStatus(context.Context, func([]platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error)) error
 	GetSourcePgVersion(context.Context) (string, error)
+}
+
+func (r *majorUpgradeInfoStoreAdapter) ReadyToStart(ctx context.Context) (bool, error) {
+	return r.store.GetReadyToStart(ctx)
 }
 
 type majorUpgradeInfoStoreAdapter struct {
@@ -64,18 +73,150 @@ func (r *majorUpgradeInfoStoreAdapter) ReadMajorUpgradeIntent(ctx context.Contex
 	if err != nil {
 		return mvutypes.Intent{}, false, err
 	}
-	sourcePgVersion, err := r.store.GetSourcePgVersion(ctx)
+	var sourceVersion string
+	if len(entries) > 0 {
+		entry := *mvutypes.LatestAttempt(entries)
+		stage := mvutypes.CutoverStageOf(entry)
+		cleanupPending := mvutypes.BlueGreenCleanupPending(spec, entry)
+		if stage.OwnsRecovery() || mvutypes.BlueGreenCancellationPending(spec, entry) || cleanupPending {
+			intent, err := intentFromDurableAttempt(entry, entries)
+			if err != nil {
+				return mvutypes.Intent{}, false, err
+			}
+			intent.RequiresBlueGreenCleanup = cleanupPending
+			return r.withCurrentCutoverPolicy(ctx, intent, spec)
+		}
+		if stage == mvutypes.CutoverRestored && entry.SourcePgVersion != nil {
+			sourceVersion = *entry.SourcePgVersion
+		}
+	}
+	if sourceVersion == "" {
+		sourceVersion, err = r.store.GetSourcePgVersion(ctx)
+		if err != nil {
+			return mvutypes.Intent{}, false, err
+		}
+	}
+	intent, exists, err := MajorUpgradeInputFromParts(spec, entries, annotations, sourceVersion)
+	if err != nil || !exists || intent.Strategy != mvutypes.MajorUpgradeFlowBlueGreen {
+		return intent, exists, err
+	}
+	return r.withCurrentCutoverPolicy(ctx, intent, spec)
+}
+
+// intentFromDurableAttempt resumes mandatory recovery without synthesizing a
+// customer specification or suppressing its annotations. The persisted attempt
+// owns its versions and identity until source restoration or completion.
+func intentFromDurableAttempt(entry platformv1alpha1.PostgresMajorUpgradeStatus, entries []platformv1alpha1.PostgresMajorUpgradeStatus) (mvutypes.Intent, error) {
+	if entry.BlueGreen == nil || entry.BlueGreen.AttemptID == "" || entry.SourcePgVersion == nil || *entry.SourcePgVersion == "" || entry.TargetPgVersion == nil || *entry.TargetPgVersion == "" || entry.Strategy == nil || *entry.Strategy != mvutypes.MajorUpgradeFlowBlueGreen {
+		return mvutypes.Intent{}, errors.Join(mvutypes.ErrInvalidUpgradeIntent, errors.New("durable blue/green recovery identity is incomplete"))
+	}
+	return mvutypes.Intent{Strategy: *entry.Strategy, SourcePgVersion: *entry.SourcePgVersion, TargetPgVersion: *entry.TargetPgVersion, AttemptID: entry.BlueGreen.AttemptID, State: entries, Policy: mvutypes.DefaultUpgradePolicy()}, nil
+}
+
+func (r *majorUpgradeInfoStoreAdapter) withCurrentCutoverPolicy(ctx context.Context, intent mvutypes.Intent, spec *platformv1alpha1.PostgresClusterSpec) (mvutypes.Intent, bool, error) {
+	var err error
+	intent.Generation, err = r.store.GetGeneration(ctx)
 	if err != nil {
 		return mvutypes.Intent{}, false, err
 	}
-	return MajorUpgradeInputFromParts(spec, entries, annotations, sourcePgVersion)
+	intent.SwitchoverTimeout = platformv1alpha1.DefaultBlueGreenSwitchoverTimeout
+	if spec != nil && spec.PostgresMajorUpgradeConfig != nil && spec.PostgresMajorUpgradeConfig.BlueGreen != nil {
+		config := spec.PostgresMajorUpgradeConfig.BlueGreen
+		intent.SwitchoverAuthorized = config.Switchover != nil && *config.Switchover
+		intent.CancelRequested = config.Cancel != nil && *config.Cancel
+		intent.SwitchoverTimeout = config.EffectiveSwitchoverTimeout()
+	}
+	return intent, true, nil
 }
 
-func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Context, intent mvutypes.Intent, report reconciliationTypes.Report, baseline *mvutypes.BackupInfo) error {
-	return r.store.SetMajorUpgradeStatus(ctx, stateWithReport(intent, report, baseline))
+func (r *majorUpgradeInfoStoreAdapter) SaveMajorUpgradeProgress(ctx context.Context, intent mvutypes.Intent, proposed mvutypes.Progress) (mvutypes.Progress, error) {
+	var saved mvutypes.Progress
+	err := r.store.UpdateMajorUpgradeStatus(ctx, func(entries []platformv1alpha1.PostgresMajorUpgradeStatus) ([]platformv1alpha1.PostgresMajorUpgradeStatus, error) {
+		latest := intent
+		latest.State = entries
+		progress := proposed
+		if intent.Strategy == mvutypes.MajorUpgradeFlowBlueGreen {
+			var err error
+			progress, err = preserveEndpointProgress(intent, latest, progress)
+			if err != nil {
+				return nil, err
+			}
+			progress = mvutypes.NormalizeCutoverProgress(progress)
+		}
+		if err := mvutypes.ValidateBlueGreenProgress(latest, progress); err != nil {
+			return nil, err
+		}
+		if err := r.validateCleanupPermission(ctx, latest, progress); err != nil {
+			return nil, err
+		}
+		saved = progress
+		return stateWithProgress(latest, progress), nil
+	})
+	return saved, err
 }
 
-func MajorUpgradeInputFromCluster(cluster *enterprisev4.PostgresCluster) (mvutypes.Intent, bool, error) {
+// validateCleanupPermission rechecks unconsumed permission inside the optimistic write.
+func (r *majorUpgradeInfoStoreAdapter) validateCleanupPermission(ctx context.Context, intent mvutypes.Intent, progress mvutypes.Progress) error {
+	bg := progress.BlueGreen
+	if bg == nil || bg.Gates == nil || bg.Gates.Cleanup == nil {
+		return nil
+	}
+	for _, entry := range intent.State {
+		if mvutypes.MatchesIntent(entry, intent) && entry.BlueGreen.Gates != nil && entry.BlueGreen.Gates.Cleanup != nil {
+			return nil
+		}
+	}
+	spec, _, err := r.store.GetSpecificationWithAnnotations(ctx)
+	if err != nil {
+		return err
+	}
+	generation, err := r.store.GetGeneration(ctx)
+	if err != nil {
+		return err
+	}
+	if !mvutypes.BlueGreenCleanupRequestedInSpec(spec) || generation != intent.Generation || bg.Gates.Cleanup.Generation != generation {
+		return fmt.Errorf("cleanup permission changed before consumption")
+	}
+	return nil
+}
+
+// Endpoint orchestration persists its own barriers and commit receipt. Merge
+// these fields from the current resource version so an outer progress write
+// cannot undo a canonical commit, discard child acknowledgements, or restore
+// an endpoint intent that the coordinator has cancelled.
+func preserveEndpointProgress(original, latest mvutypes.Intent, progress mvutypes.Progress) (mvutypes.Progress, error) {
+	var current *platformv1alpha1.PostgresBlueGreenUpgradeStatus
+	for i := len(latest.State) - 1; i >= 0; i-- {
+		entry := latest.State[i]
+		if mvutypes.MatchesIntent(entry, latest) {
+			if i != len(latest.State)-1 {
+				return progress, fmt.Errorf("blue/green progress refers to a superseded attempt %q", original.AttemptID)
+			}
+			current = entry.BlueGreen
+			break
+		}
+	}
+	if current == nil {
+		for _, entry := range original.State {
+			if mvutypes.MatchesIntent(entry, original) {
+				return progress, fmt.Errorf("blue/green progress refers to a removed attempt %q", original.AttemptID)
+			}
+		}
+		if !reflect.DeepEqual(original.State, latest.State) {
+			return progress, fmt.Errorf("blue/green upgrade history changed before starting attempt %q", original.AttemptID)
+		}
+		return progress, nil
+	}
+	if progress.BlueGreen == nil {
+		progress.BlueGreen = current.DeepCopy()
+	} else {
+		progress.BlueGreen = progress.BlueGreen.DeepCopy()
+	}
+	progress.BlueGreen.BlueGreenEndpointProtocolStatus = *current.BlueGreenEndpointProtocolStatus.DeepCopy()
+	return progress, nil
+}
+
+func MajorUpgradeInputFromCluster(cluster *platformv1alpha1.PostgresCluster) (mvutypes.Intent, bool, error) {
 	if cluster == nil {
 		return mvutypes.Intent{}, false, nil
 	}
@@ -83,8 +224,22 @@ func MajorUpgradeInputFromCluster(cluster *enterprisev4.PostgresCluster) (mvutyp
 	return MajorUpgradeInputFromParts(&cluster.Spec, cluster.Status.PostgresMajorUpgradeStatus, cluster.Annotations, cluster.Status.CurrentPgVersion)
 }
 
-func MajorUpgradeInputFromParts(spec *enterprisev4.PostgresClusterSpec, entries []enterprisev4.PostgresMajorUpgradeStatus, annotations map[string]string, fallbackPgVersion string) (mvutypes.Intent, bool, error) {
-	if spec == nil || !majorUpgradeAllowed(spec.PostgresMajorUpgradeConfig) || spec.PostgresVersion == nil {
+func MajorUpgradeInputFromParts(spec *platformv1alpha1.PostgresClusterSpec, entries []platformv1alpha1.PostgresMajorUpgradeStatus, annotations map[string]string, fallbackPgVersion string) (mvutypes.Intent, bool, error) {
+	if intent, selected, err := durableCleanupIntent(spec, entries); selected || err != nil {
+		return intent, selected, err
+	}
+	if spec == nil || spec.PostgresVersion == nil {
+		return mvutypes.Intent{}, false, nil
+	}
+	strategy := majorUpgradeStrategy(spec.PostgresMajorUpgradeConfig)
+	activeBlueGreen := strategy == mvutypes.MajorUpgradeFlowBlueGreen && mvutypes.HasActiveBlueGreenAttempt(entries)
+	if shouldObserveBlueGreenRearm(spec) && !activeBlueGreen {
+		return blueGreenRearmIntent(entries, sourcePgVersion(entries, fallbackPgVersion), *spec.PostgresVersion)
+	}
+	// Once consumed, allow is not a pause switch. Blue remains writable, but
+	// candidate replication and frozen-source checks must keep running even if
+	// the user clears allow while this attempt is active.
+	if !majorUpgradeAllowed(spec.PostgresMajorUpgradeConfig) && !activeBlueGreen {
 		return mvutypes.Intent{}, false, nil
 	}
 
@@ -93,30 +248,51 @@ func MajorUpgradeInputFromParts(spec *enterprisev4.PostgresClusterSpec, entries 
 		return mvutypes.Intent{}, false, err
 	}
 
-	cfg := spec.PostgresMajorUpgradeConfig
-	strategy := mvutypes.MajorUpgradeFlowPgUpgrade
-	if cfg.Strategy != nil && *cfg.Strategy != "" {
-		strategy = *cfg.Strategy
-	}
-
 	source := sourcePgVersion(entries, fallbackPgVersion)
 	target := *spec.PostgresVersion
 	if source != "" && samePostgresMajor(source, target) {
 		return mvutypes.Intent{}, false, nil
 	}
 
-	return mvutypes.Intent{
+	intent := mvutypes.Intent{
 		Strategy:         strategy,
 		SourcePgVersion:  source,
 		TargetPgVersion:  target,
 		Policy:           mvutypes.DefaultUpgradePolicy(),
-		State:            append([]enterprisev4.PostgresMajorUpgradeStatus(nil), entries...),
+		State:            append([]platformv1alpha1.PostgresMajorUpgradeStatus(nil), entries...),
 		RetryRequestedAt: retryRequestedAt,
-	}, true, nil
+	}
+	if strategy == mvutypes.MajorUpgradeFlowBlueGreen {
+		attemptID, ok := blueGreenAttemptID(intent)
+		if !ok {
+			return mvutypes.Intent{}, false, nil
+		}
+		intent.AttemptID = attemptID
+	}
+
+	return intent, true, nil
 }
 
-func majorUpgradeAllowed(config *enterprisev4.PostgresMajorUpgradeConfig) bool {
+// durableCleanupIntent keeps the attempt identity after current and target majors match.
+func durableCleanupIntent(spec *platformv1alpha1.PostgresClusterSpec, entries []platformv1alpha1.PostgresMajorUpgradeStatus) (mvutypes.Intent, bool, error) {
+	entry := mvutypes.LatestAttempt(entries)
+	if entry == nil || !mvutypes.BlueGreenCleanupPending(spec, *entry) {
+		return mvutypes.Intent{}, false, nil
+	}
+	intent, err := intentFromDurableAttempt(*entry, entries)
+	intent.RequiresBlueGreenCleanup = true
+	return intent, true, err
+}
+
+func majorUpgradeAllowed(config *platformv1alpha1.PostgresMajorUpgradeConfig) bool {
 	return config != nil && config.Allow != nil && *config.Allow
+}
+
+func majorUpgradeStrategy(config *platformv1alpha1.PostgresMajorUpgradeConfig) string {
+	if config != nil && config.Strategy != nil && *config.Strategy != "" {
+		return *config.Strategy
+	}
+	return mvutypes.MajorUpgradeFlowPgUpgrade
 }
 
 func samePostgresMajor(source, target string) bool {
@@ -125,10 +301,23 @@ func samePostgresMajor(source, target string) bool {
 	return sourceMajor != "" && sourceMajor == targetMajor
 }
 
-func sourcePgVersion(entries []enterprisev4.PostgresMajorUpgradeStatus, fallbackPgVersion string) string {
-	for i := len(entries) - 1; i >= 0; i-- {
+func sourcePgVersion(entries []platformv1alpha1.PostgresMajorUpgradeStatus, fallbackPgVersion string) string {
+	for i := range slices.Backward(entries) {
 		entry := entries[i]
+		unavailableBlueGreen := false
+		if entry.BlueGreen != nil && entry.Phase != nil && *entry.Phase == string(mvutypes.Failed) {
+			for _, condition := range entry.Conditions {
+				if condition.Type == mvutypes.ConditionMajorUpgradeTerminalFailure &&
+					condition.Reason == mvutypes.ReasonBlueGreenStrategyUnavailable {
+					unavailableBlueGreen = true
+					break
+				}
+			}
+		}
 		if entry.Phase != nil && *entry.Phase != string(mvutypes.Completed) && entry.SourcePgVersion != nil {
+			if unavailableBlueGreen {
+				continue
+			}
 			return *entry.SourcePgVersion
 		}
 	}
@@ -160,21 +349,33 @@ func retryRequestedAt(annotations map[string]string) (*metav1.Time, error) {
 	return &retryAt, nil
 }
 
-func stateWithReport(intent mvutypes.Intent, report reconciliationTypes.Report, baseline *mvutypes.BackupInfo) []enterprisev4.PostgresMajorUpgradeStatus {
+func stateWithReport(intent mvutypes.Intent, report reconciliationtypes.Report, baseline *mvutypes.BackupInfo) []platformv1alpha1.PostgresMajorUpgradeStatus {
+	return stateWithProgress(intent, mvutypes.Progress{Report: report, Baseline: baseline})
+}
+
+func stateWithProgress(intent mvutypes.Intent, progress mvutypes.Progress) []platformv1alpha1.PostgresMajorUpgradeStatus {
 	current := currentOrNewEntry(intent.State, intent)
 	current.SourcePgVersion = &intent.SourcePgVersion
 	current.TargetPgVersion = &intent.TargetPgVersion
 	current.Strategy = &intent.Strategy
-	applyTimestamps(&current, report)
-	if report.Phase != "" {
-		current.Phase = &report.Phase
+	applyTimestamps(&current, progress.Report)
+	if progress.Report.Phase != "" {
+		current.Phase = &progress.Report.Phase
 	}
-	applyBaseline(&current, report, baseline)
-	applyConditions(&current, intent, report)
+	applyBaseline(&current, progress.Report, progress.Baseline)
+	applyBlueGreenProgress(&current, intent, progress)
+	if bg := current.BlueGreen; bg != nil && bg.Recoverability != nil && bg.Recoverability.BackupVerifiedAt != nil && bg.Recoverability.TargetBackupName != nil {
+		if current.BackupNames == nil {
+			current.BackupNames = &platformv1alpha1.UpgradeBackupNames{}
+		}
+		current.BackupNames.PostUpgrade = new(*bg.Recoverability.TargetBackupName)
+	}
+	applyConditions(&current, intent, progress.Report)
+	applyBlueGreenGateConditions(&current)
 	return stateWithCurrentEntry(intent.State, intent, current)
 }
 
-func applyTimestamps(current *enterprisev4.PostgresMajorUpgradeStatus, report reconciliationTypes.Report) {
+func applyTimestamps(current *platformv1alpha1.PostgresMajorUpgradeStatus, report reconciliationtypes.Report) {
 	if current.StartedAt == nil {
 		now := metav1.Now()
 		current.StartedAt = &now
@@ -191,7 +392,7 @@ func applyTimestamps(current *enterprisev4.PostgresMajorUpgradeStatus, report re
 // non-Completed report is paired with a post-upgrade backup the name lands in
 // PreUpgrade, corrupting status. This coupling is intentional but fragile: do
 // not change the pairing without updating the corresponding test.
-func applyBaseline(current *enterprisev4.PostgresMajorUpgradeStatus, report reconciliationTypes.Report, baseline *mvutypes.BackupInfo) {
+func applyBaseline(current *platformv1alpha1.PostgresMajorUpgradeStatus, report reconciliationtypes.Report, baseline *mvutypes.BackupInfo) {
 	if baseline == nil {
 		return
 	}
@@ -202,7 +403,7 @@ func applyBaseline(current *enterprisev4.PostgresMajorUpgradeStatus, report reco
 		return
 	}
 	if current.BackupNames == nil {
-		current.BackupNames = &enterprisev4.UpgradeBackupNames{}
+		current.BackupNames = &platformv1alpha1.UpgradeBackupNames{}
 	}
 	if report.Phase == string(mvutypes.Completed) {
 		current.BackupNames.PostUpgrade = &baseline.BackupName
@@ -211,8 +412,18 @@ func applyBaseline(current *enterprisev4.PostgresMajorUpgradeStatus, report reco
 	}
 }
 
-func applyConditions(current *enterprisev4.PostgresMajorUpgradeStatus, intent mvutypes.Intent, report reconciliationTypes.Report) {
-	if mvutypes.RetryRequestedAfterTerminalFailure(intent.RetryRequestedAt, *current) && report.Phase != string(mvutypes.Failed) {
+func applyConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus, intent mvutypes.Intent, report reconciliationtypes.Report) {
+	// Save the accepted value with this report, even if the retry immediately
+	// fails. Failure transition times alone cannot consume a future timestamp.
+	if mvutypes.RetryRequestedAfterTerminalFailure(intent.RetryRequestedAt, *current) {
+		meta.SetStatusCondition(&current.Conditions, metav1.Condition{
+			Type: mvutypes.ConditionMajorUpgradeRetryConsumed, Status: metav1.ConditionTrue,
+			Reason: "RetryConsumed", Message: intent.RetryRequestedAt.UTC().Format(time.RFC3339Nano), LastTransitionTime: metav1.Now(),
+		})
+		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
+	}
+	// Cancellation clears the old failure once it makes recovery progress.
+	if mvutypes.BlueGreenCancellationRequested(current.BlueGreen) && report.Phase != string(mvutypes.Failed) {
 		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeTerminalFailure)
 	}
 	condition := conditionFromReport(report)
@@ -221,28 +432,42 @@ func applyConditions(current *enterprisev4.PostgresMajorUpgradeStatus, intent mv
 	if condition.Type != mvutypes.ConditionMajorUpgradeRetryableFailure {
 		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeRetryableFailure)
 	}
+	if condition.Type != mvutypes.ConditionMajorUpgradeProgressing {
+		current.Conditions = removeCondition(current.Conditions, mvutypes.ConditionMajorUpgradeProgressing)
+	}
 	meta.SetStatusCondition(&current.Conditions, condition)
 }
 
-func currentOrNewEntry(entries []enterprisev4.PostgresMajorUpgradeStatus, intent mvutypes.Intent) enterprisev4.PostgresMajorUpgradeStatus {
+// applyBlueGreenGateConditions projects gate availability from the entry's
+// final durable state. SetStatusCondition keeps unchanged transition times.
+func applyBlueGreenGateConditions(current *platformv1alpha1.PostgresMajorUpgradeStatus) {
+	if current.BlueGreen == nil {
+		return
+	}
+	for _, condition := range mvutypes.BlueGreenGateConditions(*current) {
+		meta.SetStatusCondition(&current.BlueGreen.Conditions, condition)
+	}
+}
+
+func currentOrNewEntry(entries []platformv1alpha1.PostgresMajorUpgradeStatus, intent mvutypes.Intent) platformv1alpha1.PostgresMajorUpgradeStatus {
 	for i := len(entries) - 1; i >= 0; i-- {
 		if mvutypes.MatchesIntent(entries[i], intent) {
-			return entries[i]
+			return *entries[i].DeepCopy()
 		}
 	}
 
-	return enterprisev4.PostgresMajorUpgradeStatus{}
+	return platformv1alpha1.PostgresMajorUpgradeStatus{}
 }
 
-func stateWithCurrentEntry(entries []enterprisev4.PostgresMajorUpgradeStatus, intent mvutypes.Intent, current enterprisev4.PostgresMajorUpgradeStatus) []enterprisev4.PostgresMajorUpgradeStatus {
-	next := append([]enterprisev4.PostgresMajorUpgradeStatus(nil), entries...)
+func stateWithCurrentEntry(entries []platformv1alpha1.PostgresMajorUpgradeStatus, intent mvutypes.Intent, current platformv1alpha1.PostgresMajorUpgradeStatus) []platformv1alpha1.PostgresMajorUpgradeStatus {
+	next := slices.Clone(entries)
 	for i := len(next) - 1; i >= 0; i-- {
 		if mvutypes.MatchesIntent(next[i], intent) {
 			next[i] = current
-			return next
+			return compactBlueGreenHistory(next)
 		}
 	}
-	return append(next, current)
+	return compactBlueGreenHistory(append(next, current))
 }
 
 func removeCondition(conditions []metav1.Condition, conditionType string) []metav1.Condition {
@@ -256,13 +481,15 @@ func removeCondition(conditions []metav1.Condition, conditionType string) []meta
 	return filtered
 }
 
-func conditionFromReport(report reconciliationTypes.Report) metav1.Condition {
+func conditionFromReport(report reconciliationtypes.Report) metav1.Condition {
 	conditionType := mvutypes.ConditionMajorUpgradeProgressing
 	status := metav1.ConditionTrue
 
 	switch {
 	case report.Phase == string(mvutypes.Completed):
 		conditionType = mvutypes.ConditionMajorUpgradeCompleted
+	case report.Phase == string(mvutypes.Cancelled):
+		status = metav1.ConditionFalse
 	case report.Phase == string(mvutypes.Failed):
 		conditionType = mvutypes.ConditionMajorUpgradeTerminalFailure
 	case report.Retry && mvutypes.IsRetryableFailureReason(report.Reason):

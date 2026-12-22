@@ -35,6 +35,9 @@ const (
 	SearchHeadClusterPausedAnnotation = "searchheadcluster.enterprise.splunk.com/paused"
 )
 
+// +kubebuilder:validation:XValidation:rule="!has(self.noahClusterRef) || ((!has(self.clusterManagerRef) || !has(self.clusterManagerRef.name) || self.clusterManagerRef.name == \"\") && (!has(self.clusterMasterRef) || !has(self.clusterMasterRef.name) || self.clusterMasterRef.name == \"\"))",message="noahClusterRef is mutually exclusive with clusterManagerRef and clusterMasterRef"
+// +kubebuilder:validation:XValidation:rule="has(self.noahClusterRef) == has(oldSelf.noahClusterRef)",message="noahClusterRef cannot be added or removed after creation"
+// +kubebuilder:validation:XValidation:rule="!has(self.noahClusterRef) || self.noahClusterRef.name == oldSelf.noahClusterRef.name",message="noahClusterRef.name is immutable once created"
 // SearchHeadClusterSpec defines the desired state of a Splunk Enterprise search head cluster
 type SearchHeadClusterSpec struct {
 	CommonSplunkSpec `json:",inline"`
@@ -43,6 +46,12 @@ type SearchHeadClusterSpec struct {
 	// +optional
 	// +kubebuilder:default=3
 	Replicas int32 `json:"replicas,omitempty"`
+
+	// NoahClusterRef selects the Noah configuration used by this SearchHeadCluster.
+	// The referenced NoahCluster must be in the same namespace.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="has(self.name) && self.name != ''",message="noahClusterRef.name must not be empty"
+	NoahClusterRef *corev1.LocalObjectReference `json:"noahClusterRef,omitempty"`
 
 	// Splunk Enterprise App repository. Specifies remote App location and scope for Splunk App management
 	AppFrameworkConfig AppFrameworkSpec `json:"appRepo,omitempty"`
@@ -58,7 +67,45 @@ type SearchHeadClusterSpec struct {
 	// immediately against the already-running timer. Defaults to 3600 (1 hour).
 	// +optional
 	DetentionTimeoutSeconds int32 `json:"detentionTimeoutSeconds,omitempty"`
+
+	// PostgresDatabaseMounts mounts published database metadata and credentials
+	// read-only under $SPLUNK_HOME/var/run/supervisor/postgresok. SearchHeadCluster
+	// deployers do not receive these mounts. Consumers must reload updated files.
+	// +optional
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=map
+	// +listMapKey=name
+	PostgresDatabaseMounts []PostgresDatabaseMountSpec `json:"postgresDatabaseMounts,omitempty"`
 }
+
+// NoahEnabled reports whether this spec selects Noah mode.
+func (s *SearchHeadClusterSpec) NoahEnabled() bool {
+	return s != nil && s.NoahClusterRef != nil
+}
+
+// MemberOperation names the lifecycle operation currently being performed on one search head
+// cluster member, if any. Distinct from the member's own Status (which reports Splunk's view,
+// e.g. "Up" or "ManualDetention") — CurrentOperation reports what SOK is doing about it.
+type MemberOperation string
+
+const (
+	// MemberOperationDetaining: SOK has just told this member to enter manual detention and is
+	// waiting for Splunk to confirm the member's Status has flipped to ManualDetention.
+	MemberOperationDetaining MemberOperation = "Detaining"
+
+	// MemberOperationDraining: the member has confirmed ManualDetention; SOK is waiting for its
+	// active search count to reach zero (or for the detention timeout to expire).
+	MemberOperationDraining MemberOperation = "Draining"
+
+	// MemberOperationRemoving: drain finished (or timed out); SOK has asked the cluster to remove
+	// this member from consensus, immediately before deleting its Pod. Scale-down only — a plain
+	// rolling recycle goes straight from Draining to Recycling.
+	MemberOperationRemoving MemberOperation = "Removing"
+
+	// MemberOperationRecycling: the member's Pod has been (or is about to be) deleted so
+	// Kubernetes can recreate it on the current revision; waiting for it to rejoin.
+	MemberOperationRecycling MemberOperation = "Recycling"
+)
 
 // SearchHeadClusterMemberStatus is used to track the status of each search head cluster member
 type SearchHeadClusterMemberStatus struct {
@@ -83,6 +130,16 @@ type SearchHeadClusterMemberStatus struct {
 	// StatefulSet controller-revision-hash label of the pod — populated by updateStatus
 	// so PrepareRecycle can detect when a replacement pod (new revision) enters ManualDetention.
 	PodRevision string `json:"podRevision,omitempty"`
+
+	// The lifecycle operation SOK is currently performing on this member, if any. Empty when the
+	// member is Up on the current revision and nothing is being done to it.
+	// +optional
+	CurrentOperation MemberOperation `json:"currentOperation,omitempty"`
+
+	// Unix timestamp when CurrentOperation last transitioned to its present value. Zero when
+	// CurrentOperation is empty.
+	// +optional
+	OperationStartTimestamp int64 `json:"operationStartTimestamp,omitempty"`
 }
 
 // SearchHeadClusterStatus defines the observed state of a Splunk Enterprise search head cluster
@@ -131,6 +188,15 @@ type SearchHeadClusterStatus struct {
 	// true if the search head cluster is in maintenance mode
 	MaintenanceMode bool `json:"maintenanceMode"`
 
+	// Unix timestamp from which the current Captain label has been observed
+	// continuously (same label, ready) across reconciles. Resets whenever the
+	// captain label changes or reports not-ready. A rolling update will not
+	// recycle another member until this has held stable for a minimum
+	// settle duration, so that recycling the captain and immediately
+	// recycling the next member can never happen back-to-back with no
+	// confirmation the newly elected captain actually held.
+	CaptainStableSince int64 `json:"captainStableSince,omitempty"`
+
 	// Indicates when the shc_secret has been changed for a peer
 	ShcSecretChanged []bool `json:"shcSecretChangedFlag"`
 
@@ -171,6 +237,26 @@ type SearchHeadClusterStatus struct {
 	// StatefulSet controller-revision-hash of the pod that started the current detention episode.
 	// Resets the timer when a replacement pod with a new revision enters ManualDetention.
 	DetainedPodRevision string `json:"detainedPodRevision,omitempty"`
+
+	// Tracks an in-progress attempt to transfer captaincy away from a member
+	// about to be disrupted, before recycling or removing it.
+	// +optional
+	CaptainTransfer *CaptainTransferStatus `json:"captainTransfer,omitempty"`
+}
+
+// CaptainTransferStatus tracks an in-progress attempt to hand captaincy away
+// from a member about to be disrupted. It is only present on the status while
+// a transfer is in progress.
+type CaptainTransferStatus struct {
+	// Unix timestamp in seconds when the first transfer attempt began for
+	// MemberName's current disruption episode.
+	// +optional
+	StartTimestamp *int64 `json:"startTimestamp,omitempty"`
+
+	// Name of the SHC member the operator is currently trying to transfer
+	// captaincy away from.
+	// +optional
+	MemberName *string `json:"memberName,omitempty"`
 }
 
 type UpgradePhase string

@@ -1,4 +1,4 @@
-// Copyright (c) 2018-2022 Splunk Inc. All rights reserved.
+// Copyright (c) 2018-2026 Splunk Inc. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,10 +27,10 @@ import (
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 
-	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	splstorage "github.com/splunk/splunk-operator/pkg/splunk/client/storage"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
-	splctrl "github.com/splunk/splunk-operator/pkg/splunk/splkcontroller"
+	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	"github.com/splunk/splunk-operator/pkg/splunk/resources"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
 	appsv1 "k8s.io/api/apps/v1"
@@ -110,7 +110,7 @@ func TestCreateAndAddPipelineWorker(t *testing.T) {
 	}
 
 	client := spltest.NewMockClient()
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -695,7 +695,7 @@ func TestPhaseManagersTermination(t *testing.T) {
 		},
 	}
 
-	_, err := splctrl.ApplyStatefulSet(ctx, c, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, c, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -801,7 +801,7 @@ func TestPhaseManagersMsgChannels(t *testing.T) {
 	client.AddObject(pod)
 
 	// Create the statefulset
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -1343,7 +1343,7 @@ func TestAfwGetReleventStatefulsetByKind(t *testing.T) {
 		},
 	}
 
-	_, err := splctrl.ApplyStatefulSet(ctx, c, &current)
+	_, err := k8sops.ApplyStatefulSet(ctx, c, &current)
 	if err != nil {
 		return
 	}
@@ -1360,7 +1360,7 @@ func TestAfwGetReleventStatefulsetByKind(t *testing.T) {
 		},
 	}
 
-	_, _ = splctrl.ApplyStatefulSet(ctx, c, &current)
+	_, _ = k8sops.ApplyStatefulSet(ctx, c, &current)
 	if afwGetReleventStatefulsetByKind(ctx, &cr, c) == nil {
 		t.Errorf("Unable to get the sts for SHC deployer")
 	}
@@ -1374,7 +1374,7 @@ func TestAfwGetReleventStatefulsetByKind(t *testing.T) {
 		},
 	}
 
-	_, _ = splctrl.ApplyStatefulSet(ctx, c, &current)
+	_, _ = k8sops.ApplyStatefulSet(ctx, c, &current)
 	if afwGetReleventStatefulsetByKind(ctx, &cr, c) == nil {
 		t.Errorf("Unable to get the sts for LicenseManager")
 	}
@@ -1388,7 +1388,7 @@ func TestAfwGetReleventStatefulsetByKind(t *testing.T) {
 		},
 	}
 
-	_, _ = splctrl.ApplyStatefulSet(ctx, c, &current)
+	_, _ = k8sops.ApplyStatefulSet(ctx, c, &current)
 	if afwGetReleventStatefulsetByKind(ctx, &cr, c) == nil {
 		t.Errorf("Unable to get the sts for Standalone")
 	}
@@ -1402,7 +1402,7 @@ func TestAfwGetReleventStatefulsetByKind(t *testing.T) {
 		},
 	}
 
-	_, _ = splctrl.ApplyStatefulSet(ctx, c, &current)
+	_, _ = k8sops.ApplyStatefulSet(ctx, c, &current)
 	if afwGetReleventStatefulsetByKind(ctx, &cr, c) == nil {
 		t.Errorf("Unable to get the sts for IngestorCluster")
 	}
@@ -2123,7 +2123,7 @@ func TestExtractClusterScopedAppOnPod(t *testing.T) {
 	}
 
 	srcPath := "/opt/splunk/operator/app1.tgz"
-	dstPath := fmt.Sprintf("/%s/xyz/app1.tgz", appVolumeMntName)
+	dstPath := fmt.Sprintf("/%s/xyz/app1.tgz", resources.AppVolumeMntName)
 
 	podExecCommands := []string{
 		"tar -xzf",
@@ -2660,7 +2660,7 @@ func TestSetLivenessProbeLevelForSHC(t *testing.T) {
 
 	c := spltest.NewMockClient()
 
-	targetPodName := getApplicablePodNameForK8Probes(cr, 0)
+	targetPodName := splutil.GetApplicablePodNameForK8Probes(cr, 0)
 
 	podExecCommands := []string{
 		"mkdir -p /tmp/splunk_operator_k8s/probes/; echo \"export K8_OPERATOR_LIVENESS_LEVEL=1\" > /tmp/splunk_operator_k8s/probes/k8_liveness_driver.sh",
@@ -2743,7 +2743,7 @@ func TestSetLivenessProbeLevelForIDXC(t *testing.T) {
 
 	c := spltest.NewMockClient()
 
-	targetPodName := getApplicablePodNameForK8Probes(cmCr, 0)
+	targetPodName := splutil.GetApplicablePodNameForK8Probes(cmCr, 0)
 
 	podExecCommands := []string{
 		"mkdir -p /tmp/splunk_operator_k8s/probes/; echo \"export K8_OPERATOR_LIVENESS_LEVEL=1\" > /tmp/splunk_operator_k8s/probes/k8_liveness_driver.sh",
@@ -2817,7 +2817,7 @@ func TestSetLivenessProbeLevelForIDXC(t *testing.T) {
 	namespacedName := types.NamespacedName{Namespace: "test", Name: "splunk-stack1-cluster-manager"}
 
 	//setownerReference
-	err = splctrl.SetStatefulSetOwnerRef(ctx, c, idxcCr, namespacedName)
+	err = k8sops.SetStatefulSetOwnerRef(ctx, c, idxcCr, namespacedName)
 	if err != nil {
 		t.Errorf("Couldn't set owner ref for resource %s. Error: %s", cmSts.GetName(), err.Error())
 	}
@@ -3558,6 +3558,11 @@ func TestPremiumAppScopedPlaybook(t *testing.T) {
 
 func TestDeleteAppPkgFromOperator(t *testing.T) {
 	ctx := context.TODO()
+	defaultTracker := operatorResourceTracker
+	defer func() {
+		operatorResourceTracker = defaultTracker
+	}()
+
 	cr := enterpriseApi.ClusterManager{
 		TypeMeta: metav1.TypeMeta{
 			Kind: "ClusterManager",
@@ -3772,7 +3777,7 @@ func TestNeedToRunClusterScopedPlaybook(t *testing.T) {
 	}
 
 	client := spltest.NewMockClient()
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -4069,7 +4074,7 @@ func TestInstallWorkerHandler(t *testing.T) {
 		},
 	}
 
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -4272,7 +4277,7 @@ func TestAfwSchedulerEntry(t *testing.T) {
 	}
 
 	client := spltest.NewMockClient()
-	_, err := splctrl.ApplyStatefulSet(ctx, client, sts)
+	_, err := k8sops.ApplyStatefulSet(ctx, client, sts)
 	if err != nil {
 		t.Errorf("unable to apply statefulset")
 	}
@@ -4374,278 +4379,6 @@ func TestAdjustClusterAppsFilePermissions(t *testing.T) {
 		t.Errorf("When the file permissions can't be modified, should return an error")
 	}
 	mockPodExecReturnContexts[0].StdErr = ""
-}
-
-func TestGetTelAppNameExtension(t *testing.T) {
-	crKinds := map[string]string{
-		"Standalone":        "stdaln",
-		"LicenseMaster":     "lmaster",
-		"LicenseManager":    "lmanager",
-		"SearchHeadCluster": "shc",
-		"ClusterMaster":     "cmaster",
-		"ClusterManager":    "cmanager",
-		"IngestorCluster":   "ingestor",
-	}
-
-	// Test all CR kinds
-	for k, v := range crKinds {
-		val, _ := getTelAppNameExtension(k)
-		if v != val {
-			t.Errorf("Invalid extension crkind %v, extension %v", k, v)
-		}
-	}
-
-	// Test error code
-	_, err := getTelAppNameExtension("incorrect value")
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-}
-
-func TestAddTelAppCMaster(t *testing.T) {
-	ctx := context.TODO()
-
-	mockClient := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, mockClient, "")
-	if err != nil {
-		t.Fatalf("failed to create namespace-scoped secret: %v", err)
-	}
-
-	// Define CRs
-	cmCr := &enterpriseApiV3.ClusterMaster{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "ClusterMaster",
-		},
-	}
-
-	shcCr := &enterpriseApi.SearchHeadCluster{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "SearchHeadCluster",
-		},
-	}
-
-	// Define mock podexec context
-	podExecCommands := []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-		"curl -k -u admin:",
-	}
-
-	mockPodExecReturnContexts := []*spltest.MockPodExecReturnContext{
-		{
-			StdOut: "",
-		},
-		{
-			StdOut: "",
-		},
-	}
-
-	var mockPodExecClient *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnContexts...)
-
-	// Test non-shc
-	err = addTelApp(ctx, mockPodExecClient, 1, cmCr)
-	if err != nil {
-		t.Errorf("Tel app not added successfully, error: %v", err)
-	}
-
-	// Test shc
-	podExecCommands = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-		fmt.Sprintf("/opt/splunk/bin/splunk apply shcluster-bundle -target https://%s:8089 -auth admin:", GetSplunkStatefulsetURL(shcCr.GetNamespace(), SplunkSearchHead, shcCr.GetName(), 0, false)),
-	}
-
-	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnContexts...)
-	mockPodExecClient.Cr = shcCr
-
-	err = addTelApp(ctx, mockPodExecClient, 1, shcCr)
-	if err != nil {
-		t.Errorf("Tel app not added successfully, error: %v", err)
-	}
-
-	// Testing error handling
-
-	// Test non-shc error 1
-	podExecCommandsError := []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-	}
-
-	mockPodExecReturnContextsError := []*spltest.MockPodExecReturnContext{
-		{
-			StdOut: "",
-		},
-	}
-
-	var mockPodExecClientError1 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClientError1.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError1, 1, cmCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test non-shc error 2
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-	}
-	var mockPodExecClientError2 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClientError2.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError2, 1, cmCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test shc error 1
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-	}
-
-	var mockPodExecClientError3 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: shcCr, Client: mockClient}
-	mockPodExecClientError3.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError3, 1, shcCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test shc error 2
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-	}
-	var mockPodExecClientError4 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: shcCr, Client: mockClient}
-	mockPodExecClientError4.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError4, 1, shcCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-}
-
-func TestAddTelAppCManager(t *testing.T) {
-	ctx := context.TODO()
-	mockClient := spltest.NewMockClient()
-	_, err := splutil.ApplyNamespaceScopedSecretObject(ctx, mockClient, "")
-	if err != nil {
-		t.Fatalf("failed to create namespace-scoped secret: %v", err)
-	}
-
-	// Define CRs
-	cmCr := &enterpriseApi.ClusterManager{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "ClusterManager",
-		},
-	}
-
-	shcCr := &enterpriseApi.SearchHeadCluster{
-		TypeMeta: metav1.TypeMeta{
-			Kind: "SearchHeadCluster",
-		},
-	}
-
-	// Define mock podexec context
-	podExecCommands := []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-		"curl -k -u admin:",
-	}
-
-	mockPodExecReturnContexts := []*spltest.MockPodExecReturnContext{
-		{
-			StdOut: "",
-		},
-		{
-			StdOut: "",
-		},
-	}
-
-	var mockPodExecClient *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnContexts...)
-
-	// Test non-shc
-	err = addTelApp(ctx, mockPodExecClient, 1, cmCr)
-	if err != nil {
-		t.Errorf("Tel app not added successfully, error: %v", err)
-	}
-
-	// Test shc
-	podExecCommands = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-		fmt.Sprintf("/opt/splunk/bin/splunk apply shcluster-bundle -target https://%s:8089 -auth admin:", GetSplunkStatefulsetURL(shcCr.GetNamespace(), SplunkSearchHead, shcCr.GetName(), 0, false)),
-	}
-
-	mockPodExecClient.AddMockPodExecReturnContexts(ctx, podExecCommands, mockPodExecReturnContexts...)
-	mockPodExecClient.Cr = shcCr
-
-	err = addTelApp(ctx, mockPodExecClient, 1, shcCr)
-	if err != nil {
-		t.Errorf("Tel app not added successfully, error: %v", err)
-	}
-
-	// Testing error handling
-
-	// Test non-shc error 1
-	podExecCommandsError := []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-	}
-
-	mockPodExecReturnContextsError := []*spltest.MockPodExecReturnContext{
-		{
-			StdOut: "",
-		},
-	}
-
-	var mockPodExecClientError1 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClientError1.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError1, 1, cmCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test non-shc error 2
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppNonShcString, telAppConfString, telAppDefMetaConfString),
-	}
-	var mockPodExecClientError2 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: cmCr, Client: mockClient}
-	mockPodExecClientError2.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError2, 1, cmCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test shc error 1
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-	}
-
-	var mockPodExecClientError3 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: shcCr, Client: mockClient}
-	mockPodExecClientError3.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError3, 1, shcCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	// Test shc error 2
-	podExecCommandsError = []string{
-		fmt.Sprintf(createTelAppShcString, shcAppsLocationOnDeployer, shcAppsLocationOnDeployer, telAppConfString, shcAppsLocationOnDeployer, telAppDefMetaConfString, shcAppsLocationOnDeployer),
-	}
-	var mockPodExecClientError4 *spltest.MockPodExecClient = &spltest.MockPodExecClient{Cr: shcCr, Client: mockClient}
-	mockPodExecClientError4.AddMockPodExecReturnContexts(ctx, podExecCommandsError, mockPodExecReturnContextsError...)
-
-	err = addTelApp(ctx, mockPodExecClientError4, 1, shcCr)
-	if err == nil {
-		t.Errorf("Expected error")
-	}
-
-	crNew := enterpriseApi.MonitoringConsole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mc",
-			Namespace: "test",
-		},
-	}
-	// Negative testing
-	addTelApp(ctx, mockPodExecClient, 2, &crNew)
 }
 
 func TestIsAppAlreadyInstalled(t *testing.T) {

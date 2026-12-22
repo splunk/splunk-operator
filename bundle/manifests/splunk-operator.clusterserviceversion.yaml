@@ -100,6 +100,42 @@ metadata:
         },
         {
           "apiVersion": "enterprise.splunk.com/v4",
+          "kind": "KVService",
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/managed-by": "kustomize",
+              "app.kubernetes.io/name": "splunk-operator"
+            },
+            "name": "kvservice-sample"
+          },
+          "spec": {
+            "autoscaling": {
+              "maxReplicas": 10,
+              "minReplicas": 2,
+              "targetAverageUtilizationCPU": 60,
+              "targetAverageUtilizationMemory": 60
+            },
+            "postgres": {
+              "clusterRef": {
+                "name": "postgresql-cluster-dev"
+              }
+            },
+            "replicas": 2,
+            "resources": {
+              "limits": {
+                "cpu": "8",
+                "memory": "16Gi"
+              },
+              "requests": {
+                "cpu": "4",
+                "memory": "4Gi"
+              }
+            },
+            "scheme": "http"
+          }
+        },
+        {
+          "apiVersion": "enterprise.splunk.com/v4",
           "kind": "LicenseManager",
           "metadata": {
             "finalizers": [
@@ -134,6 +170,23 @@ metadata:
         },
         {
           "apiVersion": "enterprise.splunk.com/v4",
+          "kind": "NoahCluster",
+          "metadata": {
+            "name": "noahcluster-sample",
+            "namespace": "splunk-operator"
+          },
+          "spec": {
+            "authSecretRef": {
+              "name": "noah-auth"
+            },
+            "cacheWarmScaleOutEnabled": true,
+            "cacheWarmScaleOutTimeoutSeconds": 3600,
+            "endpoint": "http://noah.splunk-operator.svc:8443",
+            "tenant": "axolotl"
+          }
+        },
+        {
+          "apiVersion": "enterprise.splunk.com/v4",
           "kind": "ObjectStorage",
           "metadata": {
             "finalizers": [
@@ -146,110 +199,6 @@ metadata:
             "s3": {
               "path": "bucket/path"
             }
-          }
-        },
-        {
-          "apiVersion": "enterprise.splunk.com/v4",
-          "kind": "PostgresCluster",
-          "metadata": {
-            "labels": {
-              "app.kubernetes.io/managed-by": "kustomize",
-              "app.kubernetes.io/name": "splunk-operator"
-            },
-            "name": "postgresql-cluster-dev"
-          },
-          "spec": {
-            "class": "postgresql-dev",
-            "clusterDeletionPolicy": "Retain",
-            "instances": 3,
-            "postgresVersion": "18.0",
-            "resources": {
-              "limits": {
-                "cpu": "500m",
-                "memory": "1Gi"
-              },
-              "requests": {
-                "cpu": "250m",
-                "memory": "512Mi"
-              }
-            },
-            "storage": "20Gi"
-          }
-        },
-        {
-          "apiVersion": "enterprise.splunk.com/v4",
-          "kind": "PostgresClusterClass",
-          "metadata": {
-            "name": "postgresql-dev"
-          },
-          "spec": {
-            "cnpg": {
-              "connectionPooler": {
-                "config": {
-                  "max_client_conn": "100"
-                },
-                "instances": 2,
-                "mode": "transaction"
-              },
-              "primaryUpdateMethod": "restart"
-            },
-            "config": {
-              "connectionPooler": {
-                "enabled": true,
-                "readOnly": false
-              },
-              "instances": 1,
-              "monitoring": {
-                "connectionPoolerMetrics": {
-                  "enabled": true
-                },
-                "postgresqlMetrics": {
-                  "enabled": true
-                }
-              },
-              "postgresVersion": "18",
-              "resources": {
-                "limits": {
-                  "cpu": "1",
-                  "memory": "2Gi"
-                },
-                "requests": {
-                  "cpu": "500m",
-                  "memory": "1Gi"
-                }
-              },
-              "storage": "10Gi"
-            },
-            "provisioner": "postgresql.cnpg.io"
-          }
-        },
-        {
-          "apiVersion": "enterprise.splunk.com/v4",
-          "kind": "PostgresDatabase",
-          "metadata": {
-            "name": "splunk-databases"
-          },
-          "spec": {
-            "clusterRef": {
-              "name": "postgresql-cluster-dev"
-            },
-            "databases": [
-              {
-                "deletionPolicy": "Delete",
-                "extensions": [
-                  "pg_stat_statements",
-                  "pgcrypto"
-                ],
-                "name": "kvstore"
-              },
-              {
-                "deletionPolicy": "Delete",
-                "extensions": [
-                  "pg_trgm"
-                ],
-                "name": "analytics"
-              }
-            ]
           }
         },
         {
@@ -297,12 +246,123 @@ metadata:
             "namespace": "splunk-operator"
           },
           "spec": null
+        },
+        {
+          "apiVersion": "platform.splunk.com/v1alpha1",
+          "kind": "PostgresCluster",
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/managed-by": "kustomize",
+              "app.kubernetes.io/name": "splunk-operator"
+            },
+            "name": "postgresql-cluster-dev"
+          },
+          "spec": {
+            "class": "postgresql-dev",
+            "clusterDeletionPolicy": "Retain",
+            "images": {
+              "pgbouncer": "${TEST_PGBOUNCER_IMAGE}",
+              "postgresql": {
+                "17": "${TEST_PG17_IMAGE}"
+              }
+            },
+            "instances": 3,
+            "postgresVersion": "17.0",
+            "resources": {
+              "limits": {
+                "cpu": "500m",
+                "memory": "1Gi"
+              },
+              "requests": {
+                "cpu": "250m",
+                "memory": "512Mi"
+              }
+            },
+            "storage": "20Gi"
+          }
+        },
+        {
+          "apiVersion": "platform.splunk.com/v1alpha1",
+          "kind": "PostgresClusterClass",
+          "metadata": {
+            "name": "postgresql-dev"
+          },
+          "spec": {
+            "cnpg": {
+              "connectionPooler": {
+                "config": {
+                  "max_client_conn": "100"
+                },
+                "instances": 2,
+                "mode": "transaction"
+              },
+              "primaryUpdateMethod": "restart"
+            },
+            "config": {
+              "connectionPooler": {
+                "enabled": true,
+                "readOnly": false
+              },
+              "instances": 1,
+              "monitoring": {
+                "connectionPoolerMetrics": {
+                  "enabled": true
+                },
+                "postgresqlMetrics": {
+                  "enabled": true
+                }
+              },
+              "postgresVersion": "17",
+              "resources": {
+                "limits": {
+                  "cpu": "1",
+                  "memory": "2Gi"
+                },
+                "requests": {
+                  "cpu": "500m",
+                  "memory": "1Gi"
+                }
+              },
+              "storage": "10Gi"
+            },
+            "provisioner": "postgresql.cnpg.io"
+          }
+        },
+        {
+          "apiVersion": "platform.splunk.com/v1alpha1",
+          "kind": "PostgresDatabase",
+          "metadata": {
+            "name": "splunk-databases"
+          },
+          "spec": {
+            "clusterRef": {
+              "name": "postgresql-cluster-dev"
+            },
+            "databases": [
+              {
+                "connectionLimit": -1,
+                "deletionPolicy": "Delete",
+                "extensions": [
+                  "pg_stat_statements",
+                  "pgcrypto"
+                ],
+                "name": "kvstore"
+              },
+              {
+                "deletionPolicy": "Delete",
+                "extensions": [
+                  "pg_trgm"
+                ],
+                "name": "analytics"
+              }
+            ]
+          }
         }
       ]
     capabilities: Seamless Upgrades
     categories: Big Data, Logging & Tracing, Monitoring, Security, AI/Machine Learning
     containerImage: splunk/splunk-operator@sha256:c4e0d314622699496f675760aad314520d050a66627fdf33e1e21fa28ca85d50
-    createdAt: "2026-09-22T15:13:08Z"
+    createdAt: "2026-12-17T04:36:58Z"
     description: The Splunk Operator for Kubernetes enables you to quickly and easily
       deploy Splunk Enterprise on your choice of private or public cloud provider.
       The Operator simplifies scaling and management of Splunk Enterprise by automating
@@ -311,7 +371,7 @@ metadata:
     operators.operatorframework.io/builder: operator-sdk-v1.42.0
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/splunk/splunk-operator
-  name: splunk-operator.v3.2.0
+  name: splunk-operator.v3.3.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -327,12 +387,6 @@ spec:
       kind: ClusterMaster
       name: clustermasters.enterprise.splunk.com
       version: v3
-    - kind: ClusterMaster
-      name: clustermasters.enterprise.splunk.com
-      version: v1
-    - kind: ClusterMaster
-      name: clustermasters.enterprise.splunk.com
-      version: v2
     - description: IndexerCluster is the Schema for a Splunk Enterprise indexer cluster
       displayName: Indexer Cluster
       kind: IndexerCluster
@@ -343,18 +397,17 @@ spec:
       kind: IndexerCluster
       name: indexerclusters.enterprise.splunk.com
       version: v4
-    - kind: IndexerCluster
-      name: indexerclusters.enterprise.splunk.com
-      version: v1
-    - kind: IndexerCluster
-      name: indexerclusters.enterprise.splunk.com
-      version: v2
     - description: 'IngestorCluster is the Schema for the ingestorclusters API. NOTE:
         IngestorCluster is part of the index and ingestion separation feature, which
         is currently in Preview and not recommended for production use.'
       displayName: Ingestor Cluster
       kind: IngestorCluster
       name: ingestorclusters.enterprise.splunk.com
+      version: v4
+    - description: KVService is the Schema for the kvservices API
+      displayName: KV Service
+      kind: KVService
+      name: kvservices.enterprise.splunk.com
       version: v4
     - description: LicenseManager is the Schema for a Splunk Enterprise license manager.
       displayName: License Manager
@@ -366,12 +419,6 @@ spec:
       kind: LicenseMaster
       name: licensemasters.enterprise.splunk.com
       version: v3
-    - kind: LicenseMaster
-      name: licensemasters.enterprise.splunk.com
-      version: v1
-    - kind: LicenseMaster
-      name: licensemasters.enterprise.splunk.com
-      version: v2
     - description: MonitoringConsole is the Schema for the monitoringconsole API
       displayName: Monitoring Console
       kind: MonitoringConsole
@@ -381,6 +428,15 @@ spec:
       displayName: Monitoring Console
       kind: MonitoringConsole
       name: monitoringconsoles.enterprise.splunk.com
+      version: v4
+    - description: |-
+        NoahCluster is shared, configuration-only connection detail for Splunk
+        workloads that use Noah. Because several resources (e.g. IndexerClusters and SearchHeadClusters)
+        can reference the same NoahCluster with differing health, no single controller can maintain a status
+        consistently for all of them. Operational state is reported on each referencing workload instead.
+      displayName: Noah Cluster
+      kind: NoahCluster
+      name: noahclusters.enterprise.splunk.com
       version: v4
     - description: 'ObjectStorage is the Schema for the objectstorages API. NOTE:
         ObjectStorage is part of the index and ingestion separation feature, which
@@ -394,18 +450,18 @@ spec:
         PostgresClusterClass defines a reusable template and policy for postgres cluster provisioning.
       displayName: Postgres Cluster Class
       kind: PostgresClusterClass
-      name: postgresclusterclasses.enterprise.splunk.com
-      version: v4
+      name: postgresclusterclasses.platform.splunk.com
+      version: v1alpha1
     - description: PostgresCluster is the Schema for the postgresclusters API.
       displayName: Postgres Cluster
       kind: PostgresCluster
-      name: postgresclusters.enterprise.splunk.com
-      version: v4
+      name: postgresclusters.platform.splunk.com
+      version: v1alpha1
     - description: PostgresDatabase is the Schema for the postgresdatabases API.
       displayName: Postgres Database
       kind: PostgresDatabase
-      name: postgresdatabases.enterprise.splunk.com
-      version: v4
+      name: postgresdatabases.platform.splunk.com
+      version: v1alpha1
     - description: 'Queue is the Schema for the queues API. NOTE: Queue is part of
         the index and ingestion separation feature, which is currently in Preview
         and not recommended for production use.'
@@ -425,12 +481,6 @@ spec:
       kind: SearchHeadCluster
       name: searchheadclusters.enterprise.splunk.com
       version: v4
-    - kind: SearchHeadCluster
-      name: searchheadclusters.enterprise.splunk.com
-      version: v1
-    - kind: SearchHeadCluster
-      name: searchheadclusters.enterprise.splunk.com
-      version: v2
     - description: Standalone is the Schema for a Splunk Enterprise standalone instances.
       displayName: Standalone
       kind: Standalone
@@ -441,12 +491,6 @@ spec:
       kind: Standalone
       name: standalones.enterprise.splunk.com
       version: v4
-    - kind: Standalone
-      name: standalones.enterprise.splunk.com
-      version: v1
-    - kind: Standalone
-      name: standalones.enterprise.splunk.com
-      version: v2
   description: The Splunk Operator for Kubernetes enables you to quickly and easily
     deploy Splunk Enterprise on your choice of private or public cloud provider. The
     Operator simplifies scaling and management of Splunk Enterprise by automating
@@ -483,6 +527,15 @@ spec:
         - apiGroups:
           - ""
           resources:
+          - namespaces
+          - nodes
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - ""
+          resources:
           - pods/eviction
           verbs:
           - create
@@ -496,6 +549,7 @@ spec:
         - apiGroups:
           - apps
           resources:
+          - deployments
           - statefulsets
           verbs:
           - create
@@ -503,6 +557,17 @@ spec:
           - get
           - list
           - patch
+          - update
+          - watch
+        - apiGroups:
+          - autoscaling
+          resources:
+          - horizontalpodautoscalers
+          verbs:
+          - create
+          - delete
+          - get
+          - list
           - update
           - watch
         - apiGroups:
@@ -545,12 +610,11 @@ spec:
           - clustermasters
           - indexerclusters
           - ingestorclusters
+          - kvservices
           - licensemanagers
           - licensemasters
           - monitoringconsoles
           - objectstorages
-          - postgresclusters
-          - postgresdatabases
           - queues
           - searchheadclusters
           - standalones
@@ -569,12 +633,11 @@ spec:
           - clustermasters/finalizers
           - indexerclusters/finalizers
           - ingestorclusters/finalizers
+          - kvservices/finalizers
           - licensemanagers/finalizers
           - licensemasters/finalizers
           - monitoringconsoles/finalizers
           - objectstorages/finalizers
-          - postgresclusters/finalizers
-          - postgresdatabases/finalizers
           - queues/finalizers
           - searchheadclusters/finalizers
           - standalones/finalizers
@@ -587,11 +650,11 @@ spec:
           - clustermasters/status
           - indexerclusters/status
           - ingestorclusters/status
+          - kvservices/status
           - licensemanagers/status
           - licensemasters/status
           - monitoringconsoles/status
           - objectstorages/status
-          - postgresclusters/status
           - queues/status
           - searchheadclusters/status
           - standalones/status
@@ -601,23 +664,34 @@ spec:
           - update
         - apiGroups:
           - enterprise.splunk.com
+          resources:
+          - noahclusters
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - events.k8s.io
+          resources:
+          - events
+          verbs:
+          - create
+          - patch
+        - apiGroups:
+          - networking.k8s.io
+          resources:
+          - networkpolicies
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
           - platform.splunk.com
           resources:
           - postgresclusterclasses
           verbs:
           - get
           - list
-          - watch
-        - apiGroups:
-          - enterprise.splunk.com
-          - platform.splunk.com
-          resources:
-          - postgresdatabases/status
-          verbs:
-          - get
-          - list
-          - patch
-          - update
           - watch
         - apiGroups:
           - platform.splunk.com
@@ -648,12 +722,24 @@ spec:
           - patch
           - update
         - apiGroups:
+          - platform.splunk.com
+          resources:
+          - postgresdatabases/status
+          verbs:
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
           - policy
           resources:
           - poddisruptionbudgets
           verbs:
           - create
+          - get
           - list
+          - update
           - watch
         - apiGroups:
           - postgresql.cnpg.io
@@ -662,7 +748,9 @@ spec:
           - clusters
           - databases
           - poolers
+          - publications
           - scheduledbackups
+          - subscriptions
           verbs:
           - create
           - delete
@@ -677,9 +765,19 @@ spec:
           - backups/status
           - clusters/status
           - poolers/status
+          - publications/status
           - scheduledbackups/status
+          - subscriptions/status
           verbs:
           - get
+        - apiGroups:
+          - snapshot.storage.k8s.io
+          resources:
+          - volumesnapshots
+          verbs:
+          - get
+          - list
+          - patch
         - apiGroups:
           - authentication.k8s.io
           resources:
@@ -720,7 +818,7 @@ spec:
                 - --metrics-bind-address=:8443
                 - --leader-elect
                 - --health-probe-bind-address=:8081
-                - --pprof
+                - --pprof=false
                 - MANAGER_EXTRA_ARG_VALUE
                 command:
                 - /manager
@@ -739,7 +837,11 @@ spec:
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.name
-                image: controller:latest
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                image: docker.io/splunk/splunk-operator:3.3.0
                 imagePullPolicy: Always
                 livenessProbe:
                   httpGet:
@@ -748,6 +850,10 @@ spec:
                   initialDelaySeconds: 15
                   periodSeconds: 20
                 name: manager
+                ports:
+                - containerPort: 9443
+                  name: webhook-server
+                  protocol: TCP
                 readinessProbe:
                   httpGet:
                     path: /readyz
@@ -773,6 +879,9 @@ spec:
                   seccompProfile:
                     type: RuntimeDefault
                 volumeMounts:
+                - mountPath: /tmp/k8s-webhook-server/serving-certs
+                  name: webhook-cert
+                  readOnly: true
                 - mountPath: /opt/splunk/appframework/
                   name: app-staging
               securityContext:
@@ -783,6 +892,10 @@ spec:
               serviceAccountName: splunk-operator-controller-manager
               terminationGracePeriodSeconds: 10
               volumes:
+              - name: webhook-cert
+                secret:
+                  defaultMode: 420
+                  secretName: webhook-server-cert
               - configMap:
                   name: splunk-operator-config
                 name: splunk-operator-config
@@ -854,5 +967,57 @@ spec:
   relatedImages:
   - image: docker.io/splunk/splunk
     name: splunk-enterprise
-  replaces: splunk-operator.v3.1.0
-  version: 3.2.0
+  replaces: splunk-operator.v3.2.0
+  version: 3.3.0
+  webhookdefinitions:
+  - admissionReviewVersions:
+    - v1
+    containerPort: 443
+    deploymentName: splunk-operator-controller-manager
+    failurePolicy: Ignore
+    generateName: cross-version-field-protection.enterprise.splunk.com
+    matchPolicy: Exact
+    rules:
+    - apiGroups:
+      - enterprise.splunk.com
+      apiVersions:
+      - v3
+      operations:
+      - UPDATE
+      - DELETE
+      resources:
+      - standalones
+      - standalones/*
+      - indexerclusters
+      - indexerclusters/*
+      - searchheadclusters
+      - searchheadclusters/*
+      scope: Namespaced
+    sideEffects: None
+    targetPort: 9443
+    timeoutSeconds: 5
+    type: ValidatingAdmissionWebhook
+    webhookPath: /validate
+  - admissionReviewVersions:
+    - v1
+    containerPort: 443
+    deploymentName: splunk-operator-controller-manager
+    failurePolicy: Ignore
+    generateName: vkvservice.enterprise.splunk.com
+    matchPolicy: Exact
+    rules:
+    - apiGroups:
+      - enterprise.splunk.com
+      apiVersions:
+      - v4
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - kvservices
+      scope: Namespaced
+    sideEffects: None
+    targetPort: 9443
+    timeoutSeconds: 5
+    type: ValidatingAdmissionWebhook
+    webhookPath: /validate

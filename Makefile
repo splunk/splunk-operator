@@ -6,7 +6,7 @@ ENVIRONMENT ?= default
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-VERSION ?= 3.2.0
+VERSION ?= 3.3.0
 
 # SPLUNK_ENTERPRISE_IMAGE defines the splunk docker tag that is used as default image.
 SPLUNK_ENTERPRISE_IMAGE ?= "docker.io/splunk/splunk"
@@ -24,9 +24,16 @@ SPLUNK_GENERAL_TERMS ?= ""
 # NAMESPACE defines default namespace where operator will be installed
 NAMESPACE ?= "splunk-operator"
 
+# Metrics authorization namespace for host-local make run. Deployed Pods use
+# their own namespace from the Downward API.
+POD_NAMESPACE ?= $(NAMESPACE)
+
 # MANAGER_EXTRA_ARG allows passing a single additional flag to the operator manager container.
 # Example: make deploy IMG=... MANAGER_EXTRA_ARG="--feature-gates=PostgresController=true"
 MANAGER_EXTRA_ARG ?= ""
+
+# FEATURE_GATES sets the feature gates for `make run`.
+FEATURE_GATES ?= CrossVersionFieldProtection=false
 
 # CHANNELS define the bundle channels used in the bundle.
 # Add a new line here if you would like to change its default config. (E.g CHANNELS = "candidate,fast,stable")
@@ -60,6 +67,15 @@ BUNDLE_IMG ?= ${IMAGE_TAG_BASE}-bundle:v${VERSION}
 
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+
+# GOFIPS140 pins the Go 1.24+ native FIPS 140-3 Cryptographic Module version
+# linked into the manager binary and the test binaries. It is exported so every
+# recipe in this Makefile and its includes -- along with the scripts and ginkgo
+# runs they spawn -- compiles against the same frozen, submitted-for-validation
+# module. Docker builds do not inherit the host environment, so those pass it
+# explicitly via --build-arg.
+GOFIPS140 ?= v1.0.0
+export GOFIPS140
 
 # SPLUNK_PROVISION_IMG is the dedicated splunk-provision init image injected into
 # Splunk pods (see injectSplunkProvision in pkg/splunk/enterprise/configuration.go).
@@ -137,6 +153,11 @@ generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and
 fmt: ## Run go fmt against code.
 	go fmt ./...
 
+.PHONY: mod-verify
+mod-verify: ## Verify downloaded modules and check go.mod/go.sum are tidy without rewriting them.
+	go mod tidy -diff
+	go mod verify
+
 scheck: ## Run static check against code
 	go install honnef.co/go/tools/cmd/staticcheck@2022.1
 	staticcheck ./...
@@ -144,11 +165,23 @@ scheck: ## Run static check against code
 vet: setup/ginkgo	 ## Run go vet against code.
 	go vet ./...
 
-UNIT_TEST_PACKAGES ?= ./pkg/... ./internal/controller/...
+UNIT_TEST_PACKAGES ?= ./pkg/... ./internal/controller/... ./test/postgrescontrollers/helpers
 
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	REPORT_FILE="$${UNIT_TEST_REPORT_FILE:-unit_test.xml}"; \
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use ${ENVTEST_K8S_VERSION} --bin-dir $(LOCALBIN) -p path)" ginkgo --junit-report=$$REPORT_FILE --output-dir=`pwd` -vv --trace --keep-going --timeout=$${TEST_TIMEOUT:-170m} --cover --covermode=count --coverprofile=coverage.out $(UNIT_TEST_PACKAGES)
+
+.PHONY: test-testenv
+test-testenv: setup/ginkgo ## Run Ginkgo tests for shared integration-test helpers without changing production coverage.
+	"$(GOBIN)/ginkgo" -v --trace ./test/testenv
+
+.PHONY: test-noah-framework
+test-noah-framework: setup/ginkgo ## Discover the attached Noah Ginkgo suite without requiring a cluster.
+	"$(GOBIN)/ginkgo" --dry-run -v --trace ./test/noah
+
+.PHONY: test-scs-sanity
+test-scs-sanity: ## Run cluster-free SCS sanity unit tests, skipping the live-cluster Ginkgo entry point.
+	KUBECONFIG=/dev/null go test -skip '^TestSCSSanity$$' ./test/scs_sanity/
 
 
 ##@ Documentation
@@ -165,12 +198,28 @@ docs-preview: ## Preview documentation locally with Jekyll (requires Ruby and bu
 HELM_OPERATOR_CHART = helm-chart/splunk-operator
 HELM_UF_CHART = helm-chart/splunk-universalforwarder
 HELM_ENTERPRISE_CHART = helm-chart/splunk-enterprise
+POSTGRES_RELEASE_MANIFEST ?= docs/postgresql/releases/postgresok-2026-11-06/release-manifest.json
+
+.PHONY: helm-dependencies
+helm-dependencies: ## Build and verify locked operator chart dependencies
+	@set -e; helm_repo_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$helm_repo_dir"' EXIT; \
+	export HELM_REPOSITORY_CONFIG="$$helm_repo_dir/repositories.yaml" HELM_REPOSITORY_CACHE="$$helm_repo_dir/cache"; \
+	helm repo add jetstack https://charts.jetstack.io; \
+	helm dependency build "$(HELM_OPERATOR_CHART)" --skip-refresh; \
+	jq -er --arg charts "$(abspath $(HELM_OPERATOR_CHART))/charts" \
+	  '.artifacts[] | select(.kind == "chart") | "\(.package_sha256)  \($$charts)/\(.public.reference | split("/")[-1] | split(":")[0])-\(.version).tgz"' \
+	  "$(POSTGRES_RELEASE_MANIFEST)" > "$$helm_repo_dir/checksums"; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+	  sha256sum -c "$$helm_repo_dir/checksums"; \
+	else \
+	  shasum -a 256 -c "$$helm_repo_dir/checksums"; \
+	fi
 
 .PHONY: helm-lint
-helm-lint: ## Lint Helm charts
-	helm repo add jetstack https://charts.jetstack.io --force-update
-	helm dependency build $(HELM_OPERATOR_CHART)
+helm-lint: helm-dependencies ## Lint Helm charts
 	helm lint $(HELM_OPERATOR_CHART)
+	helm lint $(HELM_OPERATOR_CHART) --strict -f $(HELM_OPERATOR_CHART)/tests/fixtures/shared-services.yaml
 	helm lint $(HELM_UF_CHART) --set splunkConfig.forwardServer=indexer:9997 --set splunkConfig.password=Test1234! --set splunkConfig.splunkGeneralTerms=$(SPLUNK_GENERAL_TERMS)
 	@mkdir -p $(HELM_ENTERPRISE_CHART)/charts
 	@rm -f $(HELM_ENTERPRISE_CHART)/charts/splunk-operator-*.tgz $(HELM_ENTERPRISE_CHART)/charts/splunk-universalforwarder-*.tgz
@@ -179,12 +228,17 @@ helm-lint: ## Lint Helm charts
 	helm lint $(HELM_ENTERPRISE_CHART)
 
 .PHONY: helm-test
-helm-test: setup/helm-unittest ## Run Helm chart unit tests
+helm-test: setup/helm-unittest helm-dependencies ## Run Helm chart unit tests
 	helm unittest $(HELM_OPERATOR_CHART)
 	helm unittest $(HELM_UF_CHART)
 
 .PHONY: helm-check
 helm-check: helm-lint helm-test ## Run Helm lint and unit tests
+
+.PHONY: helm-kvservice-readiness-test
+helm-kvservice-readiness-test: ## Execute the readiness hook on an explicitly selected fresh kind cluster
+	@test -n "$(HELM_KVS_READINESS_CONTEXT)" || (echo "Set HELM_KVS_READINESS_CONTEXT to the authorized fresh kind context"; exit 1)
+	python3 helm-chart/tests/kvservice-readiness.py --context "$(HELM_KVS_READINESS_CONTEXT)" --wait-strategy "$(HELM_KVS_READINESS_WAIT_STRATEGY)"
 
 .PHONY: helm-lint-uf
 helm-lint-uf: ## Lint the UF Helm chart
@@ -203,7 +257,7 @@ build: setup/ginkgo manifests generate fmt vet ## Build manager binary.
 	GOFIPS140=v1.0.0 go build -o bin/manager cmd/main.go
 
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	POD_NAMESPACE=${POD_NAMESPACE} FEATURE_GATES=${FEATURE_GATES} go run ./cmd/main.go
 
 docker-push: ## Push docker image with the manager.
 	docker push ${IMG}
@@ -214,7 +268,7 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/amd64,linux/arm64
 
 docker-build: #test ## Build docker image with the manager.
-	docker build -t ${IMG} .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) --build-arg GOFIPS140=${GOFIPS140} -t ${IMG} .
 
 docker-buildx:
 	@if [ -z "${IMG}" ]; then \
@@ -245,6 +299,8 @@ docker-buildx:
 	    fi; \
 	    docker buildx build --push \
 	        --platform="${PLATFORMS}" \
+	        --build-arg GO_VERSION=$(GO_VERSION) \
+	        --build-arg GOFIPS140=${GOFIPS140} \
 	        $$BASE_IMAGE_ARG \
 	        $$BASE_IMAGE_VERSION_ARG \
 	        $$BUILDER_IMAGE_ARG \
@@ -294,12 +350,13 @@ setup/helm:
 	@if [ ! -x "${CI_BIN_DIR}/helm" ]; then \
 		set -e; \
 		normalized_version="v$${HELM_VERSION#v}"; \
-		tmp_archive="/tmp/helm-$${normalized_version}-linux-amd64.tar.gz"; \
-		curl -fsSL -o "$$tmp_archive" "https://get.helm.sh/helm-$${normalized_version}-linux-amd64.tar.gz"; \
-		tar -xzf "$$tmp_archive" -C /tmp linux-amd64/helm; \
-		mv /tmp/linux-amd64/helm "${CI_BIN_DIR}/helm"; \
+		platform="$(shell go env GOHOSTOS)-$(shell go env GOHOSTARCH)"; \
+		tmp_archive="/tmp/helm-$${normalized_version}-$${platform}.tar.gz"; \
+		curl -fsSL -o "$$tmp_archive" "https://get.helm.sh/helm-$${normalized_version}-$${platform}.tar.gz"; \
+		tar -xzf "$$tmp_archive" -C /tmp "$${platform}/helm"; \
+		mv "/tmp/$${platform}/helm" "${CI_BIN_DIR}/helm"; \
 		chmod +x "${CI_BIN_DIR}/helm"; \
-		rm -rf /tmp/linux-amd64 "$$tmp_archive"; \
+		rm -rf "/tmp/$${platform}" "$$tmp_archive"; \
 	fi
 
 .PHONY: setup/kuttl
@@ -356,9 +413,10 @@ $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
 
 ## Tool Versions
+GO_VERSION ?= $(shell awk -F= '$$1 == "GO_VERSION" { print $$2; exit }' .env)
 KUSTOMIZE_VERSION ?= v5.4.3
 CONTROLLER_TOOLS_VERSION ?= v0.18.0
-GOLANGCI_LINT_VERSION ?= v2.1.0
+GOLANGCI_LINT_VERSION ?= v2.14.0
 GOSEC_VERSION ?= v2.22.4
 GOVULNCHECK_VERSION ?= v1.1.4
 HELM_UNITTEST_VERSION ?= v1.0.3
@@ -383,14 +441,58 @@ setup-envtest: envtest ## Set up ENVTEST binaries for the correct version
 	@$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path || { \
 	  echo "Error setting up envtest"; exit 1; }
 
+.PHONY: verify-go-version
+verify-go-version: ## Verify the active Go toolchain and repository pins match .env
+	@set -eu; \
+	expected=$$(awk -F= '$$1 == "GO_VERSION" { print $$2; exit }' .env); \
+	if [ -z "$$expected" ]; then echo "ERROR: .env must define GO_VERSION" >&2; exit 1; fi; \
+	check_version() { \
+		name=$$1; actual=$$2; \
+		if [ "$$actual" != "$$expected" ]; then \
+			echo "ERROR: $$name is '$$actual'; expected '$$expected' from .env" >&2; exit 1; \
+		fi; \
+	}; \
+	check_version "Make GO_VERSION" "$(GO_VERSION)"; \
+	module_version=$$(awk '$$1 == "go" { print $$2; exit }' go.mod); \
+	check_version "go.mod Go directive" "$$module_version"; \
+	documented_version=$$(awk -F'|' '/^\| \[Go\]/ { gsub(/[[:space:]]/, "", $$3); print $$3; exit }' docs/develop/DevelopmentSetup.md); \
+	check_version "DevelopmentSetup Go version" "$$documented_version"; \
+	for dockerfile in Dockerfile Dockerfile.distroless; do \
+		image_version=$$(awk '$$1 == "ARG" && $$2 ~ /^GO_VERSION=/ { sub(/^GO_VERSION=/, "", $$2); print $$2; exit }' "$$dockerfile"); \
+		check_version "$$dockerfile GO_VERSION" "$$image_version"; \
+		builder_image=$$(awk '$$1 == "ARG" && $$2 ~ /^BUILDER_IMAGE=/ { sub(/^BUILDER_IMAGE=/, "", $$2); print $$2; exit }' "$$dockerfile"); \
+		if [ "$$builder_image" != 'golang:$${GO_VERSION}' ]; then \
+			echo "ERROR: $$dockerfile default builder image is '$$builder_image'; expected 'golang:$${GO_VERSION}'" >&2; exit 1; \
+		fi; \
+	done; \
+	actual=$$(go env GOVERSION | sed 's/^go//'); \
+	check_version "active Go toolchain" "$$actual"; \
+	echo "Go toolchain verified: $$expected"
+
+.PHONY: setup
+setup: verify-go-version ## Prepare the local Go development environment
+	go mod download
+	$(MAKE) controller-gen kustomize setup/ginkgo
+
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
-golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+GOLANGCI_LINT_BUILD = $(GOLANGCI_LINT)-$(GOLANGCI_LINT_VERSION)-go$(GO_VERSION)
+.PHONY: golangci-lint
+golangci-lint: $(GOLANGCI_LINT_BUILD) ## Download golangci-lint locally if necessary.
+	ln -sf $(GOLANGCI_LINT_BUILD) $(GOLANGCI_LINT)
+$(GOLANGCI_LINT_BUILD): $(LOCALBIN)
+	@test -s $(GOLANGCI_LINT_BUILD) || { \
+		mkdir -p $(LOCALBIN)/golangci-lint-bin; \
+		GOTOOLCHAIN=go$(GO_VERSION) GOBIN=$(LOCALBIN)/golangci-lint-bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION); \
+		mv $(LOCALBIN)/golangci-lint-bin/golangci-lint $(GOLANGCI_LINT_BUILD); \
+	}
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
 	$(GOLANGCI_LINT) run
+
+.PHONY: lint-naming
+lint-naming: golangci-lint ## Run naming-only golangci-lint checks
+	$(GOLANGCI_LINT) run --config .golangci.naming.yml
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
@@ -518,15 +620,15 @@ int-test:
 # ---------------------------------------------------------------------------
 
 .PHONY: test-unit
-test-unit: ## Run unit tests only (./pkg/splunk/...). No cluster required.
-	go test ./pkg/splunk/... -count=1
+test-unit: ## Run Splunk package and PostgreSQL helper unit tests. No cluster required.
+	go test ./pkg/splunk/... ./test/postgrescontrollers/helpers -count=1
 
 .PHONY: test-integration
 test-integration: manifests generate fmt vet setup-envtest ## Run all controller envtest specs, including Postgres controllers.
 	REPORT_FILE="$${UNIT_TEST_REPORT_FILE:-integration_test.xml}"; \
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use ${ENVTEST_K8S_VERSION} --bin-dir $(LOCALBIN) -p path)" \
 	  ginkgo --junit-report=$$REPORT_FILE --output-dir=`pwd` -vv --trace --keep-going \
-	  --timeout=$${TEST_TIMEOUT:-30m} ./internal/controller/enterprise
+	  --timeout=$${TEST_TIMEOUT:-30m} ./internal/controller/enterprise ./internal/controller/platform
 
 .PHONY: test-smoke
 test-smoke: ## Run in-cluster smoke tests (label=tier:e2e-pr && feature:basic). Requires deployed operator.
@@ -548,9 +650,7 @@ test-shc-detention: setup/ginkgo ## Run SHC detention timeout e2e tests. Require
 	  -splunk-upgrade-image=$(SPLUNK_UPGRADE_IMG)
 
 .PHONY: helm-package
-helm-package:
-	@helm repo add jetstack https://charts.jetstack.io --force-update
-	@helm dependency build helm-chart/splunk-operator
+helm-package: helm-dependencies
 	@mkdir -p helm-chart/splunk-enterprise/charts
 	@rm -f helm-chart/splunk-enterprise/charts/splunk-operator-*.tgz
 	@helm package helm-chart/splunk-operator --destination .
@@ -565,7 +665,13 @@ helm-kuttl-test:
 		echo "Error: KUTTL_CONFIG is required"; \
 		exit 1; \
 	fi
-	@kubectl kuttl test --config "${KUTTL_CONFIG}" --report xml
+	@POSTGRES_RELEASE_MANIFEST="$(abspath $(POSTGRES_RELEASE_MANIFEST))" kubectl kuttl test --config "${KUTTL_CONFIG}" --report xml
+
+.PHONY: helm-shared-postgresql-test
+helm-shared-postgresql-test:
+	@POSTGRES_RELEASE_MANIFEST="$(abspath $(POSTGRES_RELEASE_MANIFEST))" \
+		KUTTL_CONFIG="kuttl/kuttl-test-helm-shared-postgresql.yaml" \
+		bash kuttl/tests/helm-shared-postgresql/run.sh
 
 lang:
 	@echo Running bias language linter
@@ -632,7 +738,7 @@ generate-artifacts: generate-artifacts-namespace generate-artifacts-cluster gene
 
 #############################
 
-GO_DOWNLOAD_URL=https://go.dev/dl/go1.17.7.darwin-amd64.pkg
+GO_DOWNLOAD_URL=https://go.dev/dl/go$(GO_VERSION).darwin-$(shell uname -m | sed 's/x86_64/amd64/').pkg
 export OPERATOR_SDK_DL_URL=https://github.com/operator-framework/operator-sdk/releases/download/v1.17.0
 OPERATOR_SDK_DOWNLOAD_URL=curl -LO ${OPERATOR_SDK_DL_URL}/operator-sdk_${OS}_${ARCH}
 MINIKUBE_DOWNLOAD_URL=https://storage.googleapis.com/minikube/releases/latest/minikube-${OS}-${ARCH}
@@ -641,7 +747,7 @@ KUBECTL_DOWNLOAD_URL="https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/r
 .PHONY: setup/devsetup
 setup/devsetup:
 	@echo Installing go
-	@curl -Lo go.tar.gz ${GO_DOWNLOAD_URL} && tar -C /usr/local -xvzf  go.tar.gz
+	@curl -fsSLo go.pkg ${GO_DOWNLOAD_URL} && sudo installer -pkg go.pkg -target / && rm -f go.pkg
 	@curl -Lo kubectl ${KUBECTL_DOWNLOAD_URL} && chmod +x kubectl && sudo mv kubectl /usr/local/bin/
 	@echo Installing Kubectl
 	@curl -Lo kubectl ${KUBECTL_DOWNLOAD_URL} && chmod +x kubectl && sudo mv kubectl /usr/local/bin/
@@ -682,3 +788,5 @@ build-installer: manifests generate kustomize
 	mkdir -p dist
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default > dist/install.yaml
+
+include tools/noah-local-dev/noah.mk

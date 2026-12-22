@@ -19,13 +19,10 @@ package controller
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
-	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.uber.org/zap/zapcore"
@@ -41,6 +38,7 @@ import (
 
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -48,14 +46,6 @@ var cfg *rest.Config
 var k8sClient client.Client
 var testEnv *envtest.Environment
 var k8sManager ctrl.Manager
-
-func resolveCNPGModuleDir() string {
-	cmd := exec.Command("go", "list", "-f", "{{.Dir}}", "-m", "github.com/cloudnative-pg/cloudnative-pg")
-	output, err := cmd.Output()
-	Expect(err).NotTo(HaveOccurred())
-
-	return strings.TrimSpace(string(output))
-}
 
 func TestAPIs(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -72,14 +62,9 @@ var _ = BeforeSuite(func(ctx context.Context) {
 
 	By("bootstrapping test environment")
 
-	cnpgModuleDir := resolveCNPGModuleDir()
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "..", "config", "crd", "bases"),
-			filepath.Join(cnpgModuleDir, "config", "crd", "bases"),
-			// Minimal barman-cloud ObjectStore CRD; the plugin's real CRD is not
-			// vendored, so the object-storage backup specs register a trimmed copy.
-			filepath.Join("testdata"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}
@@ -94,7 +79,7 @@ var _ = BeforeSuite(func(ctx context.Context) {
 	err = enterpriseApi.AddToScheme(clientgoscheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
-	err = cnpgv1.AddToScheme(clientgoscheme.Scheme)
+	err = platformApi.AddToScheme(clientgoscheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
 	err = enterpriseApiV3.AddToScheme(clientgoscheme.Scheme)

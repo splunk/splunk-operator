@@ -39,7 +39,7 @@ const (
 // Add custom validation using kubebuilder tags: https://book-v1.book.kubebuilder.io/beyond_basics/generating_crd.html
 // see also https://book.kubebuilder.io/reference/markers/crd.html
 
-//CAUTION: Do not change json field tags, otherwise the configuration will not be backward compatible with the existing CRs
+// CAUTION: Do not change json field tags, otherwise the configuration will not be backward compatible with the existing CRs
 
 // AppRepoState represent the App state on remote store
 type AppRepoState uint8
@@ -80,7 +80,7 @@ const (
 	DeployStatusPending AppDeploymentStatus = iota + 1
 
 	// App update on the Pod is in progress
-	//ToDo: Mostly transient state for Phase-2, more of Phase-3 status
+	// ToDo: Mostly transient state for Phase-2, more of Phase-3 status
 	DeployStatusInProgress
 
 	// App is update is complete on the Pod
@@ -104,6 +104,14 @@ type Spec struct {
 	// Name of Scheduler to use for pod placement (defaults to “default-scheduler”)
 	// +optional
 	SchedulerName string `json:"schedulerName,omitempty"`
+
+	// RuntimeClassName refers to a RuntimeClass object in the node.k8s.io group, which is
+	// used to run the pods created for this resource. If no RuntimeClass resource matches the
+	// named class, the pods will not run. If left unset, the cluster's default runtime handler
+	// is used.
+	// More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
+	// +optional
+	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 
 	// Kubernetes Affinity rules that control how pods are assigned to particular nodes.
 	Affinity corev1.Affinity `json:"affinity"`
@@ -176,6 +184,13 @@ const (
 
 	// ConditionRestarting indicates a rolling restart of pods is in progress, gated by PDB
 	ConditionRestarting ConditionType = "Restarting"
+
+	// ConditionNoahPeersReady indicates that every expected peer for a workload is up in Noah.
+	ConditionNoahPeersReady ConditionType = "NoahPeersReady"
+
+	// ConditionNoahDependencyResolved indicates whether the referenced NoahCluster and its
+	// authentication Secret were both found and usable.
+	ConditionNoahDependencyResolved ConditionType = "NoahDependencyResolved"
 )
 
 // ConditionReason represents the reason for a condition's status
@@ -213,6 +228,30 @@ const (
 	ReasonRollingRestartComplete   ConditionReason = "RollingRestartComplete"
 	ReasonRestartBlockedByPDB      ConditionReason = "RestartBlockedByPDB"
 	ReasonRestartCheckIncomplete   ConditionReason = "RestartCheckIncomplete"
+
+	// NoahDependencyResolved reasons
+	ReasonNoahDependencyResolved   ConditionReason = "NoahDependencyResolved"
+	ReasonNoahDependencyMissing    ConditionReason = "NoahDependencyMissing"
+	ReasonNoahConfigurationInvalid ConditionReason = "NoahConfigurationInvalid"
+	ReasonNoahDependencyUnknown    ConditionReason = "NoahDependencyUnknown"
+
+	// NoahPeersReady reasons
+	ReasonNoahPeersReady            ConditionReason = "NoahPeersReady"
+	ReasonNoahPeersNotReady         ConditionReason = "NoahPeersNotReady"
+	ReasonNoahPeerObservationFailed ConditionReason = "NoahPeerObservationFailed"
+	ReasonNoahOperationFailed       ConditionReason = "NoahOperationFailed"
+	ReasonNoahCacheWarmTimeout      ConditionReason = "NoahCacheWarmTimeout"
+
+	// Ready=False causes specific to SearchHeadCluster, promoted onto the
+	// generic Ready reason above when applicable (see
+	// pkg/splunk/reconcile/searchheadcluster's refineReadyReason)
+	ReasonNoCaptainElected  ConditionReason = "NoCaptainElected"
+	ReasonBelowMinimumPeers ConditionReason = "BelowMinimumPeers"
+	ReasonDeployerNotReady  ConditionReason = "DeployerNotReady"
+
+	// Progressing=True cause specific to SearchHeadCluster: a member has an
+	// in-flight lifecycle operation (Detaining/Draining/Recycling/Removing).
+	ReasonMemberOperationInProgress ConditionReason = "MemberOperationInProgress"
 )
 
 // Probe defines set of configurable values for Startup, Readiness, and Liveness probes
@@ -233,9 +272,54 @@ type Probe struct {
 	FailureThreshold int32 `json:"failureThreshold,omitempty"`
 }
 
+// CommonWorkloadSpec defines workload settings shared by KVService and Splunk Enterprise CRD types.
+type CommonWorkloadSpec struct {
+	Spec `json:",inline"`
+
+	// List of one or more Kubernetes volumes. These will be mounted in all pod containers as as /mnt/<name>
+	// +optional
+	Volumes []corev1.Volume `json:"volumes,omitempty"`
+
+	// ServiceAccount is the service account used by the pods deployed by the CRD.
+	// If not specified uses the default serviceAccount for the namespace as per
+	// https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#use-the-default-service-account-to-access-the-api-server
+	// +optional
+	ServiceAccount string `json:"serviceAccount,omitempty"`
+
+	// ExtraEnv refers to extra environment variables to be passed to the Splunk instance containers
+	// WARNING: Setting environment variables used by Splunk or Ansible will affect Splunk installation and operation
+	// +optional
+	ExtraEnv []corev1.EnvVar `json:"extraEnv,omitempty"`
+
+	// Sets imagePullSecrets if image is being pulled from a private registry.
+	// See https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// ReadinessInitialDelaySeconds defines initialDelaySeconds(See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-readiness-probes) for Readiness probe
+	// Note: If needed, Operator overrides with a higher value
+	// +kubebuilder:validation:Minimum=0
+	ReadinessInitialDelaySeconds int32 `json:"readinessInitialDelaySeconds"`
+
+	// LivenessInitialDelaySeconds defines initialDelaySeconds(See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command) for the Liveness probe
+	// Note: If needed, Operator overrides with a higher value
+	// +kubebuilder:validation:Minimum=0
+	LivenessInitialDelaySeconds int32 `json:"livenessInitialDelaySeconds"`
+
+	// Certs lists TLS certificates to mount into Splunk pods.
+	// Each entry references a Kubernetes Secret containing tls.crt and tls.key.
+	// When role is set, the cert is mounted at the fixed platform path
+	// /mnt/tls/splunk-<role>-tls-cert/. When role is unset, the cert is mounted
+	// as-is at /mnt/tls/<secretRef.name>/. At most one entry per role is allowed.
+	// +kubebuilder:validation:MaxItems=10
+	// +kubebuilder:validation:XValidation:rule="self.filter(c, has(c.role) && c.role == 'server').size() <= 1 && self.filter(c, has(c.role) && c.role == 'input').size() <= 1",message="at most one entry per role is allowed"
+	// +optional
+	Certs []CertSpec `json:"certs,omitempty"`
+}
+
 // CommonSplunkSpec defines the desired state of parameters that are common across all Splunk Enterprise CRD types
 type CommonSplunkSpec struct {
-	Spec `json:",inline"`
+	CommonWorkloadSpec `json:",inline"`
 
 	// Storage configuration for /opt/splunk/etc volume
 	// +optional
@@ -244,10 +328,6 @@ type CommonSplunkSpec struct {
 	// Storage configuration for /opt/splunk/var volume
 	// +optional
 	VarVolumeStorageConfig StorageClassSpec `json:"varVolumeStorageConfig,omitempty"`
-
-	// List of one or more Kubernetes volumes. These will be mounted in all pod containers as as /mnt/<name>
-	// +optional
-	Volumes []corev1.Volume `json:"volumes,omitempty"`
 
 	// Inline map of default.yml overrides used to initialize the environment
 	Defaults string `json:"defaults"`
@@ -284,27 +364,6 @@ type CommonSplunkSpec struct {
 	// Mock to differentiate between UTs and actual reconcile
 	Mock bool `json:"Mock"`
 
-	// ServiceAccount is the service account used by the pods deployed by the CRD.
-	// If not specified uses the default serviceAccount for the namespace as per
-	// https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#use-the-default-service-account-to-access-the-api-server
-	// +optional
-	ServiceAccount string `json:"serviceAccount,omitempty"`
-
-	// ExtraEnv refers to extra environment variables to be passed to the Splunk instance containers
-	// WARNING: Setting environment variables used by Splunk or Ansible will affect Splunk installation and operation
-	// +optional
-	ExtraEnv []corev1.EnvVar `json:"extraEnv,omitempty"`
-
-	// ReadinessInitialDelaySeconds defines initialDelaySeconds(See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-readiness-probes) for Readiness probe
-	// Note: If needed, Operator overrides with a higher value
-	// +kubebuilder:validation:Minimum=0
-	ReadinessInitialDelaySeconds int32 `json:"readinessInitialDelaySeconds"`
-
-	// LivenessInitialDelaySeconds defines initialDelaySeconds(See https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command) for the Liveness probe
-	// Note: If needed, Operator overrides with a higher value
-	// +kubebuilder:validation:Minimum=0
-	LivenessInitialDelaySeconds int32 `json:"livenessInitialDelaySeconds"`
-
 	// LivenessProbe as defined in https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command
 	// +optional
 	// +kubebuilder:default:={"initialDelaySeconds":30,"timeoutSeconds":30,"periodSeconds":30,"failureThreshold":3}
@@ -319,26 +378,34 @@ type CommonSplunkSpec struct {
 	// +optional
 	// +kubebuilder:default:={"initialDelaySeconds":40,"timeoutSeconds":30,"periodSeconds":30,"failureThreshold":12}
 	StartupProbe *Probe `json:"startupProbe,omitempty"`
+}
 
-	// Sets imagePullSecrets if image is being pulled from a private registry.
-	// See https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
-	// +optional
-	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+// SplunkUser declares a Splunk user whose password is read from a Secret in
+// the same namespace as the custom resource.
+// +kubebuilder:validation:XValidation:rule="self.name != 'admin'",message="name must not be admin"
+type SplunkUser struct {
+	// Name is the Splunk username. Splunk usernames are case-insensitive, so only lowercase names are accepted.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[a-z0-9_-]+$`
+	Name string `json:"name"`
 
-	// Certs lists TLS certificates to mount into Splunk pods.
-	// Each entry references a Kubernetes Secret containing tls.crt and tls.key.
-	// When role is set, the cert is mounted at the fixed platform path
-	// /mnt/tls/splunk-<role>-tls-cert/. When role is unset, the cert is mounted
-	// as-is at /mnt/tls/<secretRef.name>/. At most one entry per role is allowed.
-	// +kubebuilder:validation:MaxItems=10
-	// +kubebuilder:validation:XValidation:rule="self.filter(c, has(c.role) && c.role == 'server').size() <= 1 && self.filter(c, has(c.role) && c.role == 'input').size() <= 1",message="at most one entry per role is allowed"
-	// +optional
-	Certs []CertSpec `json:"certs,omitempty"`
+	// Roles assigned to the user. They must already exist in Splunk.
+	// +kubebuilder:validation:Required
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	Roles []string `json:"roles"`
+
+	// PasswordSecretRef names a Secret, in the same namespace, whose
+	// "password" key holds the user's password.
+	// +kubebuilder:validation:Required
+	PasswordSecretRef corev1.LocalObjectReference `json:"passwordSecretRef"`
 }
 
 // StorageClassSpec defines storage class configuration
-// +kubebuilder:validation:XValidation:rule="!(size(self.storageClassName) > 0 && self.ephemeralStorage == true)",message="storageClassName and ephemeralStorage are mutually exclusive"
-// +kubebuilder:validation:XValidation:rule="!(size(self.storageCapacity) > 0 && self.ephemeralStorage == true)",message="storageCapacity and ephemeralStorage are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!(has(self.storageClassName) && size(self.storageClassName) > 0 && self.ephemeralStorage == true)",message="storageClassName and ephemeralStorage are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!(has(self.storageCapacity) && size(self.storageCapacity) > 0 && self.ephemeralStorage == true)",message="storageCapacity and ephemeralStorage are mutually exclusive"
 type StorageClassSpec struct {
 	// Name of StorageClass to use for persistent volume claims
 	// +optional
@@ -408,7 +475,7 @@ type IndexConfDefaultsSpec struct {
 }
 
 // VolumeSpec defines remote volume config
-// +kubebuilder:validation:XValidation:rule="self.provider != 'aws' || size(self.region) > 0",message="region is required when provider is aws"
+// +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'aws' || (has(self.region) && size(self.region) > 0)",message="region is required when provider is aws"
 type VolumeSpec struct {
 	// Remote volume name
 	// +kubebuilder:validation:Required
@@ -466,7 +533,6 @@ type IndexSpec struct {
 
 // IndexAndGlobalCommonSpec defines configurations that can be configured at index level or at global level
 type IndexAndGlobalCommonSpec struct {
-
 	// Remote Volume name
 	// +optional
 	VolName string `json:"volumeName,omitempty"`

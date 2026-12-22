@@ -47,21 +47,32 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
+# FIPS validation jobs enable the operator's Go FIPS 140-3 runtime module. The
+# image always links the module (built with GOFIPS140=v1.0.0) but defaults to
+# off; this turns it on for the rollout the readiness gate below waits on.
+if [ "${JOB_OPERATOR_FIPS:-}" = "true" ]; then
+  echo "Enabling Go FIPS 140-3 runtime mode on the operator (GODEBUG=fips140=on)..."
+  # Fail loudly: a silently-ignored patch would let the job pass readiness checks
+  # against an unchanged Deployment and report FIPS validation while running fips140=off.
+  if ! kubectl set env deployment/splunk-operator-controller-manager -n splunk-operator GODEBUG=fips140=on; then
+    echo "Unable to enable FIPS mode (GODEBUG=fips140=on) on the operator. Exiting..."
+    exit 1
+  fi
+fi
+
 echo "Dumping operator config here..."
 kubectl describe deployment splunk-operator-controller-manager -n splunk-operator
 
 
 if [  "${CLUSTER_WIDE}" == "true" ]; then
   echo "wait for operator pod to be ready..."
-  # sleep before checking for deployment, in slow clusters deployment call may not even started
-  # in those cases, kubectl will fail with error:  no matching resources found
-  sleep 2
-  kubectl wait --for=condition=ready pod -l control-plane=controller-manager --timeout=600s -n splunk-operator
-  if [ $? -ne 0 ]; then
+  # kubectl wait ignores --timeout when the selector matches zero pods, so gate on the Deployment first.
+  if ! kubectl rollout status deployment/splunk-operator-controller-manager -n splunk-operator --timeout=600s ||
+    ! kubectl wait --for=condition=ready pod -l control-plane=controller-manager --timeout=600s -n splunk-operator; then
     echo "kubectl get pods -n kube-system ---"
     kubectl get pods -n kube-system
-    echo "kubectl get deployement ebs-csi-controller -n kube-system ---"
-    kubectl get deployement ebs-csi-controller -n kube-system
+    echo "kubectl get deployment ebs-csi-controller -n kube-system ---"
+    kubectl get deployment ebs-csi-controller -n kube-system
     echo "kubectl describe pvc -n splunk-operator ---"
     kubectl describe pvc -n splunk-operator
     echo "kubectl describe pv ---"

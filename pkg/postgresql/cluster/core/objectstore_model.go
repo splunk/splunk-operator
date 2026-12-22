@@ -20,8 +20,8 @@ import (
 	"errors"
 	"fmt"
 
-	enterprisev4 "github.com/splunk/splunk-operator/api/enterprise/v4"
-	pgcConstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
+	platformv1alpha1 "github.com/splunk/splunk-operator/api/platform/v1alpha1"
+	pgcconstants "github.com/splunk/splunk-operator/pkg/postgresql/cluster/core/types/constants"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,11 +49,12 @@ type objectStoreModel struct {
 	scheme       *runtime.Scheme
 	events       eventEmitter
 	updateStatus healthStatusUpdater
-	cluster      *enterprisev4.PostgresCluster
+	cluster      *platformv1alpha1.PostgresCluster
 	mergedConfig *MergedConfig
+	contracts    *reconcileContracts
 }
 
-func newObjectStoreModel(c client.Client, scheme *runtime.Scheme, events eventEmitter, updateStatus healthStatusUpdater, cluster *enterprisev4.PostgresCluster, mergedConfig *MergedConfig) *objectStoreModel {
+func newObjectStoreModel(c client.Client, scheme *runtime.Scheme, events eventEmitter, updateStatus healthStatusUpdater, cluster *platformv1alpha1.PostgresCluster, mergedConfig *MergedConfig, contracts *reconcileContracts) *objectStoreModel {
 	return &objectStoreModel{
 		client:       c,
 		scheme:       scheme,
@@ -61,13 +62,21 @@ func newObjectStoreModel(c client.Client, scheme *runtime.Scheme, events eventEm
 		updateStatus: updateStatus,
 		cluster:      cluster,
 		mergedConfig: mergedConfig,
+		contracts:    contracts,
 	}
 }
 
-func (o *objectStoreModel) Name() string            { return pgcConstants.ComponentObjectStore }
-func (o *objectStoreModel) Requires() []contractKey { return nil }
+func (o *objectStoreModel) Name() string { return pgcconstants.ComponentObjectStore }
+func (o *objectStoreModel) Requires() []contractKey {
+	return []contractKey{contractAuthority, contractEnvironmentNamer}
+}
 func (o *objectStoreModel) Provides() []contractKey { return nil }
-func (o *objectStoreModel) CheckContracts() error   { return nil }
+func (o *objectStoreModel) CheckContracts() error {
+	if !checkContractsFromRequirements(o.Requires(), o.contracts) {
+		return errContractsNotReady
+	}
+	return nil
+}
 
 func (o *objectStoreModel) Reconcile(ctx context.Context) error {
 	cfg := managedObjectStoreCfg(o.mergedConfig)
@@ -102,8 +111,8 @@ func (o *objectStoreModel) computeHealth(reconcileErr error) (componentHealth, e
 	return newReadyHealth(objectStoreReady, reasonObjectStoreConfigured, "ObjectStore is configured"), nil
 }
 
-func (o *objectStoreModel) createOrUpdateObjectStore(ctx context.Context, cfg *enterprisev4.CNPGBarmanObjectStoreConfig) error {
-	name := objectStoreName(o.cluster.Name)
+func (o *objectStoreModel) createOrUpdateObjectStore(ctx context.Context, cfg *platformv1alpha1.CNPGBarmanObjectStoreConfig) error {
+	name := objectStoreName(o.contracts.EnvironmentNamer.AuthoritativeEnvironmentName(o.cluster.Name, o.contracts.Authority))
 	desired := o.buildObjectStore(name, cfg)
 
 	if err := ctrl.SetControllerReference(o.cluster, desired, o.scheme); err != nil {
@@ -144,7 +153,16 @@ func (o *objectStoreModel) createOrUpdateObjectStore(ctx context.Context, cfg *e
 }
 
 func (o *objectStoreModel) deleteObjectStore(ctx context.Context) error {
-	name := objectStoreName(o.cluster.Name)
+	for _, environmentName := range o.contracts.EnvironmentNamer.ManagedEnvironmentNames(o.contracts.Authority) {
+		if err := o.deleteObjectStoreForEnvironment(ctx, environmentName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *objectStoreModel) deleteObjectStoreForEnvironment(ctx context.Context, environmentName string) error {
+	name := objectStoreName(environmentName)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(ObjectStoreGVK)
 	err := o.client.Get(ctx, types.NamespacedName{Name: name, Namespace: o.cluster.Namespace}, obj)
@@ -173,21 +191,26 @@ func (o *objectStoreModel) deleteObjectStore(ctx context.Context) error {
 // structs. If that CRD schema changes (field renames/restructures), these keys
 // must be updated in lockstep — a mismatch produces an ObjectStore the plugin
 // rejects rather than a compile error. See ObjectStoreGVK for the pinned version.
-func (o *objectStoreModel) buildObjectStore(name string, cfg *enterprisev4.CNPGBarmanObjectStoreConfig) *unstructured.Unstructured {
+func (o *objectStoreModel) buildObjectStore(name string, cfg *platformv1alpha1.CNPGBarmanObjectStoreConfig) *unstructured.Unstructured {
+	return BuildObjectStore(name, o.cluster.Namespace, cfg)
+}
+
+// BuildObjectStore builds the class-configured ObjectStore for an environment.
+func BuildObjectStore(name, namespace string, cfg *platformv1alpha1.CNPGBarmanObjectStoreConfig) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(ObjectStoreGVK)
 	obj.SetName(name)
-	obj.SetNamespace(o.cluster.Namespace)
+	obj.SetNamespace(namespace)
 
-	spec := map[string]interface{}{
-		"configuration": map[string]interface{}{
+	spec := map[string]any{
+		"configuration": map[string]any{
 			"destinationPath": cfg.DestinationPath,
-			"s3Credentials": map[string]interface{}{
-				"accessKeyId": map[string]interface{}{
-					"name": cfg.S3Credentials.AccessKeyId.Name,
-					"key":  cfg.S3Credentials.AccessKeyId.Key,
+			"s3Credentials": map[string]any{
+				"accessKeyId": map[string]any{
+					"name": cfg.S3Credentials.AccessKeyID.Name,
+					"key":  cfg.S3Credentials.AccessKeyID.Key,
 				},
-				"secretAccessKey": map[string]interface{}{
+				"secretAccessKey": map[string]any{
 					"name": cfg.S3Credentials.SecretAccessKey.Name,
 					"key":  cfg.S3Credentials.SecretAccessKey.Key,
 				},
@@ -196,14 +219,14 @@ func (o *objectStoreModel) buildObjectStore(name string, cfg *enterprisev4.CNPGB
 	}
 
 	if cfg.EndpointURL != nil {
-		config := spec["configuration"].(map[string]interface{})
+		config := spec["configuration"].(map[string]any)
 		config["endpointURL"] = *cfg.EndpointURL
 	}
 	if cfg.RetentionPolicy != nil {
 		spec["retentionPolicy"] = *cfg.RetentionPolicy
 	}
 	if cfg.WAL != nil {
-		wal := map[string]interface{}{}
+		wal := map[string]any{}
 		if cfg.WAL.Compression != nil {
 			wal["compression"] = *cfg.WAL.Compression
 		}
@@ -211,7 +234,7 @@ func (o *objectStoreModel) buildObjectStore(name string, cfg *enterprisev4.CNPGB
 			wal["encryption"] = *cfg.WAL.Encryption
 		}
 		if len(wal) > 0 {
-			config := spec["configuration"].(map[string]interface{})
+			config := spec["configuration"].(map[string]any)
 			config["wal"] = wal
 		}
 	}

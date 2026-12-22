@@ -28,6 +28,15 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - pods/eviction
   verbs:
   - create
@@ -41,6 +50,7 @@ rules:
 - apiGroups:
   - apps
   resources:
+  - deployments
   - statefulsets
   verbs:
   - create
@@ -48,6 +58,17 @@ rules:
   - get
   - list
   - patch
+  - update
+  - watch
+- apiGroups:
+  - autoscaling
+  resources:
+  - horizontalpodautoscalers
+  verbs:
+  - create
+  - delete
+  - get
+  - list
   - update
   - watch
 - apiGroups:
@@ -90,12 +111,11 @@ rules:
   - clustermasters
   - indexerclusters
   - ingestorclusters
+  - kvservices
   - licensemanagers
   - licensemasters
   - monitoringconsoles
   - objectstorages
-  - postgresclusters
-  - postgresdatabases
   - queues
   - searchheadclusters
   - standalones
@@ -114,12 +134,11 @@ rules:
   - clustermasters/finalizers
   - indexerclusters/finalizers
   - ingestorclusters/finalizers
+  - kvservices/finalizers
   - licensemanagers/finalizers
   - licensemasters/finalizers
   - monitoringconsoles/finalizers
   - objectstorages/finalizers
-  - postgresclusters/finalizers
-  - postgresdatabases/finalizers
   - queues/finalizers
   - searchheadclusters/finalizers
   - standalones/finalizers
@@ -132,11 +151,11 @@ rules:
   - clustermasters/status
   - indexerclusters/status
   - ingestorclusters/status
+  - kvservices/status
   - licensemanagers/status
   - licensemasters/status
   - monitoringconsoles/status
   - objectstorages/status
-  - postgresclusters/status
   - queues/status
   - searchheadclusters/status
   - standalones/status
@@ -146,23 +165,34 @@ rules:
   - update
 - apiGroups:
   - enterprise.splunk.com
+  resources:
+  - noahclusters
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - platform.splunk.com
   resources:
   - postgresclusterclasses
   verbs:
   - get
   - list
-  - watch
-- apiGroups:
-  - enterprise.splunk.com
-  - platform.splunk.com
-  resources:
-  - postgresdatabases/status
-  verbs:
-  - get
-  - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - platform.splunk.com
@@ -193,12 +223,24 @@ rules:
   - patch
   - update
 - apiGroups:
+  - platform.splunk.com
+  resources:
+  - postgresdatabases/status
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - policy
   resources:
   - poddisruptionbudgets
   verbs:
   - create
+  - get
   - list
+  - update
   - watch
 - apiGroups:
   - postgresql.cnpg.io
@@ -207,7 +249,9 @@ rules:
   - clusters
   - databases
   - poolers
+  - publications
   - scheduledbackups
+  - subscriptions
   verbs:
   - create
   - delete
@@ -222,6 +266,16 @@ rules:
   - backups/status
   - clusters/status
   - poolers/status
+  - publications/status
   - scheduledbackups/status
+  - subscriptions/status
   verbs:
   - get
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshots
+  verbs:
+  - get
+  - list
+  - patch

@@ -16,6 +16,7 @@
 package testenv
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
@@ -26,6 +27,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	enterpriseApiV3 "github.com/splunk/splunk-operator/api/enterprise/v3"
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
+	platformApi "github.com/splunk/splunk-operator/api/platform/v1alpha1"
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/go-logr/logr"
@@ -62,6 +64,10 @@ const (
 
 	// ConsistentDuration is use to check a state is stable
 	ConsistentDuration = 2000 * time.Millisecond
+
+	// cacheSyncTimeout bounds how long NewTestEnv waits for the controller-runtime
+	// manager's informer cache to sync before handing back a cache-backed client.
+	cacheSyncTimeout = 2 * time.Minute
 
 	// SearchHeadPod Template String for search head pod
 	SearchHeadPod = "splunk-%s-shc-search-head-%d"
@@ -204,8 +210,8 @@ type TestEnv struct {
 	licenseFilePath            string
 	licenseCMName              string
 	s3IndexSecret              string
-	indexIngestSepSecret       string
 	kubeClient                 client.Client
+	kubeAPIReader              client.Reader
 	Log                        logr.Logger
 	cleanupFuncs               []cleanupFunc
 	debug                      string
@@ -239,6 +245,17 @@ func init() {
 // GetKubeClient returns the kube client to talk to kube-apiserver
 func (testenv *TestEnv) GetKubeClient() client.Client {
 	return testenv.kubeClient
+}
+
+// GetAPIReader returns a direct (uncached) reader against the kube-apiserver. Unlike
+// GetKubeClient's manager-cache-backed client, this issues a live Get with no underlying
+// list/watch informer, so it only needs "get" RBAC on the exact object, not "list"/"watch" at
+// whatever scope the shared manager cache happens to be configured for. Needed by read-only,
+// attach-to-existing-env suites (e.g. scs_sanity) checking cluster-scoped-by-default resource
+// types (e.g. coordination.k8s.io Leases) that a namespace-scoped caller/service-account can
+// read individually but cannot list/watch cluster-wide.
+func (testenv *TestEnv) GetAPIReader() client.Reader {
+	return testenv.kubeAPIReader
 }
 
 // NewDefaultTestEnv creates a default test environment
@@ -286,7 +303,6 @@ func NewTestEnv(name, commitHash, operatorImage, splunkImage, licenseFilePath st
 		licenseCMName:              envName,
 		licenseFilePath:            licenseFilePath,
 		s3IndexSecret:              "splunk-s3-index-" + envName,
-		indexIngestSepSecret:       "splunk--index-ingest-sep-" + name,
 		debug:                      os.Getenv("DEBUG"),
 		splunkProvisionAnnotations: splunkProvisionAnnotations,
 	}
@@ -298,6 +314,9 @@ func NewTestEnv(name, commitHash, operatorImage, splunkImage, licenseFilePath st
 		return nil, err
 	}
 	if err := enterpriseApiV3.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {
+		return nil, err
+	}
+	if err := platformApi.SchemeBuilder.AddToScheme(scheme.Scheme); err != nil {
 		return nil, err
 	}
 	if err := cmapi.AddToScheme(scheme.Scheme); err != nil {
@@ -335,6 +354,10 @@ func NewTestEnv(name, commitHash, operatorImage, splunkImage, licenseFilePath st
 	if testenv.kubeClient == nil {
 		return nil, fmt.Errorf("kubeClient is nil")
 	}
+	testenv.kubeAPIReader = kubeManager.GetAPIReader()
+	if testenv.kubeAPIReader == nil {
+		return nil, fmt.Errorf("kubeAPIReader is nil")
+	}
 
 	// We need to start the manager to setup the cache. Otherwise, we have to
 	// use apireader instead of kubeclient when retrieving resources
@@ -342,6 +365,17 @@ func NewTestEnv(name, commitHash, operatorImage, splunkImage, licenseFilePath st
 		err := kubeManager.Start(signals.SetupSignalHandler())
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "Error starting kube manager")
 	}()
+
+	// Block until the informer cache has synced before handing back the cache-backed
+	// client. Suites that provision namespaces/operators/CRs right after NewTestEnv
+	// incidentally give the cache time to warm before their first read; a read-only
+	// suite that attaches to an already-running environment (e.g. scs-sanity) reads
+	// immediately and otherwise races the cache, failing with ErrCacheNotStarted.
+	syncCtx, cancel := context.WithTimeout(context.Background(), cacheSyncTimeout)
+	defer cancel()
+	if !kubeManager.GetCache().WaitForCacheSync(syncCtx) {
+		return nil, fmt.Errorf("timed out waiting for kube cache to sync after %s", cacheSyncTimeout)
+	}
 
 	return testenv, nil
 }
