@@ -670,7 +670,7 @@ func installApp(rctx context.Context, localCtx *localScopePlaybookContext, cr sp
 	var command string
 	if worker.appDeployInfo.IsUpdate {
 		// App was already installed, update scenario
-		command = fmt.Sprintf("/opt/splunk/bin/splunk install app %s -update 1 -auth admin:%s", appPkgPathOnPod, shellQuote(adminPwd))
+		command = fmt.Sprintf("/opt/splunk/bin/splunk install app %s -update 1 -auth admin:%s", shellQuote(appPkgPathOnPod), shellQuote(adminPwd))
 	} else {
 		// install the app only if it was not already installed
 		// we can come to this block if post installation failed
@@ -689,7 +689,7 @@ func installApp(rctx context.Context, localCtx *localScopePlaybookContext, cr sp
 			return nil
 		}
 
-		command = fmt.Sprintf("/opt/splunk/bin/splunk install app %s -auth admin:%s", appPkgPathOnPod, shellQuote(adminPwd))
+		command = fmt.Sprintf("/opt/splunk/bin/splunk install app %s -auth admin:%s", shellQuote(appPkgPathOnPod), shellQuote(adminPwd))
 	}
 
 	streamOptions := splutil.NewStreamOptionsObject(command)
@@ -727,7 +727,7 @@ func isAppAlreadyInstalled(rctx context.Context, cr splcommon.MetaObject, podExe
 		return false, err
 	}
 
-	command := fmt.Sprintf("/opt/splunk/bin/splunk list app %s -auth admin:%s| grep ENABLED", appTopFolder, shellQuote(adminPwd))
+	command := fmt.Sprintf("/opt/splunk/bin/splunk list app %s -auth admin:%s| grep ENABLED", shellQuote(appTopFolder), shellQuote(adminPwd))
 
 	streamOptions := splutil.NewStreamOptionsObject(command)
 
@@ -779,7 +779,7 @@ func isAppAlreadyInstalled(rctx context.Context, cr splcommon.MetaObject, podExe
 func getAppTopFolderFromPackage(rctx context.Context, cr splcommon.MetaObject, appPkgPathOnPod string, podExecClient splutil.PodExecClientImpl) (string, error) {
 	scopedLog := logging.FromContext(rctx).With("func", "getAppTopFolderFromPackage", "name", cr.GetName(), "namespace", cr.GetNamespace(), "appPkgPathOnPod", appPkgPathOnPod)
 
-	command := fmt.Sprintf("tar tf %s|head -1|cut -d/ -f1", appPkgPathOnPod)
+	command := fmt.Sprintf("tar tf %s|head -1|cut -d/ -f1", shellQuote(appPkgPathOnPod))
 
 	streamOptions := splutil.NewStreamOptionsObject(command)
 
@@ -819,7 +819,7 @@ func cleanupApp(rctx context.Context, localCtx *localScopePlaybookContext, cr sp
 	appPkgPathOnPod := filepath.Join(appBktMnt, worker.appSrcName, appPkgFileName)
 
 	// Delete the app package from the target pod /operator-staging/appframework/ location
-	command := fmt.Sprintf("rm -f %s", appPkgPathOnPod)
+	command := fmt.Sprintf("rm -f -- %s", shellQuote(appPkgPathOnPod))
 	streamOptions := splutil.NewStreamOptionsObject(command)
 	stdOut, stdErr, err := localCtx.podExecClient.RunPodExecCommand(rctx, streamOptions, []string{"/bin/sh"})
 	if stdErr != "" || err != nil {
@@ -888,7 +888,7 @@ func extractClusterScopedAppOnPod(ctx context.Context, worker *PipelineWorker, a
 	// untar the package to the cluster apps location, then delete it
 	// ToDo: sgontla: cd, tar, and rm commands are trivial commands. packing together to avoid spanning multiple processes.
 	// A better alternative is to maintain a script (that can give us the status of each command that we can map into a logical error, and copy if when needed.). Alternatively, we can mount it through a configMap
-	command := fmt.Sprintf("cd %s; tar -xzf %s; rm -rf %s", clusterAppsPath, appPkgPathOnPod, appPkgPathOnPod)
+	command := fmt.Sprintf("cd %s && tar -xzf %s && rm -rf -- %s", shellQuote(clusterAppsPath), shellQuote(appPkgPathOnPod), shellQuote(appPkgPathOnPod))
 	streamOptions := splutil.NewStreamOptionsObject(command)
 
 	stdOut, stdErr, err = podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
@@ -1790,7 +1790,7 @@ func adjustClusterAppsFilePermissions(ctx context.Context, podExecClient splutil
 		return fmt.Errorf("invalid Cluster apps location")
 	}
 
-	cmd := fmt.Sprintf(cmdSetFilePermissionsToRW, dirPath)
+	cmd := fmt.Sprintf(cmdSetFilePermissionsToRW, shellQuote(dirPath))
 	streamOptions := splutil.NewStreamOptionsObject(cmd)
 	stdOut, stdErr, err := podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
 	if err != nil || stdErr != "" {

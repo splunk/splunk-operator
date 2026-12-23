@@ -19,6 +19,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -424,5 +426,137 @@ func TestResolveStandalonePodNamesIgnoresTerminatingPods(t *testing.T) {
 	pods, missing, err := resolveStandalonePodNames(context.Background(), r.Client, app)
 	if err != nil || len(pods) != 0 || len(missing) != 1 {
 		t.Errorf("resolveStandalonePodNames = (%v, %v, %v), want no active pod and one missing", pods, missing, err)
+	}
+}
+
+func deletingTestApp(name string) *appsv1alpha1.App {
+	app := newTestApp(name, "1.0.0", "")
+	now := metav1.Now()
+	app.DeletionTimestamp = &now
+	app.Finalizers = []string{appsv1alpha1.AppFinalizer}
+	return app
+}
+
+func TestFinalizeApp_UnsupportedTargetKindRemovesFinalizer(t *testing.T) {
+	app := deletingTestApp("delete-non-standalone")
+	app.Spec.TargetRef.Kind = "SearchHeadCluster"
+	r := newAppReconciler(app)
+
+	if _, err := r.Reconcile(context.Background(), requestFor(app.Name)); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	if err := r.Get(context.Background(), types.NamespacedName{Name: app.Name, Namespace: "default"}, &appsv1alpha1.App{}); err == nil {
+		t.Error("expected the App to be removed once the finalizer completed")
+	}
+}
+
+func TestFinalizeApp_MissingTargetRemovesFinalizer(t *testing.T) {
+	app := deletingTestApp("delete-missing-target")
+	r := newAppReconciler(app)
+
+	if _, err := r.Reconcile(context.Background(), requestFor(app.Name)); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	if err := r.Get(context.Background(), types.NamespacedName{Name: app.Name, Namespace: "default"}, &appsv1alpha1.App{}); err == nil {
+		t.Error("expected the App to be removed once the finalizer completed")
+	}
+}
+
+func TestFinalizeApp_NoInstalledRecordRemovesFinalizer(t *testing.T) {
+	app := deletingTestApp("delete-no-record")
+	standalone := newStandaloneCR("standalone", 1, 1)
+	r := newAppReconciler(app, standalone)
+
+	if _, err := r.Reconcile(context.Background(), requestFor(app.Name)); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	if err := r.Get(context.Background(), types.NamespacedName{Name: app.Name, Namespace: "default"}, &appsv1alpha1.App{}); err == nil {
+		t.Error("expected the App to be removed once the finalizer completed")
+	}
+}
+
+func TestFinalizeApp_UninstallsFromReadyPods(t *testing.T) {
+	app := deletingTestApp("delete-success")
+	app.Status.AppDeploymentContext = newInstalledAppStatus(app.Name, "sample-app")
+	standalone := newStandaloneCR("standalone", 1, 1)
+	sts, pod := newReadyStandalonePod("standalone")
+	r := newAppReconciler(app, standalone, sts, pod)
+
+	spy := &fakePodExecClient{installed: true}
+	withPodExecClient(t, spy)
+
+	if _, err := r.Reconcile(context.Background(), requestFor(app.Name)); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	if spy.calls != 2 { // one status check + one uninstall, no redundant exec calls
+		t.Errorf("exec calls = %d, want 2", spy.calls)
+	}
+
+	if err := r.Get(context.Background(), types.NamespacedName{Name: app.Name, Namespace: "default"}, &appsv1alpha1.App{}); err == nil {
+		t.Error("expected the App to be removed once the finalizer completed")
+	}
+}
+
+func TestFinalizeApp_WaitsForRetryWindowWithoutTouchingPods(t *testing.T) {
+	app := deletingTestApp("delete-retry-window")
+	app.Status.AppDeploymentContext = newInstalledAppStatus(app.Name, "sample-app")
+	fixedNow := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ensureUninstallRetryStateAnnotations(app, 2, ptrTime(fixedNow.Add(time.Hour)))
+	standalone := newStandaloneCR("standalone", 1, 1)
+	r := newAppReconciler(app, standalone)
+	r.nowFn = func() time.Time { return fixedNow }
+
+	spy := &fakePodExecClient{installed: true}
+	withPodExecClient(t, spy)
+
+	result, err := r.Reconcile(context.Background(), requestFor(app.Name))
+	if err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Errorf("RequeueAfter = %v, want > 0", result.RequeueAfter)
+	}
+	if spy.calls != 0 {
+		t.Errorf("exec calls = %d, want 0 (should not touch pods during the retry window)", spy.calls)
+	}
+}
+
+func TestFinalizeApp_ForcesFinalizerRemovalOnceRetriesExhausted(t *testing.T) {
+	app := deletingTestApp("delete-forced")
+	app.Status.AppDeploymentContext = newInstalledAppStatus(app.Name, "sample-app")
+	standalone := newStandaloneCR("standalone", 1, 1)
+	sts, pod := newReadyStandalonePod("standalone")
+	r := newAppReconciler(app, standalone, sts, pod)
+
+	spy := &fakePodExecClient{installed: true, runErr: fmt.Errorf("exec failed")}
+	withPodExecClient(t, spy)
+
+	// Advance the clock past the largest possible backoff window
+	// (uninstallRetryBackoffBase * uninstallInitialRetryCount) on every call
+	// so the retry budget is exhausted quickly regardless of those constants.
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	step := uninstallRetryBackoffBase * time.Duration(uninstallInitialRetryCount+1)
+
+	removed := false
+	for i := 0; i <= uninstallInitialRetryCount; i++ {
+		clock = clock.Add(step)
+		r.nowFn = func() time.Time { return clock }
+
+		if _, err := r.Reconcile(context.Background(), requestFor(app.Name)); err != nil {
+			t.Fatalf("Reconcile returned error: %v", err)
+		}
+
+		latest := &appsv1alpha1.App{}
+		if getErr := r.Get(context.Background(), types.NamespacedName{Name: app.Name, Namespace: "default"}, latest); getErr != nil {
+			removed = true
+			break
+		}
+		app = latest
+	}
+	if !removed {
+		t.Error("expected the App to be removed once uninstall retries were exhausted")
 	}
 }

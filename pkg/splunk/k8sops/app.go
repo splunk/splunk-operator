@@ -23,6 +23,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// GetAppIfPresent returns an App by key. A missing App is returned as (nil, nil)
+// so callers can treat deletion that already completed as a successful no-op.
+func GetAppIfPresent(
+	ctx context.Context,
+	c client.Reader,
+	key client.ObjectKey,
+) (*appsv1alpha1.App, error) {
+	app := &appsv1alpha1.App{}
+	if err := c.Get(ctx, key, app); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	return app, nil
+}
+
 // GetLatestAppForDeletion refetches an App so deletion-time status and metadata
 // writes use its latest resource version. A missing App means deletion has
 // already completed and is returned as (nil, nil).
@@ -31,13 +49,5 @@ func GetLatestAppForDeletion(
 	c client.Reader,
 	app *appsv1alpha1.App,
 ) (*appsv1alpha1.App, error) {
-	latest := &appsv1alpha1.App{}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(app), latest); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	return latest, nil
+	return GetAppIfPresent(ctx, c, client.ObjectKeyFromObject(app))
 }

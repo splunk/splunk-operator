@@ -145,6 +145,13 @@ func getResolvedAppDownloadVolume() string {
 	return operatorResourceTracker.storage.resolvedAppDownloadVolume
 }
 
+// GetResolvedAppDownloadVolume returns the effective App Framework download
+// root, including the temporary fallback selected when the configured volume
+// is not mounted. App-management package staging must use the same root.
+func GetResolvedAppDownloadVolume() string {
+	return getResolvedAppDownloadVolume()
+}
+
 // initAppFrameWorkContext initializes the app framework status and remote data clients.
 func initAppFrameWorkContext(ctx context.Context, client splcommon.ControllerClient, cr splcommon.MetaObject, appFrameworkConf *enterpriseApi.AppFrameworkSpec, appStatusContext *enterpriseApi.AppDeploymentContext) error {
 	if appStatusContext.AppsSrcDeployStatus == nil {
@@ -1268,7 +1275,7 @@ func checkIfFileExistsOnPod(ctx context.Context, cr splcommon.MetaObject, filePa
 	scopedLog := logging.FromContext(ctx).With("func", "checkIfFileExistsOnPod", "podName", podExecClient.GetTargetPodName(), "namespace", cr.GetNamespace(), "filePath", filePath)
 	// Make sure the destination directory is existing
 	fPath := path.Clean(filePath)
-	command := fmt.Sprintf("test -f %s; echo -n $?", fPath)
+	command := fmt.Sprintf("test -f %s; echo -n $?", shellQuote(fPath))
 	streamOptions := splutil.NewStreamOptionsObject(command)
 
 	stdOut, stdErr, err := podExecClient.RunPodExecCommand(ctx, streamOptions, []string{"/bin/sh"})
@@ -1286,7 +1293,7 @@ func createDirOnSplunkPods(ctx context.Context, cr splcommon.MetaObject, replica
 	var err error
 	var stdOut, stdErr string
 
-	command := fmt.Sprintf("mkdir -p %s", path)
+	command := fmt.Sprintf("mkdir -p -- %s", shellQuote(path))
 	streamOptions := splutil.NewStreamOptionsObject(command)
 	// create the directory on each replica pod
 	for replicaIndex := 0; replicaIndex < int(replicas); replicaIndex++ {
@@ -1427,7 +1434,7 @@ func CopyFileToPod(ctx context.Context, c splcommon.ControllerClient, namespace 
 
 	// Make sure the destination directory is existing
 	destDir := path.Dir(destPath)
-	command := fmt.Sprintf("test -d %s; echo -n $?", destDir)
+	command := fmt.Sprintf("test -d %s; echo -n $?", shellQuote(destDir))
 
 	streamOptions := splutil.NewStreamOptionsObject(command)
 
