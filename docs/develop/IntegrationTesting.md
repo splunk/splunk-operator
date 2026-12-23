@@ -870,6 +870,10 @@ keeps its original assertions; the C3 CM → IDXC → SHC secret-rotation sequen
 remains intact. Full/nightly and qualification process defaults are unchanged.
 The pipeline override `PIPELINE_INT_CLUSTER_NODES=1` restores serial execution.
 
+The EKS test launcher creates stacks with CloudFormation termination protection
+disabled so they can be cleaned up after a failed teardown. Creating a test
+cluster requires eksctl v0.232.0 or newer, including for local runs.
+
 Teardown captures diagnostics, sweeps Kubernetes/PVCs once and retains CSI
 identity through cloud deletion; shared clusters clean only owned namespaces.
 Explicitly missing EKS control planes trigger deletion/wait of their exact

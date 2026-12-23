@@ -193,6 +193,7 @@ function createCluster() {
       --vpc-public-subnets="${EKS_VPC_PUBLIC_SUBNET_STRING}" \
       --vpc-private-subnets="${EKS_VPC_PRIVATE_SUBNET_STRING}" \
       --node-private-networking \
+      --cfn-disable-termination-protection \
       --instance-types="${EKS_INSTANCE_TYPE}" \
       --version="${EKS_CLUSTER_K8_VERSION}"; then
       echo "Unable to create cluster - ${TEST_CLUSTER_NAME}"
