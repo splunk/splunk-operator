@@ -347,7 +347,7 @@ func buildAppConfPackage(appConfContent string) ([]byte, error) {
 
 	content := []byte(appConfContent)
 	if err := tw.WriteHeader(&tar.Header{
-		Name: "default/app.conf",
+		Name: "sample-app/default/app.conf",
 		Mode: 0o644,
 		Size: int64(len(content)),
 	}); err != nil {
@@ -444,7 +444,7 @@ func TestVerifyPackageETagCache(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := r.verifyPackage(context.Background(), provider, target, app, artifact)
+			topFolder, err := r.verifyPackage(context.Background(), provider, target, app, artifact)
 			if tag == "" {
 				if err == nil || provider.opens != 0 {
 					t.Errorf("empty ETag: error=%v, provider opens=%d; want an error before download", err, provider.opens)
@@ -454,12 +454,19 @@ func TestVerifyPackageETagCache(t *testing.T) {
 			if err != nil {
 				t.Fatalf("verifyPackage: %v", err)
 			}
+			if topFolder != "sample-app" {
+				t.Errorf("verified folder = %q, want sample-app", topFolder)
+			}
 			filename := filepath.Join(dir, splutil.AppPackageFileName(artifact.Name, tag))
 			if got, err := os.ReadFile(filename); err != nil || !bytes.Equal(got, pkg) {
 				t.Errorf("staged package: error=%v, got %d bytes, want complete %d-byte package", err, len(got), len(pkg))
 			}
-			if err := r.verifyPackage(context.Background(), provider, target, app, artifact); err != nil {
+			cachedFolder, err := r.verifyPackage(context.Background(), provider, target, app, artifact)
+			if err != nil {
 				t.Errorf("verifying cached package: %v", err)
+			}
+			if cachedFolder != topFolder {
+				t.Errorf("cached folder = %q, want %q", cachedFolder, topFolder)
 			}
 			if provider.opens != 1 || provider.openedTag != tag || app.Status.ResolvedArtifact.ETag != tag {
 				t.Errorf("provider opens=%d, backend ETag=%q, status ETag=%q; want one download with original ETag %q", provider.opens, provider.openedTag, app.Status.ResolvedArtifact.ETag, tag)
@@ -510,6 +517,54 @@ func TestVerifyAppManifest(t *testing.T) {
 	})
 }
 
+func TestVerifyAppManifestAndTopFolder(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		entries []string
+		folder  string
+	}{
+		{name: "folder differs from app ID", entries: []string{"actual-folder/default/app.conf"}, folder: "actual-folder"},
+		{name: "relative directory entries", entries: []string{"./", "./actual-folder/", "./actual-folder/default/app.conf"}, folder: "actual-folder"},
+		{name: "folder with spaces", entries: []string{"actual folder/default/app.conf"}, folder: "actual folder"},
+		{name: "missing app folder", entries: []string{"default/app.conf"}},
+		{name: "absolute path", entries: []string{"/actual-folder/default/app.conf"}},
+		{name: "parent traversal", entries: []string{"../actual-folder/default/app.conf"}},
+		{name: "internal traversal", entries: []string{"actual-folder/../other/default/app.conf"}},
+		{name: "multiple app folders", entries: []string{"actual-folder/default/app.conf", "other-folder/file"}},
+		{name: "nested manifest", entries: []string{"actual-folder/nested/default/app.conf"}},
+		{name: "option-like folder", entries: []string{"-actual-folder/default/app.conf"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var compressed bytes.Buffer
+			gz := gzip.NewWriter(&compressed)
+			tarWriter := tar.NewWriter(gz)
+			for _, name := range tt.entries {
+				content := "[id]\nname = sample-app\nversion = 1.0.0\n"
+				header := &tar.Header{Name: name, Mode: 0o644, Typeflag: tar.TypeReg, Size: int64(len(content))}
+				if strings.HasSuffix(name, "/") {
+					header.Typeflag, header.Size, content = tar.TypeDir, 0, ""
+				}
+				if err := tarWriter.WriteHeader(header); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(tarWriter, content); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tarWriter.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+			folder, err := verifyAppManifestAndTopFolder(context.Background(), bytes.NewReader(compressed.Bytes()), "sample-app", "1.0.0")
+			if (err == nil) != (tt.folder != "") || folder != tt.folder {
+				t.Errorf("verified folder = (%q, %v), want %q with an error only for invalid packages", folder, err, tt.folder)
+			}
+		})
+	}
+}
+
 func setPackageByteLimits(t *testing.T, compressed, expanded int64) {
 	t.Helper()
 	previousCompressed, previousExpanded := maxPackageBytes, maxExpandedPackageBytes
@@ -526,10 +581,10 @@ func buildLimitedTestPackage(t *testing.T, unrelatedBytes, trailingBytes int) ([
 	var archive bytes.Buffer
 	tw := tar.NewWriter(&archive)
 	entries := []struct{ name, content string }{
-		{"default/app.conf", "[id]\nname = sample-app\nversion = 1.0.0\n"},
+		{"sample-app/default/app.conf", "[id]\nname = sample-app\nversion = 1.0.0\n"},
 	}
 	if unrelatedBytes > 0 {
-		entries = append(entries, struct{ name, content string }{"data/payload", strings.Repeat("x", unrelatedBytes)})
+		entries = append(entries, struct{ name, content string }{"sample-app/data/payload", strings.Repeat("x", unrelatedBytes)})
 	}
 	for _, entry := range entries {
 		if err := tw.WriteHeader(&tar.Header{Name: entry.name, Mode: 0o644, Size: int64(len(entry.content))}); err != nil {
@@ -679,7 +734,8 @@ func newPackageVerificationFixture(t *testing.T, pkg []byte, etag string) *packa
 }
 
 func (f *packageVerificationFixture) verify(ctx context.Context) error {
-	return f.reconciler.verifyPackage(ctx, f.provider, f.target, f.app, f.artifact)
+	_, err := f.reconciler.verifyPackage(ctx, f.provider, f.target, f.app, f.artifact)
+	return err
 }
 
 func packageFiles(t *testing.T, root string) []string {

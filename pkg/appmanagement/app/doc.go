@@ -27,5 +27,8 @@ are downloaded again using the shared hashed filename.
 Verification limits compressed packages to 1 GiB, expanded archive data to 4 GiB,
 and default/app.conf to 1 MiB. Reads honor reconcile cancellation; failed or
 cancelled downloads are removed instead of being reused by the scheduler.
+Packages must contain a single top-level app folder with default/app.conf.
+The verified folder is saved in status before installation starts so finalization
+can find and remove the app even after the operator restarts during installation.
 */
 package app

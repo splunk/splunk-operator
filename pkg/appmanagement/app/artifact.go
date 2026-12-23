@@ -43,6 +43,7 @@ import (
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	"github.com/splunk/splunk-operator/pkg/splunk/workflow/appframework"
 )
 
 // MaxAppConfBytes caps the in-memory read of the default/app.conf tar entry
@@ -274,18 +275,18 @@ func (r *Reconciler) verifyPackage(
 	resolvedTarget splcommon.MetaObject,
 	appInstance *appsv1alpha1.App,
 	matchedApp *appsv1alpha1.ResolvedArtifact,
-) error {
+) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	logger := logging.FromContext(ctx)
 	kind := resolvedTarget.GetObjectKind().GroupVersionKind().Kind
 
 	if matchedApp.ETag == "" {
-		return fmt.Errorf("resolved artifact ETag must not be empty")
+		return "", fmt.Errorf("resolved artifact ETag must not be empty")
 	}
 	if matchedApp.Size > maxPackageBytes {
-		return fmt.Errorf("compressed package exceeds the %d byte limit", maxPackageBytes)
+		return "", fmt.Errorf("compressed package exceeds the %d byte limit", maxPackageBytes)
 	}
 
 	// to keep the pipeline working as is, create the staging area as such:
@@ -295,7 +296,7 @@ func (r *Reconciler) verifyPackage(
 	// segment, and a Standalone install is always local scope in its terms.
 	downloadRoot := r.DownloadRoot
 	if downloadRoot == "" {
-		downloadRoot = splcommon.AppDownloadVolume
+		downloadRoot = appframework.GetResolvedAppDownloadVolume()
 	}
 	localOperatorAppPath := filepath.Join(
 		downloadRoot,
@@ -314,17 +315,17 @@ func (r *Reconciler) verifyPackage(
 		logger.InfoContext(ctx, "App package already download on operator pod", "path", localOperatorAppPath)
 		file, err := os.Open(localOperatorAppPath)
 		if err != nil {
-			return fmt.Errorf("failed to open downloaded package %q: %w", localOperatorAppPath, err)
+			return "", fmt.Errorf("failed to open downloaded package %q: %w", localOperatorAppPath, err)
 		}
 		defer file.Close()
 
 		// the package was found, check for app.conf and the [id] stanza
-		return verifyAppManifestWithContext(ctx, file, appInstance.Spec.AppID, appInstance.Spec.Version)
+		return verifyAppManifestAndTopFolder(ctx, file, appInstance.Spec.AppID, appInstance.Spec.Version)
 	}
 
 	// the path for the operator download directory doesn't exists, create it now
 	if err := os.MkdirAll(filepath.Dir(localOperatorAppPath), 0o700); err != nil {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"failed to create operator download directory for %q: %w",
 			localOperatorAppPath,
 			err,
@@ -333,7 +334,7 @@ func (r *Reconciler) verifyPackage(
 
 	reader, err := provider.Open(ctx, matchedApp)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	defer reader.Close()
@@ -341,11 +342,11 @@ func (r *Reconciler) verifyPackage(
 	// create the package file
 	file, err := os.Create(localOperatorAppPath)
 	if err != nil {
-		return fmt.Errorf("failed to create local package %q: %w", localOperatorAppPath, err)
+		return "", fmt.Errorf("failed to create local package %q: %w", localOperatorAppPath, err)
 	}
 
 	// pass in TeeReader into verifyManifest so the package is fetched once. inspect and write at same time
-	verifyErr := verifyAppManifestWithContext(
+	topFolder, verifyErr := verifyAppManifestAndTopFolder(
 		ctx,
 		io.TeeReader(reader, file),
 		appInstance.Spec.AppID,
@@ -360,13 +361,13 @@ func (r *Reconciler) verifyPackage(
 		// partial package for the scheduler or a later reconcile to reuse.
 		verifyErr = errors.Join(verifyErr, closeErr)
 		if err := os.Remove(localOperatorAppPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.Join(verifyErr, fmt.Errorf("failed to remove partial package %q: %w", localOperatorAppPath, err))
+			return "", errors.Join(verifyErr, fmt.Errorf("failed to remove partial package %q: %w", localOperatorAppPath, err))
 		}
-		return verifyErr
+		return "", verifyErr
 	}
 
 	logger.InfoContext(ctx, "Downloaded and verified package", "path", localOperatorAppPath)
-	return nil
+	return topFolder, nil
 }
 
 // capReader enforces a hard ceiling of limit bytes read from src: read from
@@ -386,10 +387,17 @@ func verifyAppManifest(r io.Reader, expectedAppID, expectedVersion string) error
 }
 
 func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppID, expectedVersion string) error {
+	_, err := verifyAppManifestAndTopFolder(ctx, r, expectedAppID, expectedVersion)
+	return err
+}
+
+// verifyAppManifestAndTopFolder returns the package's app folder only after the
+// complete archive and its app identity have passed verification.
+func verifyAppManifestAndTopFolder(ctx context.Context, r io.Reader, expectedAppID, expectedVersion string) (string, error) {
 	compressed := &packageReader{ctx: ctx, reader: r, remaining: maxPackageBytes, limit: maxPackageBytes, kind: "compressed"}
 	gzr, err := gzip.NewReader(compressed)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer gzr.Close()
 
@@ -398,6 +406,7 @@ func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppI
 
 	var defaultConf []byte
 	var appConfPath string
+	var topFolder string
 	for {
 		header, err := tr.Next()
 
@@ -405,13 +414,30 @@ func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppI
 		// other gzip data still count, and gzip must reach EOF to check its CRC.
 		if err == io.EOF {
 			if _, err := io.Copy(io.Discard, expanded); err != nil {
-				return fmt.Errorf("failed to finish reading package: %w", err)
+				return "", fmt.Errorf("failed to finish reading package: %w", err)
 			}
 			break
 		}
 		// return any other error
 		if err != nil {
-			return fmt.Errorf("failed to read package content: %w", err)
+			return "", fmt.Errorf("failed to read package content: %w", err)
+		}
+
+		name := path.Clean(header.Name)
+		if name == "." && header.Typeflag == tar.TypeDir {
+			continue
+		}
+		if path.IsAbs(header.Name) || name == "." || name == ".." || strings.Contains("/"+header.Name+"/", "/../") {
+			return "", fmt.Errorf("package contains an unsafe path %q", header.Name)
+		}
+		folder, _, nested := strings.Cut(name, "/")
+		if strings.HasPrefix(folder, "-") || (!nested && header.Typeflag != tar.TypeDir) {
+			return "", fmt.Errorf("package entry %q is not inside an app folder", header.Name)
+		}
+		if topFolder == "" {
+			topFolder = folder
+		} else if folder != topFolder {
+			return "", fmt.Errorf("package contains multiple top-level app folders %q and %q", topFolder, folder)
 		}
 
 		// if the header is not a regular file and the file is not default/app.conf, continue
@@ -422,11 +448,14 @@ func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppI
 
 		// in the case that an app has more than one app.conf, reject the package
 		if defaultConf != nil {
-			return fmt.Errorf(
+			return "", fmt.Errorf(
 				"package contains multiple default/app.conf files (%q and %q)",
 				appConfPath,
 				header.Name,
 			)
+		}
+		if name != path.Join(topFolder, "default", "app.conf") {
+			return "", fmt.Errorf("package default/app.conf %q must be directly inside its app folder", header.Name)
 		}
 
 		// at this point we should be in default/app.conf. Cap the read
@@ -436,30 +465,30 @@ func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppI
 		cappedEntry, exceededEntryLimit := capReader(tr, maxAppConfBytes)
 		defaultConf, err = io.ReadAll(cappedEntry)
 		if err != nil {
-			return fmt.Errorf("failed to read 'default/app.conf' from package %q: %w", header.Name, err)
+			return "", fmt.Errorf("failed to read 'default/app.conf' from package %q: %w", header.Name, err)
 		}
 		if exceededEntryLimit() {
-			return fmt.Errorf("'default/app.conf' exceeds the %d byte limit", maxAppConfBytes)
+			return "", fmt.Errorf("'default/app.conf' exceeds the %d byte limit", maxAppConfBytes)
 		}
 		appConfPath = header.Name
 
 	}
 
 	if len(defaultConf) == 0 || defaultConf == nil {
-		return fmt.Errorf("package might not contain default/app.conf")
+		return "", fmt.Errorf("package might not contain default/app.conf")
 	}
 
 	cfg, err := ini.Load(defaultConf)
 	if err != nil {
-		return fmt.Errorf("failed to parse app.conf: %w", err)
+		return "", fmt.Errorf("failed to parse app.conf: %w", err)
 	}
 
 	appID := cfg.Section("id").Key("name").String()
 	if appID == "" {
-		return fmt.Errorf("app.conf [id] section is missing 'name'")
+		return "", fmt.Errorf("app.conf [id] section is missing 'name'")
 	}
 	if appID != expectedAppID {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"package app name %q doesnt matches the spec.appID %q",
 			appID,
 			expectedAppID,
@@ -468,17 +497,20 @@ func verifyAppManifestWithContext(ctx context.Context, r io.Reader, expectedAppI
 
 	version := cfg.Section("id").Key("version").String()
 	if version == "" {
-		return fmt.Errorf("app.conf [id] section is missing 'version'")
+		return "", fmt.Errorf("app.conf [id] section is missing 'version'")
 	}
 	if version != expectedVersion {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"package version %q doesnt matches the spec.version %q",
 			version,
 			expectedVersion,
 		)
 	}
 
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return topFolder, nil
 }
 
 // packageReader bounds every read, including reads that tar makes when skipping

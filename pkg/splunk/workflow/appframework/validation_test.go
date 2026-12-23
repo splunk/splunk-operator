@@ -28,6 +28,7 @@ import (
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	spltest "github.com/splunk/splunk-operator/pkg/splunk/test"
 	splutil "github.com/splunk/splunk-operator/pkg/splunk/util"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -36,6 +37,173 @@ func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
 	want := `'admin'\''password'`
 	if got != want {
 		t.Errorf("shellQuote() = %q; want %q", got, want)
+	}
+}
+
+func TestShellQuoteKeepsPackagePathAsOneShellArgument(t *testing.T) {
+	got := shellQuote("/operator-staging/appframework/source/app name'; touch /tmp/pwn; #.tgz")
+	want := `'/operator-staging/appframework/source/app name'\''; touch /tmp/pwn; #.tgz'`
+	if got != want {
+		t.Errorf("shellQuote() = %q; want %q", got, want)
+	}
+}
+
+func TestGetAppTopFolderQuotesPackagePath(t *testing.T) {
+	ctx := context.Background()
+	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: "default"}}
+	podExec := &spltest.MockPodExecClient{Cr: cr, TargetPodName: "standalone-0"}
+	packagePath := "/operator-staging/app name'; touch /tmp/pwn; #.tgz"
+	command := "tar tf " + shellQuote(packagePath) + "|head -1|cut -d/ -f1"
+	podExec.AddMockPodExecReturnContext(ctx, command, &spltest.MockPodExecReturnContext{StdOut: "sample-app\n"})
+
+	got, err := getAppTopFolderFromPackage(ctx, cr, packagePath, podExec)
+	if err != nil {
+		t.Fatalf("getAppTopFolderFromPackage returned error: %v", err)
+	}
+	if got != "sample-app" {
+		t.Errorf("getAppTopFolderFromPackage() = %q, want %q", got, "sample-app")
+	}
+	podExec.CheckPodExecCommands(t, "getAppTopFolderFromPackage")
+}
+
+func TestCheckIfFileExistsQuotesPath(t *testing.T) {
+	ctx := context.Background()
+	cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: "default"}}
+	podExec := &spltest.MockPodExecClient{Cr: cr, TargetPodName: "standalone-0"}
+	filePath := "/operator-staging/app name'; touch /tmp/pwn; #.tgz"
+	command := "test -f " + shellQuote(filePath) + "; echo -n $?"
+	podExec.AddMockPodExecReturnContext(ctx, command, &spltest.MockPodExecReturnContext{StdOut: "0"})
+
+	if !checkIfFileExistsOnPod(ctx, cr, filePath, podExec) {
+		t.Fatal("checkIfFileExistsOnPod returned false for existing file")
+	}
+	podExec.CheckPodExecCommands(t, "checkIfFileExistsOnPod")
+}
+
+func TestCreateDirOnSplunkPodsQuotesPath(t *testing.T) {
+	ctx := context.Background()
+	cr := &enterpriseApi.Standalone{
+		TypeMeta:   metav1.TypeMeta{Kind: "Standalone"},
+		ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: "default"},
+	}
+	podExec := &spltest.MockPodExecClient{Cr: cr, TargetPodName: "standalone-0"}
+	directory := "/operator-staging/app name'; touch /tmp/pwn; #"
+	command := "mkdir -p -- " + shellQuote(directory)
+	podExec.AddMockPodExecReturnContext(ctx, command, &spltest.MockPodExecReturnContext{})
+
+	if err := createDirOnSplunkPods(ctx, cr, 1, directory, podExec); err != nil {
+		t.Fatalf("createDirOnSplunkPods returned error: %v", err)
+	}
+	podExec.CheckPodExecCommands(t, "createDirOnSplunkPods")
+}
+
+func TestInstallAppQuotesPackagePath(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		name := "install"
+		if update {
+			name = "update"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cr := &enterpriseApi.Standalone{ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: "default"}}
+			client := spltest.NewMockClient()
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: splcommon.GetNamespaceScopedSecretName("default"), Namespace: "default"},
+				Data:       map[string][]byte{"password": []byte("admin password")},
+			}
+			client.AddObject(secret)
+
+			worker := &PipelineWorker{
+				appDeployInfo: &enterpriseApi.AppDeploymentInfo{
+					AppName:             "sample-app.tgz",
+					ObjectHash:          "etag-1",
+					AppPackageTopFolder: "sample-app",
+					IsUpdate:            update,
+				},
+				appSrcName:    "source",
+				targetPodName: "standalone-0",
+				client:        client,
+				cr:            cr,
+			}
+			podExec := &spltest.MockPodExecClient{Client: client, Cr: cr, TargetPodName: worker.targetPodName}
+			localCtx := &localScopePlaybookContext{worker: worker, podExecClient: podExec}
+			appPkgPath := filepath.Join(appBktMnt, worker.appSrcName, getAppPackageName(worker))
+			fileCheck := "test -f " + shellQuote(appPkgPath) + "; echo -n $?"
+			podExec.AddMockPodExecReturnContext(ctx, fileCheck, &spltest.MockPodExecReturnContext{StdOut: "0"})
+
+			if !update {
+				installedCheck := fmt.Sprintf("/opt/splunk/bin/splunk list app %s -auth admin:%s| grep ENABLED", shellQuote("sample-app"), shellQuote("admin password"))
+				podExec.AddMockPodExecReturnContext(ctx, installedCheck, &spltest.MockPodExecReturnContext{StdErr: "Could not find object id=sample-app"})
+			}
+			installCommand := fmt.Sprintf("/opt/splunk/bin/splunk install app %s", shellQuote(appPkgPath))
+			if update {
+				installCommand += " -update 1"
+			}
+			installCommand += " -auth admin:" + shellQuote("admin password")
+			podExec.AddMockPodExecReturnContext(ctx, installCommand, &spltest.MockPodExecReturnContext{})
+
+			if err := installApp(ctx, localCtx, cr, &enterpriseApi.PhaseInfo{}); err != nil {
+				t.Fatalf("installApp returned error: %v", err)
+			}
+			podExec.CheckPodExecCommands(t, "installApp")
+		})
+	}
+}
+
+func TestCleanupAndClusterExtractionQuotePaths(t *testing.T) {
+	ctx := context.Background()
+	cr := &enterpriseApi.ClusterManager{
+		TypeMeta:   metav1.TypeMeta{Kind: "ClusterManager"},
+		ObjectMeta: metav1.ObjectMeta{Name: "manager", Namespace: "default"},
+	}
+	worker := &PipelineWorker{
+		appDeployInfo: &enterpriseApi.AppDeploymentInfo{AppName: "sample app.tgz", ObjectHash: "etag-1"},
+		appSrcName:    "source name",
+		afwConfig:     &enterpriseApi.AppFrameworkSpec{},
+		cr:            cr,
+	}
+	podExec := &spltest.MockPodExecClient{Cr: cr, TargetPodName: "manager-0"}
+	packagePath := filepath.Join(appBktMnt, worker.appSrcName, getAppPackageName(worker))
+	cleanupCommand := "rm -f -- " + shellQuote(packagePath)
+	podExec.AddMockPodExecReturnContext(ctx, cleanupCommand, &spltest.MockPodExecReturnContext{})
+	if err := cleanupApp(ctx, &localScopePlaybookContext{worker: worker, podExecClient: podExec}, cr, &enterpriseApi.PhaseInfo{}); err != nil {
+		t.Fatalf("cleanupApp returned error: %v", err)
+	}
+	podExec.CheckPodExecCommands(t, "cleanupApp")
+
+	podExec = &spltest.MockPodExecClient{Cr: cr, TargetPodName: "manager-0"}
+	packagePath = "/operator-staging/app name'; touch /tmp/pwn; #.tgz"
+	extractCommand := fmt.Sprintf("cd %s && tar -xzf %s && rm -rf -- %s", shellQuote(idxcAppsLocationOnClusterManager), shellQuote(packagePath), shellQuote(packagePath))
+	podExec.AddMockPodExecReturnContext(ctx, extractCommand, &spltest.MockPodExecReturnContext{})
+	if err := extractClusterScopedAppOnPod(ctx, worker, enterpriseApi.ScopeCluster, packagePath, "", podExec); err != nil {
+		t.Fatalf("extractClusterScopedAppOnPod returned error: %v", err)
+	}
+	podExec.CheckPodExecCommands(t, "extractClusterScopedAppOnPod")
+}
+
+func TestAdjustClusterAppsPermissionsQuotesPath(t *testing.T) {
+	ctx := context.Background()
+	cr := &enterpriseApi.ClusterManager{
+		TypeMeta:   metav1.TypeMeta{Kind: "ClusterManager"},
+		ObjectMeta: metav1.ObjectMeta{Name: "manager", Namespace: "default"},
+	}
+	podExec := &spltest.MockPodExecClient{Cr: cr, TargetPodName: "manager-0"}
+	command := "chmod +660 -R " + shellQuote(idxcAppsLocationOnClusterManager)
+	podExec.AddMockPodExecReturnContext(ctx, command, &spltest.MockPodExecReturnContext{})
+
+	if err := adjustClusterAppsFilePermissions(ctx, podExec); err != nil {
+		t.Fatalf("adjustClusterAppsFilePermissions returned error: %v", err)
+	}
+	podExec.CheckPodExecCommands(t, "adjustClusterAppsFilePermissions")
+}
+
+func TestGetResolvedAppDownloadVolumeReturnsEffectiveFallback(t *testing.T) {
+	previousStorage := operatorResourceTracker.storage
+	operatorResourceTracker.storage = &storageTracker{resolvedAppDownloadVolume: TmpAppDownloadDir}
+	t.Cleanup(func() { operatorResourceTracker.storage = previousStorage })
+
+	if got := GetResolvedAppDownloadVolume(); got != TmpAppDownloadDir {
+		t.Errorf("GetResolvedAppDownloadVolume() = %q, want fallback %q", got, TmpAppDownloadDir)
 	}
 }
 
@@ -508,7 +676,7 @@ func TestOpaqueETagPackageIsFoundByCacheAndPodCopyWorker(t *testing.T) {
 	podExec := &spltest.MockPodExecClient{Client: c, Cr: cr, TargetPodName: "splunk-stack-standalone-0"}
 	// Stop at the pod-directory check after the worker finds the staging file.
 	// This verifies its local filename without opening a pod stream.
-	dirCheck := fmt.Sprintf("test -d %s; echo -n $?", filepath.Join(appBktMnt, "apps"))
+	dirCheck := fmt.Sprintf("test -d %s; echo -n $?", shellQuote(filepath.Join(appBktMnt, "apps")))
 	podExec.AddMockPodExecReturnContext(ctx, dirCheck, &spltest.MockPodExecReturnContext{StdOut: "1"})
 	var waiter sync.WaitGroup
 	worker := &PipelineWorker{

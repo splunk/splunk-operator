@@ -101,6 +101,8 @@ CRD types.
 | `telapp/` | SOK telemetry collection and sending |
 | `upgrade/` | Rolling upgrade sequencing, version gating |
 
+`appframework/` has two consumers: the legacy `reconcile/<cr>/` packages (driven by a CR's embedded `appRepo`/`AppFrameworkConfig` field) and `pkg/appmanagement/app/` (the `App` CRD, `apps.splunk.com/v1alpha1`), which reaches it through the `pkg/splunk/appframework.AppEngine` interface. Both share the same install pipeline: phase tracking, deploy status, and the `splunk install app` invocation on target pods. Package resolution/download for the `App`/`AppSource` path is separate, newer code in `pkg/appmanagement/providers/` (its own `Provider` per backend: S3, GCS, Azure Blob, Git, Splunkbase), independent of this package's own remote-data-client handling for the embedded path; the two currently coexist rather than sharing one implementation.
+
 `workflow/config` owns shared Kubernetes-backed configuration dependency
 resolution, including resolving a same-namespace NoahCluster and its credential
 Secret. It also resolves namespace-selected KVService client settings and delivers

@@ -234,6 +234,8 @@ func (f *fakeFactory) New(ctx context.Context, source *appsv1alpha1.AppSource, s
 
 // fakeAppEngine is a spy implementation of appframework.AppEngine.
 type fakeAppEngine struct {
+	runCalls             int
+	onRun                func()
 	updatePhaseInfoCalls int
 	setDeployStatusCalls int
 	prunePhaseInfoCalls  int
@@ -248,6 +250,10 @@ func (f *fakeAppEngine) EnsureRepoState(ctx context.Context, c splcommon.Control
 }
 
 func (f *fakeAppEngine) Run(ctx context.Context, c splcommon.ControllerClient, target splcommon.MetaObject, appDeployContext *enterpriseApi.AppDeploymentContext, appFrameworkConfig *enterpriseApi.AppFrameworkSpec) *reconcile.Result {
+	f.runCalls++
+	if f.onRun != nil {
+		f.onRun()
+	}
 	return nil
 }
 
@@ -344,5 +350,17 @@ func condition(app *appsv1alpha1.App, condType string) *metav1.Condition {
 
 // addFinalizer runs Reconcile once to add the finalizer (the controller
 // always requeues immediately after that).
+func addFinalizer(t *testing.T, r *Reconciler, name string) {
+	t.Helper()
+	ctx := context.Background()
+	result, err := r.Reconcile(ctx, requestFor(name))
+	if err != nil {
+		t.Fatalf("finalizer bootstrap reconcile failed: %v", err)
+	}
+	if result.IsZero() {
+		t.Fatalf("expected finalizer bootstrap to request a requeue")
+	}
+}
+
 func int32Ptr(v int32) *int32        { return &v }
 func ptrTime(t time.Time) *time.Time { return &t }
