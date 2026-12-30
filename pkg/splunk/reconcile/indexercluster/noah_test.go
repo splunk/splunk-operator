@@ -1569,6 +1569,7 @@ func TestApplyNoahIndexerClusterDeletionDoesNotRequireNoahDependency(t *testing.
 	require.NoError(t, fixture.client.Delete(t.Context(), noahCluster))
 	now := metav1.Now()
 	fixture.cr.DeletionTimestamp = &now
+	require.NoError(t, fixture.client.Update(t.Context(), fixture.cr.DeepCopy()))
 
 	result, err := applyNoahIndexerCluster(t.Context(), fixture.client, fixture.cr, nil)
 	require.NoError(t, err)

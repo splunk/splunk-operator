@@ -40,6 +40,7 @@ import (
 	indexerworkflow "github.com/splunk/splunk-operator/pkg/splunk/workflow/indexercluster"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -68,6 +69,9 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 		result := splcommon.SetPhaseAndConditions(instance.Status.Conditions, splcommon.PhaseConditionInput{
 			Phase: instance.Status.Phase, IsPaused: true, Message: "", Generation: instance.GetGeneration(),
 		})
+		if instance.Spec.NoahEnabled() && apiequality.Semantic.DeepEqual(instance.Status.Conditions, result.Conditions) {
+			return reconcile.Result{Requeue: true, RequeueAfter: splcommon.PauseRetryDelay}, nil
+		}
 		instance.Status.Conditions = result.Conditions
 		if err := client.Status().Update(ctx, instance); err != nil {
 			logger.ErrorContext(ctx, "failed to update paused status", "error", err)
@@ -94,11 +98,12 @@ func apply(ctx context.Context, client splcommon.ControllerClient, namespacedNam
 		}
 	}
 
+	if instance.Spec.NoahEnabled() {
+		return applyNoahIndexerCluster(ctx, client, instance, policy)
+	}
 	var result reconcile.Result
 	var err error
-	if instance.Spec.NoahEnabled() {
-		result, err = applyNoahIndexerCluster(ctx, client, instance, policy)
-	} else if instance.Spec.ClusterManagerRef.Name != "" {
+	if instance.Spec.ClusterManagerRef.Name != "" {
 		result, err = ApplyIndexerClusterManager(ctx, client, instance, policy)
 	} else {
 		result, err = ApplyIndexerCluster(ctx, client, instance, policy)

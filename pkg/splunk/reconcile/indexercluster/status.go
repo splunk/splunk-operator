@@ -17,12 +17,20 @@ package indexercluster
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	enterpriseApi "github.com/splunk/splunk-operator/api/enterprise/v4"
 	"github.com/splunk/splunk-operator/pkg/logging"
 	splcommon "github.com/splunk/splunk-operator/pkg/splunk/common"
 	"github.com/splunk/splunk-operator/pkg/splunk/k8sops"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	rclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const maxRetryCountForCRStatusUpdate = 10
@@ -56,14 +64,8 @@ func updateCRStatus(ctx context.Context, client splcommon.ControllerClient, orig
 			// specific status may not be idempotent(example. trying to install an app which was already installed).
 			// So, always make sure that the cache is reflecting the latest CR, before the next event
 			// waiting in the Q triggers the next reconcile
-			for chkCnt := 0; chkCnt < maxRetryCountForCRStatusUpdate; chkCnt++ {
-				crAfterUpdate, err := k8sops.GetCurrentCRWithStatusUpdate(ctx, client, latestCR, crError)
-				if err == nil && updatedCRVersion == crAfterUpdate.GetResourceVersion() {
-					scopedLog.InfoContext(ctx, "cache is reflecting the latest CR", "updated CR version", updatedCRVersion)
-					// Latest CR is reflecting in the cache
-					break
-				}
-				time.Sleep(time.Duration(chkCnt) * 10 * time.Millisecond)
+			if waitForIndexerStatusCache(ctx, client, rclient.ObjectKeyFromObject(origCR), updatedCRVersion) {
+				scopedLog.InfoContext(ctx, "cache is reflecting the latest CR", "updated CR version", updatedCRVersion)
 			}
 			// Status update successful
 			break
@@ -75,5 +77,106 @@ func updateCRStatus(ctx context.Context, client splcommon.ControllerClient, orig
 
 	if origCR.GetDeletionTimestamp() == nil && tryCnt >= maxRetryCountForCRStatusUpdate {
 		scopedLog.ErrorContext(ctx, "status update failed", "attemptCount", tryCnt)
+	}
+}
+
+func waitForIndexerStatusCache(ctx context.Context, c splcommon.ControllerClient, key rclient.ObjectKey, resourceVersion string) bool {
+	for attempt := 0; attempt < maxRetryCountForCRStatusUpdate && ctx.Err() == nil; attempt++ {
+		current := &enterpriseApi.IndexerCluster{}
+		if err := c.Get(ctx, key, current); err == nil && current.ResourceVersion == resourceVersion {
+			return true
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+	return false
+}
+
+func updateNoahIndexerStatus(ctx context.Context, c splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, previous *enterpriseApi.IndexerClusterStatus, reconcileErr error) error {
+	cr.Status.Message = ""
+	if reconcileErr != nil {
+		cr.Status.Message = reconcileErr.Error()
+	}
+	if message, terminal := splcommon.TerminalMessage(reconcileErr); terminal {
+		reason, _ := splcommon.TerminalReason(reconcileErr)
+		cr.Status.Conditions = splcommon.UpsertStalledCondition(cr.Status.Conditions, reason, message, cr.Generation)
+	} else {
+		cr.Status.Conditions = splcommon.ClearStalledCondition(cr.Status.Conditions, cr.Generation)
+	}
+	// Preserve the last published transition when intermediate states were only in memory.
+	for i := range cr.Status.Conditions {
+		condition := &cr.Status.Conditions[i]
+		if old := meta.FindStatusCondition(previous.Conditions, condition.Type); old != nil && old.Status == condition.Status {
+			condition.LastTransitionTime = old.LastTransitionTime
+		}
+	}
+
+	before := noahIndexerOwnedStatus(previous)
+	desired := noahIndexerOwnedStatus(&cr.Status)
+	key := rclient.ObjectKeyFromObject(cr)
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &enterpriseApi.IndexerCluster{}
+		if err := c.Get(ctx, key, current); err != nil {
+			return rclient.IgnoreNotFound(err)
+		}
+		if current.UID != cr.UID || current.Generation != cr.Generation ||
+			(current.DeletionTimestamp == nil) != (cr.DeletionTimestamp == nil) ||
+			current.Annotations[enterpriseApi.IndexerClusterPausedAnnotation] != cr.Annotations[enterpriseApi.IndexerClusterPausedAnnotation] {
+			return fmt.Errorf("Noah IndexerCluster %s changed during reconciliation", key)
+		}
+
+		live := noahIndexerOwnedStatus(&current.Status)
+		if apiequality.Semantic.DeepEqual(live, desired) {
+			return nil
+		}
+		if !apiequality.Semantic.DeepEqual(live, before) {
+			// Retrying this observation could rewind a newer operation checkpoint.
+			return fmt.Errorf("Noah IndexerCluster %s status changed during reconciliation", key)
+		}
+
+		// Preserve fields and conditions owned by other controller paths on every retry.
+		copyNoahIndexerStatus(&current.Status, &desired)
+		if err := c.Status().Update(ctx, current); err != nil {
+			return rclient.IgnoreNotFound(err)
+		}
+		if splcommon.IsStalled(live.Conditions) != splcommon.IsStalled(current.Status.Conditions) {
+			k8sops.EmitStalledTransitionEvents(ctx, k8sops.GetEventPublisher(ctx, cr), cr.Name, live.Conditions, current.Status.Conditions)
+		}
+		waitForIndexerStatusCache(ctx, c, key, current.ResourceVersion)
+		return nil
+	})
+}
+
+func noahIndexerOwnedStatus(status *enterpriseApi.IndexerClusterStatus) enterpriseApi.IndexerClusterStatus {
+	var owned enterpriseApi.IndexerClusterStatus
+	copyNoahIndexerStatus(&owned, status)
+	slices.SortFunc(owned.Conditions, func(a, b metav1.Condition) int { return strings.Compare(a.Type, b.Type) })
+	return owned
+}
+
+func copyNoahIndexerStatus(dst, src *enterpriseApi.IndexerClusterStatus) {
+	dst.Phase = src.Phase
+	dst.ObservedGeneration = src.ObservedGeneration
+	dst.Replicas = src.Replicas
+	dst.ReadyReplicas = src.ReadyReplicas
+	dst.Selector = src.Selector
+	dst.Peers = src.Peers
+	dst.Lifecycle = src.Lifecycle
+	dst.Message = src.Message
+	dst.Conditions = slices.DeleteFunc(dst.Conditions, isNoahIndexerCondition)
+	for _, condition := range src.Conditions {
+		if isNoahIndexerCondition(condition) {
+			dst.Conditions = append(dst.Conditions, condition)
+		}
+	}
+}
+
+func isNoahIndexerCondition(condition metav1.Condition) bool {
+	switch enterpriseApi.ConditionType(condition.Type) {
+	case enterpriseApi.ConditionReady, enterpriseApi.ConditionProgressing, enterpriseApi.ConditionPaused,
+		enterpriseApi.ConditionStalled, enterpriseApi.ConditionNoahDependencyResolved, enterpriseApi.ConditionNoahPeersReady:
+		return true
+	default:
+		return false
 	}
 }
