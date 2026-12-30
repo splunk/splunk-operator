@@ -59,6 +59,7 @@ const (
 // Noah peers.
 func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerClient, cr *enterpriseApi.IndexerCluster, policy splcommon.SplunkVersionPolicy) (result reconcile.Result, err error) {
 	result = reconcile.Result{RequeueAfter: noahIndexerPollInterval}
+	previousStatus := cr.Status.DeepCopy()
 	previousPhase := cr.Status.Phase
 	previousReplicas := cr.Status.Replicas
 
@@ -75,7 +76,15 @@ func applyNoahIndexerCluster(ctx context.Context, client splcommon.ControllerCli
 		setPhaseAndConditions(outcome.phase, outcome.phaseMessage, outcome.condition)
 	}
 	setPhaseAndConditions(enterpriseApi.PhaseError, "")
-	defer updateCRStatus(ctx, client, cr, &err)
+	defer func() {
+		if _, terminal := splcommon.TerminalMessage(err); terminal {
+			result = reconcile.Result{}
+		}
+		if statusErr := updateNoahIndexerStatus(ctx, client, cr, previousStatus, err); statusErr != nil {
+			// Retry a failed write even when the observation was terminal.
+			err = statusErr
+		}
+	}()
 	cr.Status.Selector = fmt.Sprintf("app.kubernetes.io/instance=splunk-%s-indexer", cr.GetName())
 
 	if cr.GetDeletionTimestamp() != nil {
