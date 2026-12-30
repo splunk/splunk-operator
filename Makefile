@@ -829,4 +829,4 @@ build-installer: manifests generate kustomize
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default > dist/install.yaml
 
-include tools/noah-local-dev/noah.mk
+-include tools/noah-local-dev/noah.mk
